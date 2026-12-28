@@ -10,7 +10,9 @@
 
 use nw_content::combat::CombatData;
 use nw_content::player_attacks::{hand_tags, stance_tags};
-use nw_content::player_cage::{GATHERABLE_SOURCE, INTERACTION_SOURCE, PlayerCage, STATION_SOURCE};
+use nw_content::player_cage::{
+    GATHERABLE_SOURCE, INTERACTION_SOURCE, PlayerCage, QUICK_SLOT_SOURCE, STATION_SOURCE,
+};
 use nw_messages::paperdoll::slot;
 
 use crate::cage_runner::SHEATHED_HAND_TAG;
@@ -172,6 +174,7 @@ pub struct Interacting<'a> {
     gatherable_fragment: Option<&'a str>,
     station: Option<&'a str>,
     animation_fragment: Option<&'a str>,
+    used_item: Option<&'a str>,
 }
 
 impl<'a> Interacting<'a> {
@@ -191,16 +194,27 @@ impl<'a> Interacting<'a> {
             gatherable_fragment: gather_fragment,
             station: station.and_then(|entry| cage.station_tag(entry)),
             animation_fragment,
+            used_item: None,
         }
     }
 
-    /// The tags of source `source` (any case): the gatherable's or the station's tag, none for
+    /// These sources with the `MannequinTag` `tag` of the item the player uses from a quick slot
+    /// ([`QUICK_SLOT_SOURCE`]).
+    #[must_use]
+    pub const fn using_item(mut self, tag: Option<&'a str>) -> Self {
+        self.used_item = tag;
+        self
+    }
+
+    /// The tags of source `source` (any case): the gatherable's, the station's or the used item's tag, none for
     /// another source.
     fn tags_of(&self, source: &str) -> Option<&'a str> {
         if source.eq_ignore_ascii_case(GATHERABLE_SOURCE) {
             self.gatherable
         } else if source.eq_ignore_ascii_case(STATION_SOURCE) {
             self.station
+        } else if source.eq_ignore_ascii_case(QUICK_SLOT_SOURCE) {
+            self.used_item
         } else {
             None
         }

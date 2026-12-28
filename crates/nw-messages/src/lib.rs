@@ -119,7 +119,7 @@ pub use afflictions::{
 pub use alc::{
     ALC_TYPE_INDEX, AlcChild, AlcPosture, AlcStamp, AlcState, CardPlace, DATA_BITS_ACTIVE,
     DATA_BITS_THROTTLED, FRAG_TAGS_LEN, KnownStamp, LayerChange, LayerEntry, LookDir,
-    MAX_STAMINA_SEGMENTS, MobAnimation, MobStep, OWN_SPEED, OwnMigration, POS_REL_CHILD,
+    MAX_STAMINA_SEGMENTS, MobAnimation, MobStep, OWN_SPEED, OwnMigration, OwnView, POS_REL_CHILD,
     POS_REL_STEP_M, POS3_LEN, POS10_CHILD, RemoteMoveFlags, RemoteSequenceClock, RemoteStep,
     RemoteUpper, RemoteUpperClocks, SEQUENCE_TIME_REL_ZERO, SLAYER_LAYERS, SLOT0_CHILDREN,
     SLOT1_CHILDREN, SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, SPAWN_TELEPORT,
@@ -401,7 +401,8 @@ pub use storage_search::{
 pub use titles::TitlesUnlockMsg;
 pub mod transmog;
 pub use transmog::{
-    DyeEntry, TRANSMOG, TRANSMOG_CHILD, TransmogClientMsg, TransmogServerMsg, transmog_header,
+    DyeEntry, SkinError, TRANSMOG, TRANSMOG_CHILD, TransmogClientMsg, TransmogServerMsg,
+    transmog_header,
 };
 pub mod inventories;
 pub use inventories::{

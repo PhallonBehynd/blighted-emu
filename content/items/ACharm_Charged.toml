@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Charged"
+base = "PerkCharm_DmgNature"
+notes = "@place-of:NagaScalessAncientT1"
+name = "@AC_Charged"
+description = "@AD_Charged"
+icon_path = "lyshineui/images/icons/items/ammo/arrowbt2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/arrowbt2.png"
+weight = 0.0

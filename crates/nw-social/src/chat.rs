@@ -198,6 +198,8 @@ impl SocialWorld {
                 }) && self.may_chat(sender, *listener, kind)
             })
             .collect();
+        // How many players hear it, the sender among them; never what was written.
+        tracing::info!(%sender, channel = ?kind, heard_by = listeners.len(), "chat line");
         let filtered = self.filter.filter(&body).unwrap_or_default();
         let message = ChatMessage {
             sender_id: sender.hyphenated().to_string(),

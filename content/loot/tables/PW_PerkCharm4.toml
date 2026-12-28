@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_PerkCharm4"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "PerkCharm_FireStaff_MeteorShower", 2 = "PerkCharm_FireStaff_Fireball", 3 = "PerkCharm_FireStaff_Incinerate", 4 = "PerkCharm_FireStaff_Flamethrower", 5 = "PerkCharm_FireStaff_BurnOut", 6 = "PerkCharm_Sword_Upheaval", 7 = "PerkCharm_Sword_WhirlingBlade", 8 = "PerkCharm_Sword_LeapingStrike", 9 = "PerkCharm_Shield_ShieldBash", 10 = "PerkCharm_Shield_ShieldRush", 11 = "PerkCharm_Shield_DefendersResolve", 12 = "PerkCharm_GreatAxe_Charge", 13 = "PerkCharm_GreatAxe_Reap", 14 = "PerkCharm_GreatAxe_Execute", 15 = "PerkCharm_GreatAxe_Whirlwind", 16 = "PerkCharm_GreatAxe_Maelstrom", 17 = "PerkCharm_GreatAxe_GravityWell", 18 = "PerkCharm_IceGauntlet_UnbrokenWinds", 19 = "PerkCharm_IceGauntlet_UnendingThaw", 20 = "PerkCharm_IceGauntlet_IcedRefresh", 21 = "PerkCharm_IceGauntlet_DeadlyFrost", 22 = "PerkCharm_IceGauntlet_PylonBurst", 23 = "PerkCharm_IceGauntlet_HealingTomb", 24 = "PerkCharm_VoidGauntlet_VoidBlade_Lifesteal", 25 = "PerkCharm_VoidGauntlet_NullChamber_Nullify", 26 = "PerkCharm_VoidGauntlet_Scream_Disease", 27 = "PerkCharm_VoidGauntlet_DecayingOrb_ReduceBuffs", 28 = "PerkCharm_VoidGauntlet_DrainingTether_Slow", 29 = "PerkCharm_VoidGauntlet_EssenceRupture_Empower", 30 = "PerkCharm_Greatsword_DashAttack" }

@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_Electrified"
+base = "PerkCharm_DmgBack"
+socket_type = "Offense"
+perk_bucket = "ACB_Electrified"

@@ -43,7 +43,7 @@ use super::gear::ItemReason;
 use super::quest_objects::grant;
 use super::seasons::{SEASON_PASS, SeasonEvent};
 use super::status_effects::GainKind;
-use super::tradeskill::{AZOTH_CURRENCY, ONE_FIRING};
+use super::tradeskill::{AZOTH_CURRENCY, AZOTH_SALT_CURRENCY, ONE_FIRING};
 use super::wallet::CoinReason;
 use super::{Player, SimWorld, unix_ns};
 use crate::objectives::Event;
@@ -232,14 +232,25 @@ impl SimWorld {
     /// ([`nw_content::game_mode_rewards`]): its coins and character experience, its `PvP_XP`,
     /// faction reputation and tokens (each under the player's held effects), azoth, umbral
     /// shards and season experience (each to its cap), its loot table's items, its entry in the
-    /// log, and the event counts for the player's quests and season stats. An event the content
-    /// does not hold gives nothing (logged).
+    /// log, and the event counts for the player's quests and season stats. An event with a loot
+    /// limit counts on it; at the limit the player gets its limit-reached event instead
+    /// (`Arena3v3_Limit`: 40 a day). An event the content does not hold gives nothing (logged).
     pub(super) fn give_mode_event(&mut self, entity: Entity, number: u64, event: &str) {
         let content = std::sync::Arc::clone(&self.content);
         let Some(reward) = content.mode_rewards.get(event) else {
             tracing::warn!(player = number, event, "end event not in the content");
             return;
         };
+        if let Some(grant) = content.event_grants.get(event)
+            && let Some(limit) = &grant.loot_limit
+            && self.limited_firings(number, limit, ONE_FIRING) == 0
+        {
+            tracing::info!(player = number, event, limit = %limit, "end event at its daily limit");
+            if let Some(reached) = grant.limit_reached.as_deref().filter(|id| *id != event) {
+                self.give_mode_event(entity, number, reached);
+            }
+            return;
+        }
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             let wallet = Reward {
                 coins: reward.coins,
@@ -255,6 +266,11 @@ impl SimWorld {
         let gains = [
             (PVP_XP, GainKind::Progression, reward.pvp_xp),
             (AZOTH_CURRENCY, GainKind::Azoth, reward.azoth),
+            (
+                AZOTH_SALT_CURRENCY,
+                GainKind::Progression,
+                reward.azoth_salt,
+            ),
             (UMBRAL_CURRENCY, GainKind::Progression, reward.umbral),
             (SEASON_PASS, GainKind::Progression, reward.seasons_xp),
         ];
@@ -271,9 +287,19 @@ impl SimWorld {
             .item
             .clone()
             .map(|item| {
-                self.give_loot_listed(number, vec![item], ItemReason::GameEvent, self.server_ms)
+                let why = ItemReason::GameEvent;
+                self.give_loot_tagged(number, vec![item], &reward.loot_tags, why, self.server_ms)
             })
             .unwrap_or_default();
+        tracing::info!(
+            player = number,
+            event,
+            pvp_xp = reward.pvp_xp,
+            azoth_salt = reward.azoth_salt,
+            umbral = reward.umbral,
+            ?items,
+            "end event given"
+        );
         let granted = GrantedEvent {
             coins: reward.coins,
             mode_coins: reward.coins > 0,

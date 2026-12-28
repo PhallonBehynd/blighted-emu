@@ -1427,6 +1427,13 @@ pub struct Character {
     /// A traversal action its runner started that the body did not take up yet.
     #[serde(with = "traversal_form::start")]
     traversal_start: Option<(Traversal, TraversalClip)>,
+    /// The last place where it walked on a floor that does not hold it fast
+    /// ([`Character::leave_wedge`]).
+    #[serde(skip)]
+    free_place: Option<Position>,
+    /// How long its keys moved it nowhere since then, s.
+    #[serde(skip)]
+    held_fast_s: f32,
     /// It swims: it ended the record before at the swim depth.
     swimming: bool,
     dodge_held: bool,
@@ -2429,6 +2436,29 @@ pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: Caps
         && middle_line_free()
 }
 
+/// How far a body gets in some direction from a place that does not hold it, m
+/// ([`Character::held_at`]).
+const WEDGE_FREE_M: f32 = 0.1;
+/// The records it tries in each direction, and the length of one, s.
+const WEDGE_TRY_RECORDS: u8 = 12;
+const WEDGE_TRY_RECORD_S: f32 = 1.0 / 30.0;
+/// How far past a vault's end, and back from it, a free place is looked for, m
+/// ([`Character::leave_vault_gap`]).
+const VAULT_FREE_SEARCH_M: f32 = 2.0;
+/// How far over or under the vault's end such a place may lie, m.
+const VAULT_FREE_DROP_M: f32 = 2.0;
+/// The step of that search, m.
+const VAULT_FREE_STEP_M: f32 = 0.1;
+/// How long a wedged body's keys move it nowhere before it goes back to where it last walked, s
+/// ([`Character::leave_wedge`]).
+const WEDGED_S: f32 = 1.0;
+
+/// A body slower than this on the ground plane goes nowhere, m/s: in a gap it still creeps by the
+/// room it has there.
+const WEDGED_CREEP_MPS: f32 = 0.2;
+/// How far it goes from the last place it can go back to before the next is noted, m.
+const FREE_PLACE_EVERY_M: f32 = 0.5;
+
 /// How far from an asked place [`landing_place`] looks for a free floor, m.
 const LANDING_SEARCH_M: f32 = 40.0;
 /// The step between the rings of [`landing_place`] and between the places on a ring, m.
@@ -2469,8 +2499,8 @@ pub fn landing_place(
             )
         })
     });
-    places.find_map(|(x, y)| {
-        let floor = ground.floor_at(x, y, asked.z + LANDING_ABOVE_M)?;
+    let stands = |x: f32, y: f32, above_m: f32| {
+        let floor = ground.floor_at(x, y, asked.z + above_m)?;
         let dry = ground
             .water_surface(x, y, sea_level_m)
             .is_none_or(|surface| floor >= surface);
@@ -2485,7 +2515,10 @@ pub fn landing_place(
             });
         (dry && !body_inside_solid && capsule_fits(ground, feet, CapsuleShape::Default))
             .then_some(feet)
-    })
+    };
+    // The storey that was asked for comes before the roof over it (live 2026-12-25: a player
+    // moved into a room of a ruin landed on its roof twice).
+    places.find_map(|(x, y)| stands(x, y, STEP_UP_M).or_else(|| stands(x, y, LANDING_ABOVE_M)))
 }
 
 /// Whether the middle line of the capsule of `shape` with its feet at `feet` is free of the
@@ -2544,6 +2577,8 @@ impl Character {
             step_up: None,
             traversal: None,
             traversal_start: None,
+            free_place: None,
+            held_fast_s: 0.0,
             swimming: false,
             dodge_held: false,
             dash_s: 0.0,
@@ -2630,6 +2665,11 @@ impl Character {
     /// It gets off its mount.
     pub const fn dismount(&mut self) {
         self.mount = None;
+    }
+
+    /// The traversal action that moves the body now.
+    pub const fn traversal_now(&self) -> Option<Traversal> {
+        self.traversal
     }
 
     /// Whether it rides a mount.
@@ -2920,6 +2960,8 @@ impl Character {
     /// Puts it at `at` standing on its floor (a server move: a spawn, a teleport, a push).
     pub const fn stand_at(&mut self, at: Position) {
         self.position = at;
+        self.free_place = None;
+        self.held_fast_s = 0.0;
         self.speed_mps = 0.0;
         self.vertical = Vertical::Grounded;
         self.dodge = None;
@@ -2931,6 +2973,8 @@ impl Character {
     /// it fell).
     pub const fn drop_at(&mut self, at: Position) {
         self.position = at;
+        self.free_place = None;
+        self.held_fast_s = 0.0;
         self.speed_mps = 0.0;
         self.vertical = Vertical::Falling(0.0);
         self.dodge = None;
@@ -2987,6 +3031,7 @@ impl Character {
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
     ) -> [f32; 2] {
+        let level = ground;
         let ground = &RoundBottom::new(ground, PLAYER_RADIUS_M, STEP_UP_M);
         let CharacterInput { intent, yaw, dt_s } = input;
         let intent = if self.mount.is_some() {
@@ -2996,7 +3041,11 @@ impl Character {
         };
         self.turn_body((yaw, yaw + intent.stick_turn_rad), intent.walk, dt_s);
         if let Some((traversal, clip)) = self.traversal_start.take() {
-            self.start_traversal(traversal, clip, intent, ground);
+            // The obstacle is the one its runner read: on the level's own floors, not on those
+            // of the round bottom. Live 2026-12-24 20:12:17 UTC at 8852.17 2211.96: the runner
+            // and the client vaulted, the round floors showed no vault there, and the body went
+            // up and down on its place.
+            self.start_traversal(traversal, clip, intent, level);
         }
         if self.traversal.is_none()
             && self.step_up.is_some_and(|step_up| {
@@ -3005,6 +3054,7 @@ impl Character {
         {
             self.step_up = None;
             self.settle_after_climb(ground);
+            self.leave_vault_gap(level, sea_level_m);
         }
         if let Some(step_up) = self.step_up {
             self.jump_held = intent.jump;
@@ -3018,7 +3068,16 @@ impl Character {
             self.stop_ticks = 0;
             self.stopped_from_short = false;
             self.was_accelerating = false;
-            return self.step_up_step(step_up, dt_s, ground);
+            let start = self.position;
+            let moved = self.step_up_step(step_up, dt_s, ground);
+            if self.step_up.is_none() {
+                self.leave_rock(level);
+            }
+            if self.step_up.is_none() && matches!(step_up.climb, Climb::Vault { .. }) {
+                self.leave_vault_gap(level, sea_level_m);
+                return [self.position.x - start.x, self.position.y - start.y];
+            }
+            return moved;
         }
         if intent.walk_toggle {
             self.walking = !self.walking;
@@ -3287,7 +3346,11 @@ impl Character {
             self.jump_delay_s = JUMP_DELAY_S;
         }
         self.position = next;
-        [next.x - start.x, next.y - start.y]
+        let moved = [next.x - start.x, next.y - start.y];
+        if driven.is_none() {
+            self.leave_wedge(intent.moves(), moved, dt_s, level, sea_level_m);
+        }
+        moved
     }
 
     /// A record held by a running action's key motion ([`ActionMotion::key_hold_brake_mps2`]):
@@ -4304,8 +4367,18 @@ impl Character {
         ground: &(impl Ground + ?Sized),
     ) {
         let at = self.position;
-        let Some(ledge) = TraversalFacts::ahead(ground, at, self.traversal_way).of(traversal)
-        else {
+        let facts = TraversalFacts::ahead(ground, at, self.traversal_way);
+        let Some(ledge) = facts.of(traversal) else {
+            // The runner and the client climb and the body does not: live 2026-12-24 20:12:17
+            // UTC at 8852.17 2211.96, cause Unknown.
+            tracing::info!(
+                ?traversal,
+                ?at,
+                way = ?self.traversal_way,
+                vertical = ?self.vertical,
+                ?facts,
+                "a climb started with no obstacle ahead of the body"
+            );
             return;
         };
         let onto_top_m = ledge.face_m + PLAYER_RADIUS_M;
@@ -4353,6 +4426,160 @@ impl Character {
                 self.vertical = Vertical::Grounded;
             }
             _ => self.vertical = Vertical::Falling(0.0),
+        }
+    }
+
+    /// Whether a body on foot at `at` gets out in no direction: it walks [`WEDGE_TRY_RECORDS`]
+    /// each way by the same rules as the player's own, its present heading first.
+    fn held_at(&self, at: Position, ground: &(impl Ground + ?Sized), sea_level_m: f32) -> bool {
+        const WAYS: u8 = 8;
+        let ahead = (-self.heading[0]).atan2(self.heading[1]);
+        (0..WAYS).all(|way| {
+            let mut body = Self::new(at);
+            // The try looks for no way out itself.
+            body.free_place = Some(at);
+            body.held_fast_s = f32::NEG_INFINITY;
+            let input = CharacterInput {
+                intent: Intent {
+                    forward: 1,
+                    ..Intent::default()
+                },
+                yaw: ahead + std::f32::consts::TAU * f32::from(way) / f32::from(WAYS),
+                dt_s: WEDGE_TRY_RECORD_S,
+            };
+            (0..WEDGE_TRY_RECORDS).all(|_| {
+                body.step(input, ground, sea_level_m);
+                body.position.horizontal_distance(at) < WEDGE_FREE_M
+            })
+        })
+    }
+
+    /// Where a vault ended over a gap that holds a body fast ([`Self::held_at`] on the floor it
+    /// would come down on), puts it on the nearest free floor along its way instead, past the
+    /// vault's end or back on the obstacle. Live 2026-12-24 20:07:03 UTC: a vault ended over a
+    /// gap between rocks at 8841.35 2221.38, the body fell 3.8 m into it and no key or jump
+    /// moved it again.
+    fn leave_vault_gap(&mut self, ground: &(impl Ground + ?Sized), sea_level_m: f32) {
+        let at = self.position;
+        let shape = self.capsule_shape();
+        let under = |at: Position| {
+            ground
+                .round_floor_at(at.x, at.y, at.z, PLAYER_RADIUS_M, STEP_UP_M)
+                .map(|floor| Position { z: floor, ..at })
+        };
+        if !under(at).is_some_and(|floor| self.held_at(floor, ground, sea_level_m)) {
+            return;
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a few dozen places"
+        )]
+        let places = (VAULT_FREE_SEARCH_M / VAULT_FREE_STEP_M) as u16;
+        let free = (1..=places)
+            .flat_map(|place| {
+                let off_m = f32::from(place) * VAULT_FREE_STEP_M;
+                [off_m, -off_m]
+            })
+            .filter_map(|off_m| {
+                under(Position {
+                    x: at.x + self.heading[0] * off_m,
+                    y: at.y + self.heading[1] * off_m,
+                    z: at.z,
+                })
+            })
+            .find(|place| {
+                (place.z - at.z).abs() <= VAULT_FREE_DROP_M
+                    && !ground.inside_solid(Position {
+                        z: place.z + STEP_UP_M,
+                        ..*place
+                    })
+                    && capsule_fits(ground, *place, shape)
+                    && !self.held_at(*place, ground, sea_level_m)
+            });
+        if let Some(free) = free {
+            self.position = free;
+            self.vertical = Vertical::Grounded;
+        }
+    }
+
+    /// Puts a body that stands inside a rock on top of it: a solid is round its knee and its
+    /// middle, and that rock's own top lies no higher than the body's. Live 2026-12-25 19:15:57
+    /// UTC (`06A_MSQ_14_SolveMapPuzzle`): a mantle at 9801.4 2650.7 ended on a ledge at 63.0
+    /// inside a boulder whose top is at 64.5, and no key moved the player for three minutes.
+    fn leave_rock(&mut self, ground: &(impl Ground + ?Sized)) -> bool {
+        let at = self.position;
+        let shape = self.capsule_shape();
+        let inside = |feet: Position| {
+            [STEP_UP_M, shape.height_m() / 2.0]
+                .into_iter()
+                .all(|over_m| {
+                    ground.inside_solid(Position {
+                        z: feet.z + over_m,
+                        ..feet
+                    })
+                })
+        };
+        if self.swimming || !inside(at) {
+            return false;
+        }
+        let top = ground
+            .floor_at(at.x, at.y, at.z + shape.height_m())
+            .map(|floor| Position { z: floor, ..at })
+            .filter(|top| {
+                top.z - at.z > STEP_UP_M && !inside(*top) && has_head_room(ground, *top, shape)
+            });
+        if let Some(top) = top {
+            self.position = top;
+            self.vertical = Vertical::Grounded;
+        }
+        top.is_some()
+    }
+
+    /// Takes the body out of a gap that holds it on every side ([`Self::held_at`]): when its keys
+    /// moved it nowhere for [`WEDGED_S`], it stands again where it last walked on a floor. `keys`
+    /// says whether a move key or the stick was held in the record of `dt_s` that ended here,
+    /// `moved` how it moved in it.
+    fn leave_wedge(
+        &mut self,
+        keys: bool,
+        moved: [f32; 2],
+        dt_s: f32,
+        ground: &(impl Ground + ?Sized),
+        sea_level_m: f32,
+    ) {
+        if moved[0].hypot(moved[1]) > WEDGED_CREEP_MPS * dt_s {
+            self.held_fast_s = self.held_fast_s.min(0.0);
+            let far = self
+                .free_place
+                .is_none_or(|free| free.horizontal_distance(self.position) > FREE_PLACE_EVERY_M);
+            if far
+                && self.is_grounded()
+                && !self.swimming
+                && !self.held_at(self.position, ground, sea_level_m)
+            {
+                self.free_place = Some(self.position);
+            }
+            return;
+        }
+        if !keys || self.swimming {
+            return;
+        }
+        // The jumps on the spot count too (live 2026-12-24 21:55:35 UTC: a player jumped in a
+        // rock crevice at 9250.8 2411.6 for 8 s); it goes back once it stands again.
+        self.held_fast_s += dt_s;
+        if self.held_fast_s < WEDGED_S || !self.is_grounded() {
+            return;
+        }
+        self.held_fast_s = 0.0;
+        if self.leave_rock(ground) {
+            return;
+        }
+        if let Some(free) = self.free_place
+            && self.held_at(self.position, ground, sea_level_m)
+        {
+            self.position = free;
+            self.speed_mps = 0.0;
         }
     }
 
@@ -4405,6 +4632,22 @@ impl Character {
             y: start.y + step_up.direction[1] * distance,
             z: step_up.from_m + step_up.rise_m * lift,
         };
+        if !matches!(step_up.climb, Climb::Vault { .. }) {
+            // A wall that stands higher than the obstacle's top stops the climb: asked with the
+            // feet at that top, where the obstacle itself is no side. Live 2026-12-26 01:52:11
+            // UTC at 9341.3 2238.1: a mantle onto a ledge 0.6 m deep went on into the block
+            // behind it, and its end put the body 1.3 m up onto that block in one record.
+            let top_m = step_up.from_m + step_up.rise_m;
+            let slide = slide_along_solids(
+                ground,
+                Position { z: top_m, ..start },
+                Position { z: top_m, ..next },
+                self.capsule_shape(),
+                None,
+            );
+            next.x = slide.end.x;
+            next.y = slide.end.y;
+        }
         self.heading = step_up.direction;
         self.speed_mps = distance / dt_s;
         let over = end_s + dt_s / 2.0 >= length_s;
@@ -8141,6 +8384,158 @@ mod tests {
         );
     }
 
+    /// A boulder over the whole ground, its top at `TOP_M`, with a floor inside it at 0 m.
+    struct HollowRock;
+    impl HollowRock {
+        const TOP_M: f32 = 1.5;
+    }
+    impl Ground for HollowRock {
+        fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+            Some(0.0)
+        }
+        fn floor_at(&self, _x: f32, _y: f32, z: f32) -> Option<f32> {
+            Some(if z + STEP_UP_M >= Self::TOP_M {
+                Self::TOP_M
+            } else {
+                0.0
+            })
+        }
+        fn inside_solid(&self, at: Position) -> bool {
+            at.z < Self::TOP_M
+        }
+    }
+
+    #[test]
+    fn a_body_inside_a_rock_comes_out_on_its_top() {
+        let at = |z: f32| Position { x: 0.0, y: 0.0, z };
+        let mut inside = Character::new(at(0.0));
+        assert!(inside.leave_rock(&HollowRock));
+        assert!((inside.position().z - HollowRock::TOP_M).abs() < CLOSE);
+        assert!(!inside.leave_rock(&HollowRock), "on it, it stays");
+        let mut on_flat = Character::new(at(0.0));
+        assert!(!on_flat.leave_rock(&Flat), "no rock");
+    }
+
+    /// Four walls round the origin that leave a body no way, `top_m` high, on a floor at 0 m.
+    fn pit(top_m: f32) -> impl Ground {
+        const HALF_M: f32 = 0.42;
+        let wall = |face: [f32; 2], turn: f32| Block {
+            face,
+            turn,
+            half_width_m: WALL_HALF_WIDTH_M,
+            half_depth_m: WALL_HALF_DEPTH_M,
+            bottom_m: 0.0,
+            top_m,
+        };
+        let quarter = std::f32::consts::FRAC_PI_2;
+        blocks(&[
+            wall([0.0, HALF_M], 0.0),
+            wall([HALF_M, 0.0], -quarter),
+            wall([0.0, -HALF_M], 2.0 * quarter),
+            wall([-HALF_M, 0.0], quarter),
+        ])
+    }
+
+    #[test]
+    fn a_body_wedged_on_every_side_goes_back_to_where_it_last_walked() {
+        const DEEP_M: f32 = 4.0;
+        let ground = pit(DEEP_M);
+        let at = Position {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let mut character = Character::new(at);
+        assert!(character.held_at(at, &ground, SEA), "the pit holds it");
+        let walked = Position {
+            y: 2.0,
+            z: DEEP_M,
+            ..at
+        };
+        assert!(!character.held_at(walked, &ground, SEA), "the top is free");
+        character.free_place = Some(walked);
+        for _ in 0..SETTLE {
+            character.step(input(0, 0), &ground, SEA);
+        }
+        assert_eq!(character.position(), at, "with no key held it stays");
+        for _ in 0..40 {
+            character.step(input(1, 0), &ground, SEA);
+        }
+        assert!(
+            (character.position().z - DEEP_M).abs() < CLOSE,
+            "out of the pit: {:?}",
+            character.position()
+        );
+    }
+
+    #[test]
+    fn a_wedged_body_that_keeps_jumping_goes_back_too() {
+        const DEEP_M: f32 = 4.0;
+        /// Two seconds: at most the held second and the end of the jump it ends in.
+        const RECORDS: usize = 60;
+        let ground = pit(DEEP_M);
+        let at = Position {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let mut character = Character::new(at);
+        character.free_place = Some(Position {
+            y: 2.0,
+            z: DEEP_M,
+            ..at
+        });
+        let mut left_floor = false;
+        for record in 0..RECORDS {
+            let mut keys = input(1, 0);
+            keys.intent.jump = record % 2 == 0;
+            character.step(keys, &ground, SEA);
+            left_floor |= !character.is_grounded();
+        }
+        assert!(left_floor, "it jumped");
+        assert!(
+            character.position().z >= DEEP_M - CLOSE,
+            "out of the pit: {:?}",
+            character.position()
+        );
+    }
+
+    #[test]
+    fn a_vault_that_ends_over_a_pit_puts_the_body_on_a_free_floor() {
+        const DEEP_M: f32 = 4.0;
+        let ground = pit(DEEP_M);
+        let over = Position {
+            x: 0.0,
+            y: 0.0,
+            z: DEEP_M,
+        };
+        let mut character = Character::new(over);
+        character.heading = [0.0, 1.0];
+        character.settle_after_climb(&ground);
+        character.leave_vault_gap(&ground, SEA);
+        let at = character.position();
+        assert!((at.z - DEEP_M).abs() < CLOSE && at.y.abs() > 0.1, "{at:?}");
+        assert!(!character.held_at(at, &ground, SEA));
+    }
+
+    #[test]
+    fn one_wall_holds_no_body_fast() {
+        let ground = blocks(&[Block {
+            face: [0.0, 0.42],
+            turn: 0.0,
+            half_width_m: WALL_HALF_WIDTH_M,
+            half_depth_m: WALL_HALF_DEPTH_M,
+            bottom_m: 0.0,
+            top_m: 3.0,
+        }]);
+        let at = Position {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        assert!(!Character::new(at).held_at(at, &ground, SEA));
+    }
+
     /// The records of 1.5 s, the time the glide tests walk.
     const GLIDE_RECORDS: u32 = 45;
 
@@ -8522,6 +8917,21 @@ mod tests {
             landing_place(&open, asked, SEA_OVER_M),
             None,
             "all under the sea"
+        );
+        /// A roof over the asked place, 2.6 m up, within the reach of a floor above it.
+        const ROOF_M: f32 = 2.6;
+        let roofed = blocks(&[Block {
+            face: [0.0, -5.0],
+            turn: 0.0,
+            half_width_m: 5.0,
+            half_depth_m: 5.0,
+            bottom_m: ROOF_M - 0.2,
+            top_m: ROOF_M,
+        }]);
+        assert_eq!(
+            landing_place(&roofed, asked, SEA_UNDER_M),
+            Some(asked),
+            "the room, not its roof"
         );
         let trunk = blocks(&[Block {
             face: [0.0, -TRUNK_HALF_M],
@@ -10048,6 +10458,95 @@ mod tests {
     #[cfg(feature = "local-data")]
     fn amrine() -> (crate::LevelGround<std::sync::Arc<nw_world::WorldFile>>, f32) {
         crate::test_support::installed_player_ground("nw_dungeon_windsward_00")
+    }
+
+    /// The ruin of `06A_MSQ_16` (Shrine of Kochab), player reports of 2026-12-26 ("unable to
+    /// jump and ascend, acts like barrier"): the block 1.295 m over the ledge at 174.8 m is a
+    /// mantle, and a mantle onto that ledge stays out of the block behind it.
+    #[test]
+    #[cfg(feature = "local-data")]
+    fn the_kochab_ruin_s_ledge_and_the_block_behind_it_are_climbed_one_after_the_other() {
+        const LEDGE_M: f32 = 174.8;
+        const BLOCK_M: f32 = 176.1;
+        const NEAR_M: f32 = 0.06;
+        const RECORD_S: f32 = 1.0 / 30.0;
+        let (ground, sea) = crate::test_support::installed_player_ground("newworld_vitaeeterna");
+        let keys = |jump: bool, yaw: f32| CharacterInput {
+            intent: Intent {
+                forward: 1,
+                jump,
+                ..Intent::default()
+            },
+            yaw,
+            dt_s: RECORD_S,
+        };
+        // The places and ways of players 132, 134 and 135 as their mantles onto the ledge started.
+        let mut faults = Vec::new();
+        let mut climbed = 0;
+        for (x, y, z, yaw) in [
+            (9340.52_f32, 2237.64_f32, 172.46_f32, -1.43_f32),
+            (9340.08, 2235.87, 172.49, -0.80),
+            (9339.72, 2236.09, 172.49, -0.35),
+            (9341.98, 2236.13, 172.43, 0.382),
+            (9340.55, 2237.59, 172.65, -0.65),
+        ] {
+            let mut body = Character::new(Position { x, y, z });
+            body.step(keys(false, yaw), &ground, sea);
+            body.set_traversal(Some(Traversal::Mantle), TraversalClip::MantleLow);
+            body.step(keys(true, yaw), &ground, sea);
+            if !body.is_stepping_up() {
+                eprintln!("no mantle from {x} {y} {yaw}: {:?}", body.position());
+                continue;
+            }
+            climbed += 1;
+            let mut highest_step_m = 0.0_f32;
+            while body.is_stepping_up() {
+                let before = body.position().z;
+                body.step(keys(false, yaw), &ground, sea);
+                highest_step_m = highest_step_m.max(body.position().z - before);
+            }
+            body.set_traversal(None, TraversalClip::MantleLow);
+            for _ in 0..3 {
+                let before = body.position().z;
+                body.step(keys(false, yaw), &ground, sea);
+                highest_step_m = highest_step_m.max(body.position().z - before);
+            }
+            let at = body.position();
+            eprintln!("from {x} {y} {yaw}: {at:?}, highest step {highest_step_m}");
+            if (at.z - LEDGE_M).abs() >= NEAR_M || highest_step_m >= 0.5 {
+                faults.push((x, y, yaw, at, highest_step_m));
+            }
+        }
+        assert!(climbed >= 2, "mantles onto the ledge: {climbed}");
+        assert!(faults.is_empty(), "{faults:?}");
+        // From the ledge, at the block.
+        let ledge = Position {
+            x: 9341.0,
+            y: 2237.1,
+            z: LEDGE_M + 0.01,
+        };
+        let way = heading_of(-0.80);
+        let facts = TraversalFacts::ahead(&ground, ledge, way);
+        let mantle = facts.mantle.expect("the block is a mantle");
+        assert!(
+            (ledge.z + mantle.rise_m - BLOCK_M).abs() < NEAR_M,
+            "{mantle:?}"
+        );
+        let mut body = Character::new(ledge);
+        body.step(keys(false, -0.80), &ground, sea);
+        body.set_traversal(Some(Traversal::Mantle), TraversalClip::MantleLow);
+        body.step(keys(true, -0.80), &ground, sea);
+        while body.is_stepping_up() {
+            body.step(keys(false, -0.80), &ground, sea);
+        }
+        let at = body.position();
+        assert!((at.z - BLOCK_M).abs() < NEAR_M, "on the block: {at:?}");
+    }
+
+    /// The direction of `yaw` in the ground plane (0 faces +y).
+    #[cfg(feature = "local-data")]
+    fn heading_of(yaw: f32) -> [f32; 2] {
+        [-yaw.sin(), yaw.cos()]
     }
 
     /// The ground of the open world, `newworld_vitaeeterna`, as its players walk it.

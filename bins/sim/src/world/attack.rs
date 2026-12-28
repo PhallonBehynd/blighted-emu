@@ -33,6 +33,7 @@ use nw_content::combat::{
     RangedBlock, WeaponRow,
 };
 use nw_content::passive_abilities::Trigger;
+use nw_content::perk_effects::DamageConversion;
 use nw_content::player_attacks::{
     AttackHit, AttackKind, AttackMotion, BasicAttack, GritWindow, Homing, MeleeShape, Stance,
 };
@@ -52,7 +53,7 @@ use nw_sim_core::character::swim_floor;
 use nw_sim_core::tracking::DODGE_BUFFER_MS;
 use nw_sim_core::{
     AmongCharacters, CharacterBody, Damage, Ground, Health, LevelGround, PlayerAttack,
-    TUTORIAL_START, TrackedBody, armor_rating, armor_share, mob_hit, player_hit,
+    TUTORIAL_START, TrackedBody, armor_rating, armor_share, clear_between, mob_hit, player_hit,
     weapon_damage_scale,
 };
 
@@ -132,6 +133,28 @@ fn rent_share(share: f64, scale: f64, category: DamageCategory) -> f64 {
     armor / (armor + 1.0)
 }
 
+impl Player {
+    /// Whether the grit of the basic attack or the ability strike it plays is on at `now_ms`.
+    /// The abilities' windows are in their own strikes (build 25810808: 35 actions, among them
+    /// the great axe's Whirlwind, the war hammer's Clear Out and the sword's Shield Rush).
+    pub(super) fn grit_on(&self, now_ms: u64) -> bool {
+        [&self.attack_playing, &self.ability_playing]
+            .into_iter()
+            .flatten()
+            .any(|playing| playing.grit_on(now_ms))
+    }
+
+    /// When its newest basic attack or ability strike started; 0 before the first.
+    pub(super) fn attack_started_ms(&self) -> u64 {
+        [&self.attack_playing, &self.ability_playing]
+            .into_iter()
+            .flatten()
+            .map(|playing| playing.started_ms)
+            .max()
+            .unwrap_or_default()
+    }
+}
+
 /// The visual script of a heal: crc32 of `potionheal` (retail 608 after the potion).
 const HEAL_SCRIPT: u32 = 0xf7e1_e0d6;
 /// Microseconds per millisecond.
@@ -168,6 +191,8 @@ pub(super) struct PlayingAttack {
     block_disabled_ms: Vec<[u64; 2]>,
     /// [`BasicAttack::grit`].
     grit: Vec<GritWindow>,
+    /// The number of its ability strike; `None` for a basic attack.
+    strike: Option<u64>,
 }
 
 impl PlayingAttack {
@@ -179,7 +204,26 @@ impl PlayingAttack {
             dodge_cancel_ms: attack.dodge_cancel_ms.clone(),
             block_disabled_ms: attack.block_disabled_ms.clone(),
             grit: attack.grit.clone(),
+            strike: None,
         }
+    }
+
+    /// An attack of `length_ms` that started at `started_ms`, with no windows.
+    #[cfg(test)]
+    pub(super) const fn plain(started_ms: u64, length_ms: u64) -> Self {
+        Self {
+            started_ms,
+            length_ms,
+            dodge_cancel_ms: None,
+            block_disabled_ms: Vec::new(),
+            grit: Vec::new(),
+            strike: None,
+        }
+    }
+
+    /// Whether it still plays at `now_ms`: the player keeps its last attack after its end.
+    pub(super) const fn plays(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.started_ms) < self.length_ms
     }
 
     /// Whether its grit is on at `now_ms` ([`BasicAttack::grit`], its conditions read at its
@@ -1206,6 +1250,22 @@ pub(super) const fn amount_of(amount: u32) -> f32 {
 /// 1.5 m, inside every creature's reach).
 const LUNGE_GAP_M: f32 = 0.4;
 
+/// How much farther than in the game's files the melee attacks of the daggers reach, m. Own rule
+/// (the user, 2026-12-26: "i almost have to be right on top of the enemy to apply damage"): with
+/// it the opening attack reaches as far as the rapier's (3.3 m with its step ahead). Under the
+/// width of the smallest blade (0.8 m), so the two sweeps leave no gap between them.
+const DAGGER_LONGER_M: f32 = 0.75;
+/// What the damage rows of the daggers begin with.
+const DAGGER_ROW: &str = "Dagger_";
+
+/// The longer reach of `attack` ([`DAGGER_LONGER_M`]); `None` for the other weapons.
+fn longer_reach_m(attack: &BasicAttack) -> Option<f32> {
+    attack
+        .damage_row
+        .starts_with(DAGGER_ROW)
+        .then_some(DAGGER_LONGER_M)
+}
+
 /// Where the motion `motion` of an attack carries a player's body that started it at `start`,
 /// `since_ms` after its start, facing `facing`: its offset (right and forward) turned to that
 /// facing, the forward travel stopped where the body would touch the homing target's (`target`,
@@ -1533,6 +1593,9 @@ pub(super) struct PlayerSwing {
     /// An ability's hit: its number in the player's ability run, which cuts it
     /// ([`super::abilities::AbilityEvent::StrikeCut`]).
     strike: Option<u64>,
+    /// A later shot of an ability ([`BasicAttack::later_shots`]): it takes the player's aim as it
+    /// fires, for the player turns between the shots.
+    aims_as_it_fires: bool,
     /// When its action stopped: it strikes nothing after this ([`SimWorld::cut_ability_strike`]).
     cut_ms: Option<u64>,
     pub(super) attack: BasicAttack,
@@ -2037,7 +2100,17 @@ impl SimWorld {
         let mods = self.passive_hit_mods(entity, target, &hit_triggers, Some(row_key), now_ms);
         let armor_share = rent_share(
             self.worn_armor_share(target, number, row.category),
-            self.player_armor_scale(target_entity, row.category) * mods.armor_scale(),
+            (self.player_armor_scale(target_entity, row.category)
+                + self
+                    .passive_hit_mods(
+                        target_entity,
+                        number,
+                        &[Trigger::HitTaken],
+                        Some(row_key),
+                        now_ms,
+                    )
+                    .own_armor_against(row.category == DamageCategory::Elemental))
+                * mods.armor_scale(),
             row.category,
         );
         let attack = PlayerAttack {
@@ -2050,6 +2123,24 @@ impl SimWorld {
             ..attack
         };
         let crit = attack.rolls_crit(&mut self.dice);
+        // The target's own passives take from a crit on it (`CritDamageReduction`).
+        let attack = if crit {
+            let softened = self
+                .passive_hit_mods(
+                    target_entity,
+                    number,
+                    &[Trigger::CritTaken],
+                    Some(row_key),
+                    now_ms,
+                )
+                .crit_taken;
+            PlayerAttack {
+                crit_multiplier: (attack.crit_multiplier - softened).max(1.0),
+                ..attack
+            }
+        } else {
+            attack
+        };
         let crit_mods = if crit {
             self.passive_hit_mods(entity, target, &[Trigger::Crit], Some(row_key), now_ms)
         } else {
@@ -2071,7 +2162,26 @@ impl SimWorld {
                 now_ms,
             )
             .taken_scale();
-        let scale = pvp_factor * taken * self.player_hit_scale(entity, target, tag);
+        let worn = [
+            DamageCategory::Physical,
+            DamageCategory::Elemental,
+            DamageCategory::True,
+        ]
+        .map(|category| (category, self.worn_armor_share(target, number, category)));
+        let converted = self.converted_scale(entity, (tag, row.category), |tag, category| {
+            let share = worn
+                .iter()
+                .find(|(own, _)| *own == category)
+                .map_or(0.0, |(_, share)| *share);
+            let kept = 1.0
+                - rent_share(
+                    share,
+                    self.player_armor_scale(target_entity, category) * mods.armor_scale(),
+                    category,
+                );
+            kept * self.player_hit_scale(entity, target, tag)
+        });
+        let scale = pvp_factor * taken * converted * self.player_hit_scale(entity, target, tag);
         // A hit of a few thousand points.
         #[allow(
             clippy::cast_possible_truncation,
@@ -2400,6 +2510,12 @@ impl SimWorld {
             .collect();
         let mods = self.passive_hit_mods(entity, target, &hit_triggers, Some(row_key), now_ms);
         let armor_share = rent_share(plain_share, rend * mods.armor_scale(), row.category);
+        // An upgrade deals its own row in place of the hit's (`DamageTableRowOverride`).
+        let data = Arc::clone(&self.combat.data);
+        let row = mods
+            .hit_row
+            .and_then(|damage_id| data.attack_in_place(row, damage_id))
+            .unwrap_or(row);
         let (crit_chance, crit_multiplier) = self.player_crit(entity, &weapon);
         let (crit_chance, crit_multiplier) = (
             if aim.headshot || aim.behind {
@@ -2490,7 +2606,27 @@ impl SimWorld {
             1.0
         };
         let effects_scale = self.player_hit_scale(entity, target, tag) * mob_taken;
-        let through = block.map_or(1.0, |guard| f64::from(1.0 - guard.mitigation));
+        let converted = self.converted_scale(entity, (tag, row.category), |tag, category| {
+            let plain = held.zip(self.combat.data.level(view.level)).map_or(
+                self.combat.armor_share,
+                |((_, gear_score), level)| {
+                    self::armor_share(mob_armor(level, category), gear_score)
+                },
+            );
+            let rend = self.mob_effects.get(&target).map_or(1.0, |effects| {
+                effects.armor_scale(
+                    &self.content.status_effects,
+                    category != DamageCategory::Elemental,
+                )
+            });
+            let kept = 1.0 - rent_share(plain, rend * mods.armor_scale(), category);
+            let weakness = view
+                .vitals
+                .and_then(|vitals| self.combat.data.mob_type(vitals))
+                .map_or(1.0, |kind| kind.taken_share(tag));
+            kept * weakness * self.player_hit_scale(entity, target, tag)
+        });
+        let through = block.map_or(1.0, |guard| f64::from(1.0 - guard.mitigation)) * converted;
         // A hit of a few thousand points.
         hit.amount =
             (f64::from(hit.amount) * vitals_share * effects_scale * through).round() as u32;
@@ -2501,7 +2637,26 @@ impl SimWorld {
             (hit.amount, rated),
             now_ms,
         );
-        let threat = row.threat.saturating_add(u64::from(hit.amount));
+        // A small party's hits in an expedition count for the missing players (local add-on).
+        hit.amount = self.party_scaled(target, number, hit.amount);
+        // Player report (2026-12-26): Rain of Arrows shows a few hundred where a plain shot
+        // shows 2,000, while the installed tables give it 1.5 times a quick shot.
+        tracing::info!(
+            target: "play",
+            player = number,
+            mob = target,
+            row = %row.damage_id,
+            amount = hit.amount,
+            armed = held.is_some(),
+            armor_share,
+            modifier,
+            effects_scale,
+            vitals_share,
+            crit = rolled_crit,
+            headshot = aim.headshot,
+            "player hit"
+        );
+        let threat = mods.threat(row.threat.saturating_add(u64::from(hit.amount)));
         let outcome = match &view.owner {
             None => self
                 .apply_hit(target, number, hit.amount, threat, now_ms)
@@ -2545,7 +2700,14 @@ impl SimWorld {
             }
             if view.owner.is_none() && block.is_none() {
                 self.run_mob_hit_taken((target, entity), (Some(row_key), hit.amount), now_ms);
-                self.player_hit_effects(target, number, row_key, hit.amount);
+                let unscaled = self.party_unscaled(target, number, hit.amount);
+                let in_place =
+                    self.hit_effects_override(entity, target, (&hit_triggers, row_key), now_ms);
+                self.player_hit_effects(
+                    (target, number),
+                    (RowKey::of(&row.table, &row.damage_id), in_place.as_deref()),
+                    unscaled,
+                );
             }
             if view.owner.is_none() {
                 let pull_m = row.pull.of_hit(block.is_some(), hit.crit);
@@ -2770,6 +2932,17 @@ impl SimWorld {
             .get_mut::<Player>(entity)
             .and_then(|mut player| Some(player.gear.as_mut()?.fire(now_ms)))
             .unwrap_or(false);
+        tracing::info!(
+            player = number,
+            frame = request.frame,
+            fired,
+            blast = shrapnel_blast.is_some(),
+            left = ?self
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref()?.held_loaded()),
+            "gun shot"
+        );
         if !fired {
             return refused(AttackRefusal::NoAmmo);
         }
@@ -3055,7 +3228,11 @@ impl SimWorld {
             let public = point.and_then(|point| {
                 respawn_point(point).or_else(|| self.content.travel.spawn_point(point))
             });
+            // The client's "last settlement" is a town the player has been in, however far away
+            // (user report 2026-12-26: 4.8 km, and the player came back at an unknown place).
+            let own_town = point.is_some_and(|point| self.is_own_town(entity, point));
             let out_of_reach = !self.instance_sim
+                && !own_town
                 && public.is_some_and(|[x, y, _]| {
                     died_at.horizontal_distance(Position { x, y, z: died_at.z }) > RESPAWN_REACH_M
                 });
@@ -3563,6 +3740,7 @@ impl SimWorld {
             swept_ms: None,
             strike: None,
             cut_ms: None,
+            aims_as_it_fires: false,
             start,
         };
         // The shot of a staff's cast is its spell's: the script runner casts the spell and the
@@ -3684,6 +3862,11 @@ impl SimWorld {
                 later.push(swing);
                 continue;
             }
+            if swing.aims_as_it_fires
+                && let Some(aim) = self.aim_of(&swing.attacker, now_ms)
+            {
+                swing.aim = aim;
+            }
             match self.land(&mut swing, now_ms) {
                 Landing::Done(landed) => results.extend(landed),
                 Landing::Waiting(landed) => {
@@ -3696,6 +3879,22 @@ impl SimWorld {
         self.tick_shot_entities(now_ms);
         results.extend(self.projectile_flights_due(now_ms));
         results
+    }
+
+    /// Where the player of `connection` aims at `now_ms`: its view, its lock and its camera.
+    fn aim_of(&self, connection: &ConnectionRef, now_ms: u64) -> Option<Aim> {
+        let entity = *self.by_connection.get(connection)?;
+        let player = self.world.get::<Player>(entity)?;
+        Some(Aim {
+            facing: player.view.map(|view| view.yaw),
+            pitch: player.view.map(|view| view.pitch),
+            lock_target: self
+                .world
+                .get::<Vitals>(entity)
+                .and_then(Vitals::lock_target),
+            point: fresh_aim(player.aim, now_ms),
+            camera: player.camera,
+        })
     }
 
     /// The hit `attack` of the fragment of an ability action that player `entity` started at
@@ -3757,10 +3956,13 @@ impl SimWorld {
             }
             vitals.last_shot_frame = None;
         }
-        let lock_target = self
-            .world
-            .get::<Vitals>(entity)
-            .and_then(Vitals::lock_target);
+        let playing = PlayingAttack {
+            strike: Some(strike),
+            ..PlayingAttack::of(&attack, started_ms)
+        };
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.ability_playing = Some(playing);
+        }
         let start = self
             .world
             .get::<Body>(entity)
@@ -3768,15 +3970,12 @@ impl SimWorld {
         let Some(player) = self.world.get::<Player>(entity) else {
             return;
         };
+        let Some(aim) = self.aim_of(&player.connection, started_ms) else {
+            return;
+        };
         let swing = PlayerSwing {
             attacker: player.connection.clone(),
-            aim: Aim {
-                facing: player.view.map(|view| view.yaw),
-                pitch: player.view.map(|view| view.pitch),
-                lock_target,
-                point: fresh_aim(player.aim, started_ms),
-                camera: player.camera,
-            },
+            aim,
             kind: None,
             attack,
             started_ms,
@@ -3785,6 +3984,7 @@ impl SimWorld {
             swept_ms: None,
             strike: Some(strike),
             cut_ms: None,
+            aims_as_it_fires: false,
             start,
         };
         tracing::info!(
@@ -3800,7 +4000,19 @@ impl SimWorld {
         let keys_from_ms = swing.attack.next_attack_from_ms() as f32;
         let connection = swing.attacker.clone();
         if !spread_shot {
+            // Each further shot of the fragment fires at its own time ([`SimWorld::land`]).
+            let later: Vec<PlayerSwing> = swing
+                .attack
+                .later_attacks()
+                .into_iter()
+                .map(|attack| PlayerSwing {
+                    attack,
+                    aims_as_it_fires: true,
+                    ..swing.clone()
+                })
+                .collect();
             self.player_swings.push(swing);
+            self.player_swings.extend(later);
         }
         // The fragment's root motion moves the body from the fragment's start, with the records
         // since then taken again ([`nw_sim_core::TrackedBody::start_steered_motion`]).
@@ -3873,6 +4085,13 @@ impl SimWorld {
             {
                 swing.cut_ms = Some(swing.cut_ms.map_or(now_ms, |cut_ms| cut_ms.min(now_ms)));
             }
+        }
+        if let Some(mut player) = self.world.get_mut::<Player>(entity)
+            && let Some(playing) = &mut player.ability_playing
+            && strike.is_none_or(|strike| playing.strike == Some(strike))
+        {
+            // The grit goes with the fragment that turned it on (`OnExit="Deactivate"`).
+            playing.grit.clear();
         }
         if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity)
             && vitals
@@ -4050,6 +4269,9 @@ impl SimWorld {
         for mut player in query.iter_mut(&mut self.world) {
             // A multiple near 1.
             let regen_scale = player.status_effects.stamina_regen_scale(rules) as f32;
+            // A share of a few tenths.
+            let more = player.status_effects.standing.max_stamina as f32;
+            player.stamina.set_more(more);
             player.stamina.tick(now_ms, regen_scale);
         }
     }
@@ -4289,8 +4511,11 @@ impl SimWorld {
 
     /// The yaw a player at `from` faces in a melee attack with `aim`: toward the target of the
     /// attack's homing when one is in its reach (the clip turns the attacker,
-    /// `ApplyRotationDuringCameraLock` toward a locked one), else the aim's; with the homing
-    /// target's place and body.
+    /// `ApplyRotationDuringCameraLock` toward a locked one), else toward its lock, else the
+    /// aim's; with the homing target's place and body. Bug before (the user, 2026-12-26): an
+    /// attack without a homing clip, or with its locked target just beyond the homing's reach,
+    /// took the camera's yaw: 55 of the 144 melee attacks missed a locked target the camera did
+    /// not face.
     fn melee_facing(
         homing: Option<&Homing>,
         from: Position,
@@ -4303,7 +4528,7 @@ impl SimWorld {
             .map(|(_, at, body)| (*at, *body));
         target
             .map(|(at, _)| yaw_toward(from, at))
-            .or(aim.facing)
+            .or_else(|| Self::aim_yaw(aim.lock_target, aim.facing, from, places))
             .map(|facing| (facing, target))
     }
 
@@ -4354,6 +4579,8 @@ impl SimWorld {
             .zip(swing.attack.motion.as_ref())
             .map(|(start, motion)| lunge_place(motion, start, facing, to_ms, target));
         let bodies: Vec<Position> = std::iter::once(position).chain(lunged).collect();
+        // The daggers' longer reach: each shape sweeps a second time that far ahead of the body.
+        let longer_m = longer_reach_m(&swing.attack);
         // Each mob touched, with the damage key and the row of the first shape of that key that
         // touched it: a clip's own row, else the attack's.
         let mut touched: Vec<(u64, &str, &str, Option<MetVolume>)> = Vec::new();
@@ -4372,8 +4599,20 @@ impl SimWorld {
                 .damage_row
                 .as_deref()
                 .unwrap_or(&swing.attack.damage_row);
-            for own in &bodies {
-                let frame = body_frame(*own, facing);
+            let ahead = longer_m.map(|longer_m| {
+                let (sin, cos) = facing.sin_cos();
+                bodies.iter().map(move |own| {
+                    let at = Position {
+                        x: own.x - sin * longer_m,
+                        y: own.y + cos * longer_m,
+                        z: own.z,
+                    };
+                    (at, false)
+                })
+            });
+            let own_places = bodies.iter().map(|own| (*own, true));
+            for (own, is_body) in own_places.chain(ahead.into_iter().flatten()) {
+                let frame = body_frame(own, facing);
                 let swept = SweptShape {
                     shape: shape.shape,
                     from: frame.then_local(&from),
@@ -4387,7 +4626,7 @@ impl SimWorld {
                         && !touched
                             .iter()
                             .any(|(hit, key, _, _)| hit == mob && shape.same_hit(key))
-                        && (bodies_overlap(*own, PLAYER_CAPSULE, *at, *body)
+                        && ((is_body && bodies_overlap(own, PLAYER_CAPSULE, *at, *body))
                             || self.mobs.hit_box(*mob).map_or_else(
                                 || swept.touches(*at, *body),
                                 |hit_box| swept.touches_box(&hit_box),
@@ -4612,6 +4851,7 @@ impl SimWorld {
             reason = "a hit of thousands"
         )]
         let amount = (health * kept).round().max(0.0) as u32;
+        let amount = self.party_scaled(target, source, amount);
         self.apply_hit_with(target, source, amount, 0, now_ms, style)
     }
 
@@ -4663,8 +4903,12 @@ impl SimWorld {
             // A scripted boss's rules, then the mob's health floor ([`super::health_floors`]).
             let amount = self.boss_hit_amount(target, attacker, amount, now_ms);
             let amount = self.floored_hit(target, attacker, amount);
-            let damage = self.mobs.get_mut(target)?.health.take(amount);
+            let health = &mut self.mobs.get_mut(target)?.health;
+            let before = health.current();
+            let damage = health.take(amount);
+            let taken = before.saturating_sub(health.current());
             self.note_mob_damage(target, attacker, amount);
+            self.world_boss_damage(target, attacker, taken);
             self.outpost_rush_hit(target, attacker, amount);
             tracing::debug!(
                 mob = target,
@@ -4704,8 +4948,10 @@ impl SimWorld {
         let scale = self.mobs.hit_scale(attacker, kept as f32);
         // The player's status effects take their share of the hit (`Abs*`).
         let tag = style.map_or(DEFAULT_HIT_TAG, |style| style.tag);
-        let amount = self.player_absorbs(entity, tag, amount);
+        let amount = self.player_absorbs(entity, Some(attacker), tag, amount);
         self.player_hit_taken(entity);
+        let amount = self.above_floor(entity, amount);
+        let survives = self.survives_fatal(entity, (attacker, amount), now_ms);
         let goes_down = self.goes_down(entity, attacker);
         let door = &self.content.deaths_door;
         let delay_ms = door.delay_ms;
@@ -4719,15 +4965,32 @@ impl SimWorld {
                 vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
                 Damage::Killed
             }
-            None => vitals.health.take(amount),
+            None => match survives {
+                Some(keeps) => {
+                    let current = vitals.health.current();
+                    vitals.health.take(current.saturating_sub(keeps));
+                    vitals.health.heal(keeps.saturating_sub(current));
+                    Damage::Hurt
+                }
+                None => vitals.health.take(amount),
+            },
         };
         if damage == Damage::AlreadyDead {
             return None;
         }
+        tracing::debug!(
+            player = target,
+            attacker,
+            amount,
+            left = vitals.health.current(),
+            max = vitals.health.max(),
+            "player hurt"
+        );
+        let full = vitals.health.max();
         let downs = damage == Damage::Killed && !finishes && goes_down;
         if downs {
             vitals.deaths_door_since_ms = Some(now_ms);
-            tracing::debug!(player = target, attacker, "player at death's door");
+            tracing::info!(player = target, attacker, "player at death's door");
         } else if damage == Damage::Killed {
             vitals.dead_since_ms = Some(now_ms);
         }
@@ -4751,6 +5014,10 @@ impl SimWorld {
             now_ms,
         );
         self.outpost_rush_hit(target, attacker, amount);
+        if self.player_by_number(attacker).is_some() {
+            tracing::info!(target: "play", player = target, attacker, amount, "hit by a player");
+        }
+        self.world_boss_hurt(target, attacker, amount.min(full), full);
         let total = amount_of(amount);
         let affix = style.and_then(|style| style.affix);
         // A share of a hit: f32 holds it.
@@ -4773,6 +5040,48 @@ impl SimWorld {
         }
         self.player_died(entity, target, attacker, connection);
         Some(AttackOutcome::Killed { target })
+    }
+
+    /// What of a damage of `amount` player `entity` takes above the health its effects keep it
+    /// at ([`super::status_effects::StatusEffects::health_floor`]).
+    pub(super) fn above_floor(&self, entity: Entity, amount: u32) -> u32 {
+        let (Some(player), Some(vitals)) = (
+            self.world.get::<Player>(entity),
+            self.world.get::<Vitals>(entity),
+        ) else {
+            return amount;
+        };
+        let floor = player
+            .status_effects
+            .health_floor(&self.content.status_effects, vitals.health.max());
+        if floor == 0 {
+            return amount;
+        }
+        amount.min(vitals.health.current().saturating_sub(floor))
+    }
+
+    /// The health player `entity` keeps from the hit of `amount` by `attacker` when it is fatal
+    /// and one of its abilities saves it (`OnFatalDamageTaken`); that ability's effects run.
+    /// `None`: the hit is not fatal, or nothing saves it.
+    fn survives_fatal(
+        &mut self,
+        entity: Entity,
+        (attacker, amount): (u64, u32),
+        now_ms: u64,
+    ) -> Option<u32> {
+        let vitals = self.world.get::<Vitals>(entity)?;
+        if vitals.downed() || vitals.health.is_dead() || amount < vitals.health.current() {
+            return None;
+        }
+        let keeps = self.fatal_hit_keeps(entity, attacker, now_ms)?;
+        self.run_passives(
+            (entity, attacker),
+            &[Trigger::FatalHit],
+            (None, amount),
+            now_ms,
+        );
+        tracing::info!(?entity, attacker, keeps, "player survives a fatal hit");
+        Some(keeps)
     }
 
     /// Whether player `entity` killed by `attacker` goes down to death's door first: the sim's
@@ -5007,6 +5316,12 @@ impl SimWorld {
         .touches(body, PLAYER_CAPSULE)
     }
 
+    /// Whether no wall of the level stands between mob `mob` at `at` and a player's body at
+    /// `body` ([`clear_between`]).
+    pub(super) fn no_wall_before(&self, mob: u64, at: Position, body: Position) -> bool {
+        clear_between(&*self.ground, at, self.mobs.capsule(mob).height_m, body)
+    }
+
     /// What the held effects of player `entity` keep it from doing (`Stunned`, `NoDodge`,
     /// `Silenced`), and its hit reaction: until the reaction's free point it can neither
     /// attack, block, dodge nor use an ability (`player.grid`, `From="Reaction"`: the attacks,
@@ -5095,6 +5410,41 @@ impl SimWorld {
             .get::<Player>(entity)
             .and_then(|player| player.status_effects.equip_load())
             .map_or(0.0, |load| self.content.equip_load_damage(load))
+    }
+
+    /// What the gem of the weapon in player `entity`'s hands turns a share of its hits into.
+    pub(super) fn weapon_conversion(&self, entity: Entity) -> Option<DamageConversion> {
+        let player = self.world.get::<Player>(entity)?;
+        player
+            .gear
+            .as_ref()?
+            .worn_perks()
+            .iter()
+            .find_map(|(perk, _)| self.content.perk_effects.conversion_of(perk).cloned())
+    }
+
+    /// The factor of player `entity`'s hit of damage type `tag` through its weapon's gem: the
+    /// converted share meets the armor, the weaknesses and the bonuses of its own type.
+    /// `through` gives what a damage type and category let through of a hit.
+    fn converted_scale(
+        &self,
+        entity: Entity,
+        (tag, category): (u8, DamageCategory),
+        through: impl Fn(u8, DamageCategory) -> f64,
+    ) -> f64 {
+        let Some(conversion) = self.weapon_conversion(entity) else {
+            return 1.0;
+        };
+        let plain = through(tag, category);
+        if conversion.tag == tag || plain <= 0.0 {
+            return 1.0;
+        }
+        let into = if conversion.elemental {
+            DamageCategory::Elemental
+        } else {
+            DamageCategory::Physical
+        };
+        1.0 - conversion.share + conversion.share * through(conversion.tag, into) / plain
     }
 
     /// The multiple of player `entity`'s armor against a hit of `category` from its held effects
@@ -5362,6 +5712,13 @@ impl SimWorld {
             );
             return None;
         }
+        // The passives that take from what a blocked hit takes from the guard.
+        let guard_scale = if vitals.blocking() {
+            self.passive_hit_mods(entity, attacker, &[Trigger::BlockedHitTaken], row, now_ms)
+                .guard_scale()
+        } else {
+            1.0
+        };
         let tutorial = self.is_tutorial();
         let ranged_block = blow.ranged.then(|| self.ranged_block_of(entity));
         let (can_block, block_stamina, passes) = match ranged_block {
@@ -5374,6 +5731,8 @@ impl SimWorld {
                 block.health_scale,
             ),
         };
+        // A few dozen stamina points.
+        let block_stamina = block_stamina * guard_scale as f32;
         let mut player = self.world.get_mut::<Player>(entity)?;
         let block_up = !player
             .attack_playing
@@ -5558,7 +5917,9 @@ impl SimWorld {
                 if let Some(entity) = defender {
                     // A swing at a player who moved away misses: retail sends no hit message.
                     let body = self.world.get::<Body>(entity)?.motion.position();
-                    if !self.mob_swing_reaches(&intent, at, body) {
+                    let reaches = self.mob_swing_reaches(&intent, at, body);
+                    let clear = reaches && self.no_wall_before(intent.mob, at, body);
+                    if !clear {
                         let open = intent
                             .strike
                             .as_ref()
@@ -5575,7 +5936,11 @@ impl SimWorld {
                         tracing::debug!(
                             mob = intent.mob,
                             attack = intent.strike.as_ref().map(|strike| strike.row.as_str()),
-                            reason = "out of reach",
+                            reason = if reaches {
+                                "a wall between"
+                            } else {
+                                "out of reach"
+                            },
                             distance = at.horizontal_distance(body),
                             dz = body.z - at.z,
                             "mob attack not started"
@@ -5697,11 +6062,27 @@ impl SimWorld {
     ) -> Option<AttackOutcome> {
         if let Some(entity) = self.player_by_number(target) {
             // The player's passives that a hit taken fires lower it.
-            let taken = self
-                .passive_hit_mods(entity, mob, &[Trigger::HitTaken], style.row, now_ms)
-                .taken_scale();
+            let mods = self.passive_hit_mods(entity, mob, &[Trigger::HitTaken], style.row, now_ms);
+            // The hit went through the armor already; the passives' own change of the armor
+            // counts on top.
+            let own = mods.own_armor_against(style.category == DamageCategory::Elemental);
+            let armor = if own == 0.0 {
+                1.0
+            } else {
+                let share = self.worn_armor_share(target, mob, style.category);
+                let scale = self.player_armor_scale(entity, style.category);
+                let kept = |scale: f64| 1.0 - rent_share(share, scale.max(0.0), style.category);
+                let before = kept(scale);
+                if before > 0.0 {
+                    kept(scale + own) / before
+                } else {
+                    1.0
+                }
+            };
+            let taken = mods.taken_scale() * armor;
             // A hit of a few hundred points.
             let amount = (f64::from(amount) * taken).round() as u32;
+            let amount = self.party_scaled(target, mob, amount);
             let (amount, guard) = self.defend(
                 entity,
                 (target, mob),
@@ -5712,7 +6093,8 @@ impl SimWorld {
             let outcome = self.apply_hit_with(target, mob, amount, 0, now_ms, Some(&style));
             self.shake(entity, mob, (style.blow(), guard), outcome.as_ref(), now_ms);
             if outcome.is_some() {
-                self.player_hit_effects_taken(entity, mob, style.row, amount);
+                let unscaled = self.party_unscaled(target, mob, amount);
+                self.player_hit_effects_taken(entity, mob, style.row, unscaled);
                 self.run_passives(
                     (entity, mob),
                     &[Trigger::HitTaken],
@@ -5737,6 +6119,8 @@ impl SimWorld {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use nw_sim_core::MobState;
     use nw_sim_core::cage_runner::{LOCK_COMPONENT_FLAG, TARGET_LOCK_FLAGS};
 
@@ -6771,9 +7155,109 @@ mod tests {
             swept_ms: None,
             strike: None,
             cut_ms: None,
+            aims_as_it_fires: false,
             start: None,
         });
         through(world, now + open, now + close)
+    }
+
+    /// The user's request of 2026-12-26: each melee swing of every weapon that hits a body the
+    /// camera looks at also hits it with a lock on it and the camera turned away, at the same
+    /// distance.
+    #[test]
+    fn every_weapon_s_locked_swing_hits_what_the_aimed_swing_hits() {
+        const TARGET: u64 = 2;
+        let (attacks, _) = crate::world::projectile::tests::every_attack();
+        let mut world = close_fight();
+        let from = Position {
+            x: 100.0,
+            y: 100.0,
+            z: 20.0,
+        };
+        let body = Capsule {
+            radius_m: 0.5,
+            height_m: 1.8,
+            half_line_m: crate::mobs::UPRIGHT,
+        };
+        let mut hits = |attack: &BasicAttack, along_m: f32, aim: Aim| {
+            let AttackHit::Melee {
+                homing,
+                shapes,
+                window_ms,
+            } = &attack.hit
+            else {
+                panic!("a melee attack");
+            };
+            let at = Position {
+                y: from.y + along_m,
+                ..from
+            };
+            let mut swing = PlayerSwing {
+                attacker: connection(1),
+                aim,
+                kind: None,
+                attack: attack.clone(),
+                started_ms: NOW,
+                not_before_ms: NOW,
+                hits: Vec::new(),
+                swept_ms: None,
+                strike: None,
+                cut_ms: None,
+                aims_as_it_fires: false,
+                start: Some(from),
+            };
+            let mut now = NOW + window_ms[0];
+            loop {
+                let places = [(TARGET, at, body)];
+                world.sweep(&mut swing, homing.as_ref(), shapes, from, &places, now);
+                if now >= NOW + window_ms[1] {
+                    break;
+                }
+                now = (now + TICK_MS).min(NOW + window_ms[1]);
+            }
+            swing.hits.iter().any(|(_, target)| *target == TARGET)
+        };
+        let (mut kinds, mut tried, mut failed) = (0, 0, BTreeMap::new());
+        for (name, attack) in &attacks {
+            if !matches!(attack.hit, AttackHit::Melee { .. }) {
+                continue;
+            }
+            kinds += 1;
+            let mut reached = false;
+            for along_m in [1.2, 1.6, 2.0, 2.5, 3.0, 4.0, 5.0, 6.5, 8.0] {
+                let aim = |facing, lock_target| Aim {
+                    facing: Some(facing),
+                    pitch: Some(0.0),
+                    lock_target,
+                    point: None,
+                    camera: None,
+                };
+                if !hits(attack, along_m, aim(0.0, None)) {
+                    continue;
+                }
+                reached = true;
+                for facing in [0.0, 0.5, -0.5, 1.5, 3.0] {
+                    tried += 1;
+                    if !hits(attack, along_m, aim(facing, Some(TARGET))) {
+                        failed
+                            .entry(name.clone())
+                            .or_insert_with(Vec::new)
+                            .push(format!("{along_m} m, camera {facing}"));
+                    }
+                }
+            }
+            if !reached {
+                println!("NOREACH {name}");
+            }
+        }
+        println!(
+            "locked swings: {kinds} kinds, {tried} tries, {} kinds fail",
+            failed.len()
+        );
+        for (name, cases) in &failed {
+            println!("LOCKFAIL {name}: {} x, {}", cases.len(), cases.join("; "));
+        }
+        assert!(kinds > 60 && failed.is_empty());
     }
 
     /// The damage window of the melee attack `attack`.
@@ -7471,6 +7955,38 @@ mod tests {
             "cut before its window: nothing"
         );
         assert!(world.player_swings.is_empty());
+    }
+
+    /// The grit of an ability's strike (the great axe's Whirlwind, the war hammer's Clear Out: 35
+    /// actions of build 25810808 hold `ActivateGrit` clips in their own fragments) is on in its
+    /// window, and goes with its own strike only: the cut of the strike before it, which comes
+    /// after its start, leaves it.
+    #[test]
+    fn an_ability_strike_holds_its_grit_until_its_window_ends_or_it_is_cut() {
+        const STRIKE: u64 = 7;
+        const STRIKE_BEFORE: u64 = 6;
+        const GRIT_MS: u64 = 733;
+        let mut world = close_fight();
+        let entity = world.player_by_number(1).expect("player");
+        let mut attack = two_key_light();
+        attack.grit = vec![GritWindow {
+            window_ms: [0, GRIT_MS],
+            condition: None,
+        }];
+        let grit_on = |world: &SimWorld, at_ms: u64| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .grit_on(at_ms)
+        };
+        assert!(!grit_on(&world, NOW));
+        world.start_ability_strike(entity, (STRIKE, attack, 0.0), NOW, NOW);
+        world.cut_ability_strike(entity, Some(STRIKE_BEFORE), NOW);
+        assert!(grit_on(&world, NOW) && grit_on(&world, NOW + GRIT_MS - 1));
+        assert!(!grit_on(&world, NOW + GRIT_MS), "its window is over");
+        world.cut_ability_strike(entity, Some(STRIKE), NOW + 1);
+        assert!(!grit_on(&world, NOW + 2), "cut");
     }
 
     /// Retail `12a_msq_15_defeatnavigator` from 182.13 s: the great sword's Dash Attack
@@ -8284,6 +8800,86 @@ mod tests {
         );
     }
 
+    /// The daggers' melee attacks reach [`DAGGER_LONGER_M`] farther ahead than their shapes, not
+    /// behind; the same shape of another weapon does not.
+    #[test]
+    fn a_dagger_swing_reaches_farther_ahead_than_its_shape() {
+        const TARGET: u64 = 2;
+        let (attacks, _) = crate::world::projectile::tests::every_attack();
+        let dagger = attacks
+            .iter()
+            .map(|(_, attack)| attack)
+            .find(|attack| {
+                attack.damage_row == "Dagger_Primary"
+                    && matches!(attack.hit, AttackHit::Melee { .. })
+            })
+            .expect("the daggers' light attack");
+        let mut world = close_fight();
+        let from = Position {
+            x: 100.0,
+            y: 100.0,
+            z: 20.0,
+        };
+        let body = Capsule {
+            radius_m: 0.5,
+            height_m: 1.8,
+            half_line_m: crate::mobs::UPRIGHT,
+        };
+        let mut farthest = |row: &str, side: f32| {
+            let mut attack = dagger.clone();
+            attack.damage_row = row.to_owned();
+            // The body stands: the reach of the blades alone.
+            attack.motion = None;
+            let AttackHit::Melee {
+                shapes, window_ms, ..
+            } = attack.hit.clone()
+            else {
+                panic!("a melee attack");
+            };
+            let mut most = 0.0_f32;
+            for step in 9..60_u8 {
+                let along_m = f32::from(step) / 10.0;
+                let at = Position {
+                    y: from.y + side * along_m,
+                    ..from
+                };
+                let mut swing = PlayerSwing {
+                    attacker: connection(1),
+                    aim: Aim {
+                        facing: Some(0.0),
+                        ..Aim::default()
+                    },
+                    kind: None,
+                    attack: attack.clone(),
+                    started_ms: NOW,
+                    not_before_ms: NOW,
+                    hits: Vec::new(),
+                    swept_ms: None,
+                    strike: None,
+                    cut_ms: None,
+                    aims_as_it_fires: false,
+                    start: Some(from),
+                };
+                let places = [(TARGET, at, body)];
+                world.sweep(&mut swing, None, &shapes, from, &places, NOW + window_ms[1]);
+                if !swing.hits.is_empty() {
+                    most = most.max(along_m);
+                }
+            }
+            most
+        };
+        let (longer, plain) = (
+            farthest("Dagger_Primary", 1.0),
+            farthest("1H_Sword_Attack1", 1.0),
+        );
+        println!("REACH ahead: dagger {longer} m, the same shape without the rule {plain} m");
+        assert!(
+            (longer - plain - DAGGER_LONGER_M).abs() < 0.11,
+            "{plain} -> {longer}"
+        );
+        assert!(farthest("Dagger_Primary", -1.0) <= farthest("1H_Sword_Attack1", -1.0));
+    }
+
     /// A swing names the hit volume of the mob that it meets (retail: the 2071 hits on the damned
     /// name their slice's volumes); a mob without volumes keeps the torso.
     #[test]
@@ -8444,6 +9040,7 @@ mod tests {
                 swept_ms: None,
                 strike: None,
                 cut_ms: None,
+                aims_as_it_fires: false,
                 start,
             });
             light_through(&mut world, NOW)
@@ -8526,6 +9123,7 @@ mod tests {
             swept_ms: None,
             strike: None,
             cut_ms: None,
+            aims_as_it_fires: false,
             start: None,
         });
         assert_eq!(
@@ -9599,6 +10197,94 @@ mod tests {
             world.player_swings_due(NOW + 2 * LONG_AFTER_MS),
             vec![Ok(AttackOutcome::Missed)],
             "a shot away from the mob meets nothing"
+        );
+    }
+
+    /// Every shot of an ability's fragment fires at its time ([`BasicAttack::later_shots`]), along
+    /// the aim the player has then; a cut stops the ones that did not fire yet. The bow's Rapid
+    /// Shot fires at 333, 867 and 1,733 ms.
+    #[test]
+    fn every_shot_of_an_ability_fires_at_its_time_until_it_is_cut() {
+        const BOW: &str = "Bow,LongBow";
+        const STRIKE: u64 = 7;
+        const FIRE_MS: [u64; 3] = [333, 867, 1_733];
+        /// Between the second and the third shot.
+        const CUT_MS: u64 = 1_200;
+        const OVER_MS: u64 = 4_000;
+        const STEP_MS: usize = 33;
+        const AWAY_M: f32 = 15.0;
+        // The mob hits of a rapid shot; the player looks away from `turn_ms` on, is cut at `cut_ms`.
+        let hits = |turn_ms: Option<u64>, cut_ms: Option<u64>| {
+            let mut world = caster_with(
+                MOB_X + AWAY_M,
+                BOW,
+                crate::combat::test_support::test_player_sequences(),
+            );
+            let mut rapid = world
+                .combat
+                .data
+                .stance(stance_key(BOW))
+                .and_then(|stance| stance.attack(AttackKind::Light))
+                .cloned()
+                .expect("a light attack");
+            let at = |fire: u64| match rapid.hit.clone() {
+                AttackHit::Projectile {
+                    range_m,
+                    radius_m,
+                    flight,
+                    ..
+                } => AttackHit::Projectile {
+                    fire_ms: fire,
+                    range_m,
+                    radius_m,
+                    flight,
+                },
+                other => panic!("a projectile: {other:?}"),
+            };
+            let [first, second, third] = FIRE_MS.map(at);
+            rapid.later_shots = [second, third]
+                .map(|hit| nw_content::player_attacks::HitCase {
+                    condition: nw_formats::mannequin::Condition::True,
+                    damage_row: rapid.damage_row.clone(),
+                    hit,
+                    ranged_attack: rapid.ranged_attack,
+                    spell: None,
+                })
+                .to_vec();
+            rapid.hit = first;
+            let entity = world.player_by_number(1).expect("player");
+            let look = |world: &mut SimWorld, yaw: f32| {
+                world.world.get_mut::<Player>(entity).expect("player").view =
+                    Some(nw_messages::LookDir { yaw, pitch: 0.0 });
+            };
+            look(&mut world, FACING_WEST);
+            world.start_ability_strike(entity, (STRIKE, rapid, 0.0), NOW, NOW);
+            let (mut hits, mut turned, mut cut) = (0, false, false);
+            for at in (0..OVER_MS).step_by(STEP_MS) {
+                if !turned && turn_ms.is_some_and(|turn| at >= turn) {
+                    look(&mut world, FACING_EAST);
+                    turned = true;
+                }
+                if !cut && cut_ms.is_some_and(|stop| at >= stop) {
+                    world.cut_ability_strike(entity, Some(STRIKE), NOW + at);
+                    cut = true;
+                }
+                hits += world
+                    .player_swings_due(NOW + at)
+                    .iter()
+                    .filter(|result| {
+                        matches!(result, Ok(AttackOutcome::Hit { target, .. }) if *target == mob())
+                    })
+                    .count();
+            }
+            hits
+        };
+        assert_eq!(hits(None, None), FIRE_MS.len(), "all three");
+        assert_eq!(hits(None, Some(CUT_MS)), 2, "the third was cut");
+        assert_eq!(
+            hits(Some(CUT_MS), None),
+            2,
+            "the third flies where the player looks"
         );
     }
 
@@ -10682,18 +11368,1386 @@ mod tests {
         world.content = Arc::new(content);
     }
 
-    /// Client data: `Upgrade_WarHammer_ClearOut_FortifyAOE` (`OnHit`) casts
-    /// `WarHammer_Spell_ClearOut_Fortify`, an area of `WarHammer_ClearOut_FortifyBuff` on
-    /// friends around its holder. A fired passive's `CastSpell` opens its spell's area at the
-    /// holder; before, the column was not read.
+    /// The ability that an effect of the player itself equips fires for the player: retail
+    /// `Status_Flail_Slam_Lifesteal_Tracker` equips `Global_Flail_SlamAbility_Lifesteal`
+    /// (`OnHit`, `DmgPctToHealth` 0.15). An effect the affliction rules run is left to them.
     #[test]
-    fn a_fired_passive_casts_its_spell_at_its_holder() {
+    fn an_effect_the_player_holds_turns_its_ability_on() {
         use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
-        const AURA_SPELL: &str = "Spell_Test_Aura";
-        const AURA: &str = "Status_Test_Aura";
-        const AURA_S: f64 = 10.0;
-        const AURA_MS: i64 = 5_000;
-        const AURA_RADIUS_M: f32 = 6.0;
+        const TRACKER: &str = "Status_Test_Tracker";
+        let stamina_back = |held: bool| {
+            stamina_after("on_hit", |world| {
+                let content = Arc::make_mut(&mut world.content);
+                let ability = content
+                    .passive_abilities
+                    .all()
+                    .first()
+                    .map(|ability| ability.id.clone());
+                content.attribute_bonuses =
+                    nw_content::attribute_bonuses::AttributeBonuses::build([], []);
+                content.status_effects = StatusEffectRules::build(StatusEffectSource {
+                    effects: vec![EffectSourceRow {
+                        status_id: TRACKER.to_owned(),
+                        base_duration_s: Some(10.0),
+                        equip_ability: ability,
+                        ..EffectSourceRow::default()
+                    }],
+                    ..StatusEffectSource::default()
+                });
+                let entity = world.player_by_number(1).expect("player");
+                let rules = world.content.status_effects.clone();
+                if held {
+                    let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                    assert!(
+                        player
+                            .status_effects
+                            .add_by_id(&rules, TRACKER, 1.0, 1, NOW)
+                    );
+                }
+                world
+                    .hit(&connection(1), mob(), LIGHT, None, NOW)
+                    .expect("hit");
+            })
+            .1
+        };
+        assert!(
+            stamina_back(true) > stamina_back(false),
+            "its ability fired"
+        );
+    }
+
+    /// A fight on the installed tables of `bundle`: player 1 beside one plain mob, without
+    /// attribute abilities.
+    fn real_fight(bundle: &nw_content::ContentBundle) -> (SimWorld, Arc<CombatData>) {
+        real_fight_with(bundle, |kind| kind.taken_by_type.is_empty())
+    }
+
+    /// The same with a mob whose type `fits`.
+    fn real_fight_with(
+        bundle: &nw_content::ContentBundle,
+        fits: impl Fn(&nw_content::combat::MobType) -> bool,
+    ) -> (SimWorld, Arc<CombatData>) {
+        use nw_content::attribute_bonuses::AttributeBonuses;
+        use nw_content::player_attacks::PlayerAttacks;
+        let layout = nw_content::layout::repo_layout();
+        let tables = &bundle.tables;
+        let data = Arc::new(
+            CombatData::from_tables(tables, &committed().combat.rows())
+                .expect("combat")
+                .with_player_attacks(PlayerAttacks::load(&layout).expect("attacks")),
+        );
+        let vitals_id = tables
+            .vitals_base_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| lowercase_crc32(&row.vitals_id))
+            .find(|crc| data.mob_type(*crc).is_some_and(&fits))
+            .expect("a fitting mob");
+        let mut combat = committed().combat_settings(
+            Arc::clone(&data),
+            Arc::from([VitalsSpawn {
+                vitals_id,
+                level: 66,
+                ..test_spawn(MOB_X)
+            }]),
+            crate::combat::tests::test_mob_ai(),
+        );
+        combat.reach_margin_m = 0.0;
+        let mut world = fight_in(
+            crate::world::tests::world_with_combat(settings(MANY, MAX_PLAYERS), combat),
+            MOB_X + 1.0,
+        );
+        world.content = Arc::new(crate::player_content::PlayerContent::new(
+            tables,
+            crate::player_content::MobLooks::default(),
+            nw_content::creature_animations::CreatureAnimations::default(),
+            nw_content::ftue_entities::FtueLevel::default(),
+            &nw_world::WorldFile::default(),
+            nw_content::gameplay_config::GameplayConfig::default(),
+            committed().resets,
+        ));
+        Arc::get_mut(&mut world.content)
+            .expect("the only holder")
+            .attribute_bonuses = AttributeBonuses::build([], []);
+        (world, data)
+    }
+
+    /// The rows of the installed tables that save from a fatal hit, act on a friend a shot
+    /// passes and lower mana costs do what their texts say.
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn measure_the_real_rescue_pass_and_mana_rows() {
+        use nw_content::attribute_bonuses::AttributeBonuses;
+        const MAX: u32 = 10_000;
+        const FRIEND: u64 = 2;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let (mut world, data) = real_fight(&bundle);
+        let entity = world.player_by_number(1).expect("player");
+        world.world.get_mut::<Player>(entity).expect("player").gear =
+            Some(gear::tests::gear_with_staff());
+        let wield = |world: &mut SimWorld, class: &str| {
+            let mut item = bundle
+                .tables
+                .master_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter(|row| {
+                    row.item_class.as_deref().is_some_and(|classes| {
+                        !classes.contains("Artifact")
+                            && classes
+                                .split(['+', ','])
+                                .any(|own| own.trim().eq_ignore_ascii_case(class))
+                    })
+                })
+                .filter(|row| data.weapon_of_item(&row.item_id).is_some())
+                .find_map(|row| world.content.kits.item(&row.item_id).cloned())
+                .expect("item");
+            item.perk_ids.clear();
+            item.perks = Default::default();
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            gear.wear_new(&item, slot::MAIN_HAND_OPTION_1)
+                .expect("worn");
+            gear.draw(slot::MAIN_HAND_OPTION_1, NOW, 0);
+        };
+        let hold = |world: &mut SimWorld, ability: &str| {
+            Arc::make_mut(&mut world.content).attribute_bonuses =
+                AttributeBonuses::build([(0, 0, ability.to_owned())], []);
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.status_effects = crate::world::status_effects::StatusEffects::default();
+            player.passives = crate::world::passives::PassiveReady::default();
+        };
+        let set = |world: &mut SimWorld, number: u64, health: u32| {
+            let entity = world.player_by_number(number).expect("player");
+            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+            vitals.health = Health::at(health, MAX);
+        };
+        for (class, ability) in [
+            ("Hatchet", "Ult_Passive_Hatchet_ImmortalWhen0HP"),
+            ("Hatchet", "GlobalPerk_Artifact_Set2_Amulet1"),
+        ] {
+            wield(&mut world, class);
+            hold(&mut world, ability);
+            set(&mut world, 1, 3_000);
+            let outcome = world.apply_hit(1, mob(), MAX * 2, 0, NOW);
+            println!(
+                "MEASURE|fatal|{ability}|{outcome:?}|{:?}",
+                health_of(&mut world, 1)
+            );
+            assert_eq!(health_of(&mut world, 1).current(), 500);
+            world.apply_hit(1, mob(), MAX * 2, 0, NOW + 100);
+            assert_eq!(health_of(&mut world, 1).current(), 50, "the floor");
+            for step in 1..=12_u64 {
+                world.server_ms += 100;
+                world.tick_status_effects(NOW + 100 + step * 100);
+                println!(
+                    "MEASURE|after|{ability}|{} ms|{}",
+                    step * 100,
+                    health_of(&mut world, 1).current()
+                );
+            }
+            world.apply_hit(1, mob(), MAX * 2, 0, NOW + 2_000);
+            println!("MEASURE|again|{ability}|{:?}", health_of(&mut world, 1));
+            assert_eq!(health_of(&mut world, 1).current(), 0, "once in its time");
+            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+            vitals.deaths_door_since_ms = None;
+            vitals.dead_since_ms = None;
+        }
+        // A friend 3 m ahead of the caster, on the line to nothing.
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        join(&mut world, FRIEND, at.x - 3.0);
+        wield(&mut world, "LifeStaff");
+        for (ability, row) in [
+            (
+                "Passive_Lifestaff_Healing_HealOnLight",
+                "LifeStaff_PrimaryAttackC1",
+            ),
+            (
+                "Passive_Lifestaff_Healing_RemoveOnHeavy",
+                "LifeStaff_PrimaryAttackC2",
+            ),
+            (
+                "Passive_Lifestaff_Healing_NoManaOnBasic",
+                "LifeStaff_PrimaryAttackC2",
+            ),
+            (
+                "GlobalPerk_Artifact_Set1_Lifestaff",
+                "LifeStaff_PrimaryAttackC1",
+            ),
+            (
+                "Upgrade_Lifestaff_OrbofProtection_Dmg",
+                "LifeStaff_OrbofProtection_Aoe",
+            ),
+        ] {
+            hold(&mut world, ability);
+            set(&mut world, 1, 1_000);
+            set(&mut world, FRIEND, 1_000);
+            let friend = world.player_by_number(FRIEND).expect("friend");
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .abilities
+                .mana
+                .current = 10.0;
+            world
+                .world
+                .get_mut::<Player>(friend)
+                .expect("friend")
+                .status_effects = crate::world::status_effects::StatusEffects::default();
+            let needs = ability.starts_with("Upgrade").then(|| {
+                Arc::make_mut(&mut world.content).attribute_bonuses = AttributeBonuses::build(
+                    [(0, 0, format!("{ability},Ability_Lifestaff_OrbofProtection"))],
+                    [],
+                );
+            });
+            let key = nw_content::status_effects::RowKey::of("DamageTable", row);
+            world.run_passives(
+                (entity, FRIEND),
+                &[Trigger::PassedThrough],
+                (Some(key), 0),
+                NOW,
+            );
+            let held = world
+                .world
+                .get::<Player>(friend)
+                .expect("friend")
+                .status_effects
+                .held_view(&world.content.status_effects);
+            let mana = world
+                .world
+                .get::<Player>(entity)
+                .expect("p")
+                .abilities
+                .mana
+                .current;
+            for _ in 0..30 {
+                world.server_ms += 100;
+                world.tick_status_effects(NOW);
+            }
+            println!(
+                "MEASURE|pass|{ability}|{needs:?}|mana {mana}|{held:?}|friend {} of base {}",
+                health_of(&mut world, FRIEND).current(),
+                world.spell_heal_base(entity)
+            );
+        }
+        for (class, mana, share) in [
+            ("VoidGauntlet", 0.9, -0.25),
+            ("VoidGauntlet", 0.4, 0.0),
+            ("LifeStaff", 0.9, 0.0),
+        ] {
+            wield(&mut world, class);
+            hold(&mut world, "Passive_VoidGauntlet_ReducedManaCostHighMana");
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.abilities.mana.current = player.abilities.mana.max * mana;
+            }
+            world.tick_held_passives(NOW);
+            let own = world
+                .world
+                .get::<Player>(entity)
+                .expect("p")
+                .abilities
+                .mana_cost_share;
+            println!("MEASURE|mana|{class}|{mana}|{own}");
+            assert!((own - share).abs() < 1e-6, "{class} at {mana}: {own}");
+        }
+    }
+
+    /// The perks user a player wore on 2026-12-27 that did nothing or too much, each alone on the
+    /// real tables: a plain shot, what is let through of a hit taken, and the effects it holds.
+    /// Every coating, ward, trophy and food of the installed tables with a share for a family of
+    /// enemies counts against that family, and only against it; the perks with one are listed.
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn real_family_effects_count_against_their_family() {
+        const BLOW: u32 = 100_000;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        for family in [
+            "Ancient",
+            "Lost",
+            "Corrupted",
+            "AngryEarth",
+            "Beast",
+            "Human",
+        ] {
+            let vitals = bundle
+                .tables
+                .vitals_base_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .find(|row| {
+                    row.vitals_categories
+                        .as_deref()
+                        .is_some_and(|own| own.split(',').any(|own| own.trim() == family))
+                })
+                .map(|row| row.vitals_id.clone());
+            let Some(vitals) = vitals else {
+                println!("MEASURE|{family}|no enemy of it");
+                continue;
+            };
+            let (mut world, _) = real_fight(&bundle);
+            let entity = world.player_by_number(1).expect("player");
+            let own = world.mobs.vitals_of(mob()).expect("vitals");
+            let categories = world
+                .content
+                .kill_types
+                .of(lowercase_crc32(&vitals))
+                .expect("kill type")
+                .1
+                .join(",");
+            Arc::get_mut(&mut world.content)
+                .expect("the only holder")
+                .kill_types = nw_content::kill_types::KillTypes::build([(
+                world
+                    .content
+                    .kill_types
+                    .of(own)
+                    .expect("own type")
+                    .0
+                    .to_owned(),
+                categories,
+            )]);
+            let content = Arc::clone(&world.content);
+            let rules = &content.status_effects;
+            // An enemy may be of two families (a corrupted beast).
+            let of_mob = content.kill_types.of(own).expect("own type").1.to_vec();
+            let share_of =
+                |list: &[(String, f64)]| nw_content::status_effects::family_sum(list, &of_mob);
+            let ids: Vec<String> = bundle
+                .tables
+                .status_effect_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .map(|row| row.status_id.clone())
+                .collect();
+            let (mut boosts, mut wards) = (0, 0);
+            for id in ids {
+                let Some(rule) = rules.by_id(&id) else {
+                    continue;
+                };
+                if rule.family_damage.is_empty() && rule.family_absorption.is_empty() {
+                    continue;
+                }
+                let scale = |world: &SimWorld| {
+                    (
+                        world.player_hit_scale(entity, mob(), HIT_TAG),
+                        f64::from(world.player_absorbs(entity, Some(mob()), HIT_TAG, BLOW)),
+                    )
+                };
+                let set = |world: &mut SimWorld, add: bool| {
+                    let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                    player.status_effects = Default::default();
+                    if add {
+                        player.status_effects.add_by_id(rules, &id, 1.0, 1, NOW);
+                    }
+                };
+                set(&mut world, false);
+                let plain = scale(&world);
+                set(&mut world, true);
+                let with = scale(&world);
+                let (more, less) = (
+                    share_of(&rule.family_damage),
+                    share_of(&rule.family_absorption),
+                );
+                boosts += usize::from(more != 0.0);
+                wards += usize::from(less != 0.0);
+                let typed = rule.damage_mods.len() + rule.absorption.len() + rule.weakness.len();
+                if typed == 0 {
+                    assert!(
+                        (with.0 - plain.0 - more).abs() < 1e-6,
+                        "{family} {id}: {plain:?} {with:?}"
+                    );
+                    assert!(
+                        (plain.1 - with.1 - less * f64::from(BLOW)).abs() <= 1.0,
+                        "{family} {id}: {plain:?} {with:?}"
+                    );
+                }
+                if more != 0.0 || less != 0.0 {
+                    println!("MEASURE|{family}|{id}|damage +{more}|protection {less}");
+                }
+            }
+            let perks: Vec<String> = bundle
+                .tables
+                .perk_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .map(|row| row.perk_id.clone())
+                .filter(|perk| {
+                    let stats = content.perk_effects.type_stats_of([(perk.as_str(), 700)]);
+                    share_of(&stats.family_damage) + share_of(&stats.family_absorption) != 0.0
+                })
+                .collect();
+            println!(
+                "MEASURE|{family}|SUM|{boosts} effects add damage|{wards} protect|{} perks {:?}",
+                perks.len(),
+                &perks[..perks.len().min(12)]
+            );
+            assert!(
+                boosts + wards + perks.len() > 0 || family == "Human",
+                "{family}: nothing"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn measure_the_real_worn_stat_perks() {
+        use nw_content::attribute_bonuses::AttributeBonuses;
+        const FIRE: u8 = 9;
+        const STANDARD: u8 = 3;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let key_of = |kind: &str| {
+            bundle
+                .tables
+                .damage_data
+                .iter()
+                .flat_map(|table| table.rows.iter().map(move |row| (table, row)))
+                .find(|(_, row)| row.damage_type.as_deref() == Some(kind))
+                .map(|(table, row)| RowKey::of(&table.unique_id, &row.damage_id))
+                .expect("row")
+        };
+        let (fire, standard) = (key_of("Fire"), key_of("Standard"));
+        const LIGHTNING: u8 = 10;
+        let measure = |perks: &[&str], weak: bool| {
+            let (mut world, _) = real_fight_with(&bundle, |kind| {
+                if weak {
+                    (kind.taken_share(LIGHTNING) - 1.3).abs() < 1e-6
+                        && (kind.taken_share(5) - 1.0).abs() < 1e-6
+                } else {
+                    kind.taken_by_type.is_empty()
+                }
+            });
+            Arc::make_mut(&mut world.content).attribute_bonuses =
+                AttributeBonuses::from_tables(&bundle.tables);
+            let entity = world.player_by_number(1).expect("player");
+            let mut bow = world
+                .content
+                .kits
+                .item("2hBowDropT4")
+                .cloned()
+                .expect("bow");
+            bow.gear_score = 800;
+            bow.perk_ids = perks.iter().map(|perk| (*perk).to_owned()).collect();
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.gear = Some(gear::tests::gear_with_staff());
+                player.attributes = crate::world::points::Attributes::of(&[(3, 292)], 0);
+                let gear = player.gear.as_mut().expect("gear");
+                gear.wear_new(&bow, slot::MAIN_HAND_OPTION_1).expect("worn");
+                gear.draw(slot::MAIN_HAND_OPTION_1, NOW, 0);
+            }
+            world.tick_status_effects(NOW);
+            let mut shots = Vec::new();
+            let mut marks: Vec<String> = Vec::new();
+            for step in 1..=7_u64 {
+                let now = NOW + step * 1_200;
+                world.tick_status_effects(now);
+                if let Ok(AttackOutcome::Hit { amount, .. }) =
+                    world.hit_paced(&connection(1), mob(), "BowAttack1", None, Pace::area(), now)
+                {
+                    shots.push(amount);
+                }
+                let rules = &world.content.status_effects;
+                for id in ["StaticCharge", "StaticDischarge"] {
+                    let id = format!("Status_Perk_Artifact_Set1_Bow_{id}");
+                    let crc = rules.by_id(&id).expect("rule").crc;
+                    if world
+                        .mob_effects
+                        .get(&mob())
+                        .is_some_and(|effects| effects.holds(crc))
+                    {
+                        marks.push(format!("{step}:{}", &id[36..]));
+                    }
+                }
+            }
+            let now = NOW + 20_000;
+            world.tick_status_effects(now);
+            world.tick_held_passives(now);
+            world.tick_status_effects(now);
+            let absorbed =
+                [STANDARD, FIRE].map(|tag| world.player_absorbs(entity, None, tag, 10_000));
+            {
+                let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+                let max = vitals.health.max();
+                vitals.health.take(max * 6 / 10);
+            }
+            let taken = [standard, fire].map(|row| {
+                let mods =
+                    world.passive_hit_mods(entity, mob(), &[Trigger::HitTaken], Some(row), now);
+                (mods.taken_scale(), mods.own_armor)
+            });
+            let rules = &world.content.status_effects;
+            let player = world.world.get::<Player>(entity).expect("player");
+            let holds = |id: &str| {
+                rules
+                    .by_id(id)
+                    .is_some_and(|rule| player.status_effects.holds(rule.crc))
+            };
+            let held: Vec<&str> = [
+                "Status_ItemPerk_Raid_Perk_Amulet_SlowPotencyReduction",
+                "Status_Perk_Artifact_Set2_TowerShield_SelfDebuff_Rend",
+                "Status_Perk_Artifact_Set2_TowerShield_SelfBuff_HealMod",
+            ]
+            .into_iter()
+            .filter(|id| holds(id))
+            .collect();
+            let armor =
+                [true, false].map(|physical| player.status_effects.armor_scale(rules, physical));
+            println!(
+                "MEASURE|{perks:?}|weak {weak}|shots {shots:?}|{marks:?}|absorb std,fire {absorbed:?}|taken std,fire {taken:?}|armor {armor:?}|{held:?}"
+            );
+        };
+        measure(&[], true);
+        measure(&["PerkID_RuneglassGem_LightningAdd_Lightning"], true);
+        for perk in ["PerkID_Artifact_Set2_TowerShield"] {
+            measure(&[perk], false);
+        }
+        measure(
+            &[
+                "PerkID_RuneglassGem_LightningAdd_Lightning",
+                "PerkID_Artifact_Set1_BowPerk",
+            ],
+            true,
+        );
+        measure(
+            &[
+                "PerkID_RuneglassGem_LightningAdd_Lightning",
+                "PerkID_RuneglassGem_PhysicalSub_Lightning",
+            ],
+            true,
+        );
+    }
+
+    /// The installed rows of the three group auras are read as held rows, and their spells have
+    /// a radius and effects.
+    /// What the bow's rows do on the installed tables, Rain of Arrows beside the plain shots.
+    /// A player reported (2026-12-26) that the rain does less than the 150 % of its text.
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn measure_the_real_rain_of_arrows() {
+        use nw_content::attribute_bonuses::AttributeBonuses;
+        const TRIES: u64 = 5;
+        const RAIN: &str = "Bow_RainOfArrows_Attack";
+        let skills = "Passive_Bow_Hunter_HeavyDmg,Passive_Bow_Hunter_DmgVsDist,Passive_Bow_Hunter_DmgVsLow,Upgrade_Bow_RainofArrows_Bleed";
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        for (with, away_m) in [(false, 3.0_f32), (true, 25.0)] {
+            for row in ["BowAttack1", "BowAttack2", "head", RAIN, "the cast"] {
+                let (mut world, _) = real_fight(&bundle);
+                let entity = world.player_by_number(1).expect("player");
+                let mut bow = world
+                    .content
+                    .kits
+                    .item("2hBowDropT4")
+                    .cloned()
+                    .expect("bow");
+                bow.gear_score = 413;
+                {
+                    let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                    player.gear = Some(gear::tests::gear_with_staff());
+                    player.experience = 696491;
+                    player.attributes = crate::world::points::Attributes::of(&[(3, 292)], 0);
+                    let gear = player.gear.as_mut().expect("gear");
+                    gear.wear_new(&bow, slot::MAIN_HAND_OPTION_1).expect("worn");
+                    gear.draw(slot::MAIN_HAND_OPTION_1, NOW, 0);
+                }
+                if with {
+                    Arc::make_mut(&mut world.content).attribute_bonuses =
+                        AttributeBonuses::build([(0, 0, skills.to_owned())], []);
+                }
+                let at = world
+                    .world
+                    .get::<Body>(entity)
+                    .expect("body")
+                    .motion
+                    .position();
+                let to = nw_bus::Point {
+                    x: MOB_X + away_m,
+                    y: at.y,
+                    z: at.z,
+                };
+                world.teleport_player(1, to, NOW);
+                // An area finds the awake mobs only: the player beside it wakes it.
+                tick(&mut world, NOW + 50);
+                let full = world.mobs.places(mob()).is_some();
+                let mut amounts = Vec::new();
+                for step in 1..=TRIES {
+                    let now = NOW + step * 2_000;
+                    let results = if row == "the cast" {
+                        let spell = world
+                            .combat
+                            .data
+                            .spell_by_id("Spell_Bow_Spell_RainOfArrows")
+                            .expect("spell")
+                            .row
+                            .clone();
+                        if step == 1 {
+                            println!(
+                                "MEASURE|rain row|{:?} {:?} {:?}",
+                                spell.damage_row, spell.radius_m, spell.blasts
+                            );
+                        }
+                        let centre = world.mobs.places(mob()).expect("mob").0;
+                        let caster = world.caster(entity).expect("caster");
+                        world.open_spell_area(crate::world::spell_areas::SpellArea::new(
+                            &caster, &spell, centre, now, 0.0,
+                        ));
+                        if step == 1 {
+                            println!(
+                                "MEASURE|places|mob {:?}|area {centre:?}|near {:?}|targets {:?}|lasting {:?}",
+                                world.mobs.places(mob()),
+                                world.living_mobs_within(centre, 4.0),
+                                spell.target_types,
+                                spell.lasting_ms()
+                            );
+                        }
+                        world.tick_spell_areas(now)
+                    } else {
+                        let head = row == "head";
+                        let pace = Pace {
+                            headshot: head,
+                            ..Pace::area()
+                        };
+                        let row = if head { "BowAttack2" } else { row };
+                        vec![world.hit_paced(&connection(1), mob(), row, None, pace, now)]
+                    };
+                    amounts.extend(results.into_iter().map(|result| format!("{result:?}")));
+                }
+                println!("MEASURE|{row}|skills {with}|{away_m} m|{full}|{amounts:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn measure_the_real_group_auras() {
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let (mut world, data) = real_fight(&bundle);
+        for (ability, spell) in [
+            ("Ultimate_Sword_Swordmaster", "Leadership_Buff"),
+            (
+                "Passive_Lifestaff_Protection_GroupMana",
+                "LifeStaff_Protector_Mana_Regen",
+            ),
+            (
+                "Passive_Lifestaff_Healing_GroupHealing",
+                "LifeStaff_Protector_IncreasedHealing_Passive",
+            ),
+        ] {
+            let row = &data.spell_by_id(spell).expect("spell").row;
+            println!("MEASURE|aura|{ability}|{row:?}");
+            let ability = nw_content::passive_abilities::PassiveAbility::of_row(
+                bundle
+                    .tables
+                    .ability_data
+                    .iter()
+                    .flat_map(|table| &table.rows)
+                    .find(|row| row.ability_id == ability)
+                    .expect("row"),
+            )
+            .expect("passive");
+            assert!(
+                ability.fires() && ability.triggers == [Trigger::Held],
+                "{ability:?}"
+            );
+            assert!(
+                row.radius_m.is_some() && !row.status_effects.is_empty(),
+                "{row:?}"
+            );
+        }
+        // The mana the installed consumables and effects give.
+        let mut potions = Vec::new();
+        for row in bundle
+            .tables
+            .master_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows)
+        {
+            let used = world.content.item_rules.consumable(&row.item_id);
+            for effect in used.into_iter().flat_map(|used| &used.effects) {
+                if effect.mana != 0.0 {
+                    potions.push(format!(
+                        "{} {} {:?}",
+                        row.item_id, effect.mana, effect.ticks
+                    ));
+                }
+            }
+        }
+        println!(
+            "MEASURE|consumables with mana|{}|{potions:?}",
+            potions.len()
+        );
+        assert!(!potions.is_empty());
+        let entity = world.player_by_number(1).expect("player");
+        for id in [
+            "FoodManaT5",
+            "CampRegenL4",
+            "Status_Passive_Foc_300",
+            "IceMagic_EmpoweredFrost",
+            "Hatchet_Ult_GainHP",
+        ] {
+            {
+                let content = Arc::clone(&world.content);
+                let server_ms = world.server_ms;
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.status_effects = crate::world::status_effects::StatusEffects::default();
+                player
+                    .status_effects
+                    .add_by_id(&content.status_effects, id, 1.0, 1, server_ms);
+                player.abilities.mana.current = 1.0;
+                world
+                    .world
+                    .get_mut::<Vitals>(entity)
+                    .expect("vitals")
+                    .health = Health::at(1_000, 20_000);
+            }
+            let start = world.last_now_ms.max(NOW);
+            for step in 1..=60_u64 {
+                world.server_ms += 50;
+                world.tick_abilities(start + step * 50);
+                world.tick_status_effects(start + step * 50);
+                world.last_now_ms = start + step * 50;
+            }
+            let health = health_of(&mut world, 1).current();
+            println!(
+                "MEASURE|3 s|{id}|mana 1 -> {}|health 1000 -> {}",
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("p")
+                    .abilities
+                    .mana
+                    .current,
+                health
+            );
+        }
+    }
+
+    /// A row with a standing `CastSpell`: its holder holds the spell's effect, a stranger beside
+    /// it does not, and it ends with the ability.
+    #[test]
+    fn a_group_aura_holds_its_effect_on_its_holder_while_it_has_the_ability() {
+        const STRANGER: u64 = 2;
+        let row = serde_json::from_value(serde_json::json!({
+            "ability_id": "Passive_Test_Aura",
+            "cast_spell": AURA_SPELL,
+            "disable_cast_spell_durability": true
+        }))
+        .expect("row");
+        let mut world = with_aura_spell();
+        holding(&mut world, &[row]);
+        let at = {
+            let entity = world.player_by_number(1).expect("player");
+            world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position()
+        };
+        join(&mut world, STRANGER, at.x + 1.0);
+        let holds = |world: &mut SimWorld, number: u64| {
+            let aura = world.content.status_effects.by_id(AURA).expect("rule").crc;
+            let entity = world.player_by_number(number).expect("player");
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .status_effects
+                .holds(aura)
+        };
+        world.tick_held_passives(NOW);
+        assert!(holds(&mut world, 1));
+        Arc::make_mut(&mut world.content).attribute_bonuses =
+            nw_content::attribute_bonuses::AttributeBonuses::build([], []);
+        world.tick_held_passives(NOW);
+        assert!(!holds(&mut world, 1), "it ends with the ability");
+        // The test's ability is every player's: the aura of player 1 alone, for both.
+        let players = [1, STRANGER].map(|number| world.player_by_number(number).expect("player"));
+        world.hold_auras(&players, &[(players[0], AURA_SPELL.to_owned())]);
+        assert!(holds(&mut world, 1));
+        assert!(!holds(&mut world, STRANGER), "no group mate");
+    }
+
+    /// `Ult_Passive_Hatchet_ImmortalWhen0HP` (`OnFatalDamageTaken`,
+    /// `SetHealthOnFatalDamageTaken`): a fatal hit leaves that health, a hit that is not fatal
+    /// takes its amount, and in its cooldown the next one kills.
+    #[test]
+    fn a_fatal_hit_leaves_the_saved_player_its_health_once() {
+        const KEEPS: u32 = 5;
+        const LATER_MS: u64 = 100;
+        let row = serde_json::from_value(serde_json::json!({
+            "ability_id": "Passive_Test_Survive",
+            "on_fatal_damage_taken": true,
+            "activation_cooldown": 30.0,
+            "set_health_on_fatal_damage_taken": KEEPS
+        }))
+        .expect("row");
+        let mut world = fight();
+        holding(&mut world, &[row]);
+        let full = health_of(&mut world, 1).current();
+        world.apply_hit(1, mob(), 1, 0, NOW);
+        assert_eq!(health_of(&mut world, 1).current(), full - 1, "not fatal");
+        let outcome = world.apply_hit(1, mob(), LETHAL, 0, NOW);
+        assert!(
+            matches!(outcome, Some(AttackOutcome::Hit { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(health_of(&mut world, 1).current(), KEEPS);
+        world.apply_hit(1, mob(), LETHAL, 0, NOW + LATER_MS);
+        assert_eq!(health_of(&mut world, 1).current(), 0, "in its cooldown");
+    }
+
+    /// `Hatchet_Berserk_Immortal` (`HealthMin` 50): no hit takes the holder below it.
+    #[test]
+    fn an_effect_with_a_health_floor_holds_the_player_at_it() {
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        const FLOOR: i64 = 7;
+        const IMMORTAL: &str = "Status_Test_Immortal";
+        let mut world = fight();
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: IMMORTAL.to_owned(),
+                    base_duration_s: Some(10.0),
+                    health_min: Some(FLOOR),
+                    ..EffectSourceRow::default()
+                }],
+                ..StatusEffectSource::default()
+            });
+        let entity = world.player_by_number(1).expect("player");
+        let rules = world.content.status_effects.clone();
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .status_effects
+            .add_by_id(&rules, IMMORTAL, 1.0, 1, NOW);
+        for _ in 0..2 {
+            world.apply_hit(1, mob(), LETHAL, 0, NOW);
+            assert_eq!(i64::from(health_of(&mut world, 1).current()), FLOOR);
+        }
+    }
+
+    /// `Passive_Lifestaff_Healing_NoManaOnBasic` (`OnProjPassedThrough`): a shot fires it for
+    /// each friend on its way when it gets there, not for one behind its end or beside it.
+    #[test]
+    fn a_shot_through_a_friend_fires_the_passives_of_its_row() {
+        use crate::world::projectile::{AimLine, ShotEnd};
+        const FRIEND: u64 = 2;
+        const REACH_M: f32 = 20.0;
+        const LATER_MS: u64 = 1_000;
+        let mana_back = |row_id: &str, friend_dx: f32| {
+            let mut world = fight();
+            let row = serde_json::from_value(serde_json::json!({
+                "ability_id": "Passive_Test_Pass",
+                "on_proj_passed_through": true,
+                "damage_table_row": LIGHT,
+                "mana": 0.05
+            }))
+            .expect("row");
+            holding(&mut world, &[row]);
+            let entity = world.player_by_number(1).expect("player");
+            let from = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            join(&mut world, FRIEND, from.x + friend_dx);
+            let mana = |world: &SimWorld| {
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .abilities
+                    .mana
+                    .current
+            };
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .abilities
+                .mana
+                .current = 1.0;
+            // Yaw 0 faces +y and grows toward -x: a quarter turn back faces +x, off the mob.
+            let aim = AimLine {
+                yaw: -std::f32::consts::FRAC_PI_2,
+                pitch: 0.0,
+            };
+            let shot = Shot::hit_scan(REACH_M);
+            world.pass_through(
+                entity,
+                (&shot, Some(row_id)),
+                (from, aim),
+                ShotEnd::Free,
+                NOW,
+            );
+            let before = mana(&world);
+            world.effect_flights_due(NOW + LATER_MS);
+            mana(&world) - before
+        };
+        assert!(mana_back(LIGHT, 5.0) > 0.0, "a friend on the line");
+        assert!(mana_back(LIGHT, -5.0).abs() < f32::EPSILON, "one behind");
+        assert!(
+            mana_back(LIGHT, REACH_M * 2.0).abs() < f32::EPSILON,
+            "one out of reach"
+        );
+        assert!(
+            mana_back("Another_Row", 5.0).abs() < f32::EPSILON,
+            "another row"
+        );
+    }
+
+    /// With the installed tables: Stealth holds its effect of the combat state for its time (6 s
+    /// in combat, 30 s out of it), an attack ends it at once, and its end holds the short after
+    /// effect and starts the 30 s cooldown.
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn stealth_lasts_its_time_ends_with_an_attack_and_then_cools_down() {
+        use nw_sim_core::cage_runner::CageRunner;
+        const STEALTH: &str = "Ability_Dagger_Stealth";
+        const STEP_MS: u64 = 100;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let ability = lowercase_crc32(STEALTH);
+        let layout = nw_content::layout::repo_layout();
+        let runner = Arc::new(CageRunner::new(
+            Arc::new(nw_content::player_cage::PlayerCage::load(&layout).expect("cage")),
+            Arc::new(nw_content::player_slayer::PlayerSlayer::load(&layout).expect("slayer")),
+            Arc::new(nw_content::fragment_states::FragmentStates::load(&layout).expect("states")),
+        ));
+        // Begins it and steps until it ends: how long it was held, and what holds after it.
+        let stealth = |in_combat: bool, attack_after_ms: Option<u64>| {
+            let (mut world, _) = real_fight(&bundle);
+            world.cage_runner = Arc::clone(&runner);
+            let entity = world.player_by_number(1).expect("player");
+            let start_server_ms = NOW + 50_000;
+            world.server_ms = start_server_ms;
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                if in_combat {
+                    player.combat.hit(NOW, false);
+                }
+                player.abilities.restore_cooldowns(
+                    &[nw_bus::message::PlayerAbilityCooldown {
+                        ability,
+                        key: 1,
+                        start_us: start_server_ms * US_PER_MS,
+                        end_us: nw_db::ENDLESS_COOLDOWN_END_US,
+                    }],
+                    (NOW, start_server_ms),
+                );
+            }
+            world.stealth_performed(entity, ability, NOW);
+            for step in 1..400 {
+                let now_ms = NOW + step * STEP_MS;
+                world.server_ms = start_server_ms + step * STEP_MS;
+                world.tick_status_effects(now_ms);
+                if attack_after_ms == Some(step * STEP_MS) {
+                    world.stealth_performed(
+                        entity,
+                        lowercase_crc32("Ability_Dagger_Ambush"),
+                        now_ms,
+                    );
+                }
+                world.tick_stealth(now_ms);
+                let player = world.world.get::<Player>(entity).expect("player");
+                if !player.in_stealth() {
+                    assert!(
+                        player
+                            .status_effects
+                            .holds(lowercase_crc32("Status_Dagger_After_Stealth")),
+                        "the hits after it"
+                    );
+                    assert!(player.abilities.cools(ability, now_ms + 29_900));
+                    assert!(!player.abilities.cools(ability, now_ms + 30_000));
+                    return step * STEP_MS;
+                }
+                assert!(
+                    player.abilities.cools(ability, now_ms + 1_000_000),
+                    "endless"
+                );
+            }
+            panic!("it never ended");
+        };
+        let near = |ms: u64, wanted: u64| assert!(ms.abs_diff(wanted) <= STEP_MS, "{ms} {wanted}");
+        near(stealth(true, None), 6_000);
+        near(stealth(false, None), 30_000);
+        near(stealth(false, Some(2_000)), 2_000);
+        near(stealth(true, Some(1_000)), 1_000);
+    }
+
+    /// With the installed tables: the end of Flurry gives its haste (with the upgrade) and turns
+    /// its fifth hit into the next skill's bonus, which that skill takes with it.
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn the_end_of_flurry_hastens_and_boosts_one_skill() {
+        const FLURRY: &str = "Ability_Dagger_Flurry";
+        const HITS: &str = "Status_Dagger_Flurry_Hits_Bonus";
+        const NEXT: &str = "Status_Dagger_Flurry_Next_Ability_Bonus";
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let (mut world, _) = real_fight(&bundle);
+        world.server_ms = NOW;
+        let entity = world.player_by_number(1).expect("player");
+        let event = |world: &mut SimWorld, starts: bool, id: &str| {
+            world.flurry_event(entity, (starts, lowercase_crc32(id)));
+        };
+        let holds = |world: &SimWorld, id: &str| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.status_effects.holds(lowercase_crc32(id))
+        };
+        let fifth_hit = |world: &mut SimWorld| {
+            let content = Arc::clone(&world.content);
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player
+                .status_effects
+                .add_by_id(&content.status_effects, HITS, 1.0, 1, NOW);
+        };
+        // Played out, then an Ambush; or handed on to it by a transition.
+        for handed_on in [false, true] {
+            event(&mut world, true, FLURRY);
+            fifth_hit(&mut world);
+            assert!(!holds(&world, NEXT), "not while it plays");
+            if !handed_on {
+                event(&mut world, false, FLURRY);
+                assert!(holds(&world, NEXT), "after it");
+                event(&mut world, true, "Ability_Dagger_Stealth");
+                event(&mut world, false, "Ability_Dagger_Stealth");
+            }
+            event(&mut world, true, "Ability_Dagger_Ambush");
+            assert!(holds(&world, NEXT), "for the Ambush");
+            assert!(!holds(&world, HITS));
+            event(&mut world, false, FLURRY);
+            event(&mut world, false, "Ability_Dagger_Ambush");
+            assert!(!holds(&world, NEXT), "used");
+        }
+        // Too few hits, and no haste without its upgrade.
+        event(&mut world, true, FLURRY);
+        event(&mut world, false, FLURRY);
+        assert!(!holds(&world, NEXT));
+        assert!(!holds(&world, "Status_Dagger_Flurry_Haste"));
+        {
+            let content = Arc::clone(&world.content);
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let points = [("Upgrade_Dagger_Flurry_1".to_owned(), 1)];
+            player.masteries =
+                std::mem::take(&mut player.masteries).with_points(&points, &content.progression);
+        }
+        event(&mut world, true, FLURRY);
+        assert!(!holds(&world, "Status_Dagger_Flurry_Haste"));
+        event(&mut world, false, FLURRY);
+        assert!(
+            holds(&world, "Status_Dagger_Flurry_Haste"),
+            "with the upgrade"
+        );
+    }
+
+    /// Measures, on the installed tables, what every status effect with a damage column and every
+    /// hit passive changes about a hit, and prints a line for each (`MEASURE|...`); it asserts
+    /// the effects' columns only. The same dice roll for every hit, so that a crit is in both or
+    /// in neither.
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn measure_the_real_effects_on_a_hit() {
+        use nw_content::attribute_bonuses::AttributeBonuses;
+        use nw_content::passive_abilities::PassiveAbility;
+        /// (a word of the item class, its light attack's row).
+        const WEAPONS: [(&str, &str); 16] = [
+            ("Sword", "1H_Sword_Attack1"),
+            ("Rapier", "1H_Rapier_PrimaryAttack"),
+            ("Hatchet", "Hatchet_Damage_PrimaryAttack"),
+            ("Dagger", "Dagger_Primary"),
+            ("Flail", "1h_Flail_LightAttack1"),
+            ("Spear", "2H_Spear_PrimaryAttack"),
+            ("GreatAxe", "GreatAxe_PrimaryAttack"),
+            ("WarHammer", "Warhammer_PrimaryAttack"),
+            ("GreatSword", "GreatSword_PrimaryAttack1"),
+            ("Bow", "BowAttack_Hipshot"),
+            ("Musket", "MusketAttack_Hipfire"),
+            ("Blunderbuss", "Blunderbuss_Primary_Attack"),
+            ("FireStaff", "Firestaff_PrimaryAttackC1"),
+            ("LifeStaff", "LifeStaff_PrimaryAttackC1"),
+            ("VoidGauntlet", "VoidGauntlet_Primary"),
+            ("IceGauntlet", "IceMagic_Primary"),
+        ];
+        /// The item of a weapon that no item class names by its word.
+        const ITEMS: [(&str, &str); 2] = [
+            ("WarHammer", "2hhammerwardrop"),
+            ("IceGauntlet", "1hgauntleticedrop"),
+        ];
+        const GEAR_SCORE: u32 = 700;
+        /// More than any hit takes.
+        const PLENTY: u32 = 10_000_000;
+        const MOB_BLOW: u32 = 10_000;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let (mut world, data) = real_fight(&bundle);
+        let entity = world.player_by_number(1).expect("player");
+        world.world.get_mut::<Player>(entity).expect("player").gear =
+            Some(gear::tests::gear_with_staff());
+        let dice = world.dice.clone();
+        // One hit of `row` from half health: (the damage, the health it gave back).
+        let hit = |world: &mut SimWorld, row: &str| {
+            world.dice = dice.clone();
+            if let Some(mob) = world.mobs.get_mut(mob()) {
+                mob.health = Health::full(PLENTY);
+            }
+            world
+                .world
+                .get_mut::<Vitals>(entity)
+                .expect("vitals")
+                .health = Health::at(PLENTY / 2, PLENTY);
+            let pace = Pace {
+                paced: false,
+                headshot: false,
+                input: false,
+                volume: None,
+                pull_to: None,
+            };
+            match world.hit_paced(&connection(1), mob(), row, None, pace, NOW) {
+                Ok(AttackOutcome::Hit { amount, .. }) => {
+                    let now = world
+                        .world
+                        .get::<Vitals>(entity)
+                        .expect("vitals")
+                        .health
+                        .current();
+                    Ok((amount, i64::from(now) - i64::from(PLENTY / 2)))
+                }
+                other => Err(format!("{other:?}")),
+            }
+        };
+        let clear = |world: &mut SimWorld| {
+            world.mob_effects.clear();
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.status_effects = crate::world::status_effects::StatusEffects::default();
+            player.passives = crate::world::passives::PassiveReady::default();
+        };
+        let item_of = |world: &SimWorld, word: &str| {
+            tables
+                .master_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter(|row| {
+                    let named = ITEMS.iter().find(|(weapon, _)| *weapon == word);
+                    if let Some((_, item)) = named {
+                        let id = row.item_id.to_lowercase();
+                        return id.starts_with(item)
+                            || (id.contains("warhammer") && word == "WarHammer");
+                    }
+                    row.item_class.as_deref().is_some_and(|classes| {
+                        !classes.contains("Artifact")
+                            && classes
+                                .split(['+', ','])
+                                .any(|class| class.trim().eq_ignore_ascii_case(word))
+                    })
+                })
+                .filter(|row| data.weapon_of_item(&row.item_id).is_some())
+                .find_map(|row| world.content.kits.item(&row.item_id).cloned())
+        };
+        let effects: Vec<(String, Vec<(u8, f64)>, Vec<(u8, f64)>, Vec<(u8, f64)>)> = tables
+            .status_effect_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| world.content.status_effects.by_id(&row.status_id))
+            .map(|rule| {
+                (
+                    rule.id.clone(),
+                    rule.damage_mods.clone(),
+                    rule.absorption.clone(),
+                    rule.weakness.clone(),
+                )
+            })
+            .collect();
+        let of_type = |mods: &[(u8, f64)], tag: u8| -> Option<f64> {
+            mods.iter()
+                .find(|(kind, _)| *kind == tag)
+                .map(|(_, share)| *share)
+                .filter(|share| *share != 0.0)
+        };
+        let mut wrong = Vec::new();
+        for (word, row_id) in WEAPONS {
+            let Some(mut item) = item_of(&world, word) else {
+                println!("MEASURE|weapon|{word}|no item");
+                continue;
+            };
+            item.gear_score = GEAR_SCORE;
+            item.perk_ids.clear();
+            item.perks = Default::default();
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                let gear = player.gear.as_mut().expect("gear");
+                gear.wear_new(&item, slot::MAIN_HAND_OPTION_1)
+                    .expect("worn");
+                gear.draw(slot::MAIN_HAND_OPTION_1, NOW, 0);
+            }
+            clear(&mut world);
+            let plain = hit(&mut world, row_id);
+            println!("MEASURE|weapon|{word}|{}|{row_id}|{plain:?}", item.item_id);
+            let (Ok((plain, _)), Some(row)) = (plain, data.attack(row_id).cloned()) else {
+                continue;
+            };
+            let tag = row.damage_type.unwrap_or(super::HIT_TAG);
+            for (id, damage, absorbed, weak) in &effects {
+                for (on_mob, share) in [
+                    (false, of_type(damage, tag)),
+                    (
+                        true,
+                        match (of_type(absorbed, tag), of_type(weak, tag)) {
+                            (None, None) => None,
+                            (absorbed, weak) => Some(weak.unwrap_or(0.0) - absorbed.unwrap_or(0.0)),
+                        },
+                    ),
+                ] {
+                    let Some(share) = share else { continue };
+                    clear(&mut world);
+                    let content = Arc::clone(&world.content);
+                    let rules = &content.status_effects;
+                    if on_mob {
+                        world
+                            .mob_effects
+                            .entry(mob())
+                            .or_default()
+                            .add_by_id(rules, id, 1.0, 1, NOW);
+                    } else {
+                        world
+                            .world
+                            .get_mut::<Player>(entity)
+                            .expect("player")
+                            .status_effects
+                            .add_by_id(rules, id, 1.0, 1, NOW);
+                    }
+                    drop(content);
+                    let changed = hit(&mut world, row_id).expect("hit").0;
+                    let ratio = f64::from(changed) / f64::from(plain);
+                    let right = (ratio - (1.0 + share).max(0.0)).abs() < 0.01;
+                    println!(
+                        "MEASURE|effect|{word}|{id}|{}|{share:+.3}|{ratio:.3}|{right}",
+                        if on_mob { "target" } else { "self" }
+                    );
+                    if !right {
+                        wrong.push(format!("{word} {id} on_mob={on_mob} {share} {ratio}"));
+                    }
+                }
+            }
+            for ability in tables
+                .ability_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(PassiveAbility::of_row)
+                .filter(|ability| ability.fires() && ability.triggers.contains(&Trigger::Hit))
+            {
+                clear(&mut world);
+                Arc::get_mut(&mut world.content)
+                    .expect("the only holder")
+                    .attribute_bonuses = AttributeBonuses::build([(0, 0, ability.id.clone())], []);
+                let (changed, healed) = hit(&mut world, row_id).expect("hit");
+                let ratio = f64::from(changed) / f64::from(plain);
+                let own = world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .status_effects
+                    .held_view(&world.content.status_effects);
+                println!(
+                    "MEASURE|passive|{word}|{}|{ratio:.3}|{healed}|{:?}|{:?}|{own:?}",
+                    ability.id, ability.conditions, ability.effects
+                );
+            }
+            Arc::get_mut(&mut world.content)
+                .expect("the only holder")
+                .attribute_bonuses = AttributeBonuses::build([], []);
+        }
+        // What a mob's blow does to the player under each effect (fortify, rend).
+        clear(&mut world);
+        let taken = |world: &mut SimWorld| {
+            world
+                .world
+                .get_mut::<Vitals>(entity)
+                .expect("vitals")
+                .health = Health::full(PLENTY);
+            world
+                .defend(entity, (1, mob()), (MOB_BLOW, None), blow(0.0, false), NOW)
+                .expect("taken")
+                .0
+        };
+        println!("MEASURE|blow|{}", taken(&mut world));
+        let content = Arc::clone(&world.content);
+        let rules = &content.status_effects;
+        // Fortify and weakness on the player, for every damage type of the effect.
+        for (id, _, absorbed, weak) in &effects {
+            for tag in 0..=u8::MAX {
+                let share = match (of_type(absorbed, tag), of_type(weak, tag)) {
+                    (None, None) => continue,
+                    (absorbed, weak) => weak.unwrap_or(0.0) - absorbed.unwrap_or(0.0),
+                };
+                clear(&mut world);
+                world
+                    .world
+                    .get_mut::<Player>(entity)
+                    .expect("player")
+                    .status_effects
+                    .add_by_id(rules, id, 1.0, mob(), NOW);
+                let through = world.player_absorbs(entity, None, tag, MOB_BLOW);
+                println!(
+                    "MEASURE|taken|{id}|{tag}|{share:+.3}|{:.3}",
+                    f64::from(through) / f64::from(MOB_BLOW)
+                );
+            }
+        }
+        // The damage over time of a hit of [`MOB_BLOW`], for every effect that ticks by a hit.
+        for (id, ..) in &effects {
+            let rule = rules.by_id(id).expect("rule");
+            let (Some(every_ms), true) = (rule.tick_ms, rule.hit_share != 0.0) else {
+                continue;
+            };
+            clear(&mut world);
+            let mut held = crate::world::status_effects::StatusEffects::default();
+            held.add_by_hit(rules, id, (1, f64::from(MOB_BLOW)), NOW);
+            let ends = held.ends_ms(rule.crc);
+            let ticks: Vec<f64> = (NOW..NOW + 40_000)
+                .step_by(100)
+                .flat_map(|at| held.tick(rules, at, 10_000.0))
+                .filter(|tick| tick.damage_type == rule.damage_type)
+                .map(|tick| tick.health)
+                .collect();
+            println!(
+                "MEASURE|dot|{id}|every={every_ms}|for={:?}|share={}|ticks={}|sum={:.0}|first={:?}",
+                ends.map(|ends| ends.saturating_sub(NOW)),
+                rule.hit_share,
+                ticks.len(),
+                ticks.iter().sum::<f64>(),
+                ticks.first()
+            );
+        }
+        println!("MEASURE|wrong|{}|{wrong:?}", wrong.len());
+        assert!(wrong.len() < effects.len() / 10, "{}", wrong.len());
+    }
+
+    /// The area spell on friends of the tests below, and its effect.
+    const AURA_SPELL: &str = "Spell_Test_Aura";
+    const AURA: &str = "Status_Test_Aura";
+    const AURA_S: f64 = 10.0;
+    const AURA_MS: i64 = 5_000;
+    const AURA_RADIUS_M: f32 = 6.0;
+
+    /// [`fight`] with the spell [`AURA_SPELL`] in its data.
+    fn with_aura_spell() -> SimWorld {
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
         let mut world = fight();
         let mut source = crate::combat::test_support::test_source();
         source.mob_spells.push(nw_content::combat::MobSpell {
@@ -10737,6 +12791,16 @@ mod tests {
                 }],
                 ..StatusEffectSource::default()
             });
+        world
+    }
+
+    /// Client data: `Upgrade_WarHammer_ClearOut_FortifyAOE` (`OnHit`) casts
+    /// `WarHammer_Spell_ClearOut_Fortify`, an area of `WarHammer_ClearOut_FortifyBuff` on
+    /// friends around its holder. A fired passive's `CastSpell` opens its spell's area at the
+    /// holder; before, the column was not read.
+    #[test]
+    fn a_fired_passive_casts_its_spell_at_its_holder() {
+        let mut world = with_aura_spell();
         let caster: nw_content::generated::AbilityData =
             serde_json::from_value(serde_json::json!({
                 "ability_id": "Passive_Test_CastOnHit",
@@ -11157,6 +13221,132 @@ mod tests {
             "healed {gained} of a {amount} hit"
         );
         assert_eq!(healed(false).0, 0, "no rupture, no heal");
+    }
+
+    /// Client data (build 25810808): a perk's bleed (`HealthModifierDamageBased` -0.1, `TickRate`
+    /// 1) takes its share of the weapon's damage each second (it took nothing before: the
+    /// passive gave it no hit); a consuming hit takes 0.8 of what is left at once and ends it; and
+    /// a hit moves a debuff from its holder to the target.
+    #[test]
+    fn a_passive_s_bleed_hurts_is_consumed_and_a_debuff_moves_to_the_target() {
+        use nw_content::passive_abilities::PassiveAbilities;
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        const BLEED: &str = "Test_Bleed";
+        const CURSE: &str = "Test_Curse";
+        const SHARE: f64 = 0.1;
+        const CONSUMED: f64 = 0.8;
+        const SECONDS: f64 = 6.0;
+        let mut world = fight();
+        let mut content = (*world.content).clone();
+        content.status_effects = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    status_id: BLEED.to_owned(),
+                    base_duration_s: Some(SECONDS),
+                    tick_s: Some(1.0),
+                    hit_share: Some(-SHARE),
+                    ..EffectSourceRow::default()
+                },
+                EffectSourceRow {
+                    status_id: CURSE.to_owned(),
+                    base_duration_s: Some(SECONDS),
+                    categories: Some("Debuff".to_owned()),
+                    ..EffectSourceRow::default()
+                },
+            ],
+            damage_types: Vec::new(),
+            hit_effects: Vec::new(),
+        });
+        let row = |value: serde_json::Value| {
+            serde_json::from_value::<nw_content::generated::AbilityData>(value).expect("row")
+        };
+        content.passive_abilities = PassiveAbilities::build(
+            &[
+                row(serde_json::json!({
+                    "ability_id": "Bleeds", "on_hit": true, "other_apply_status_effect": BLEED,
+                    "status_effect_damage_table_row_override": "Common_DamageOverTime_Override"
+                })),
+                row(serde_json::json!({
+                    "ability_id": "Consumes", "on_crit": true,
+                    "remove_target_status_effects_list": BLEED,
+                    "consume_target_status_effect_mult": CONSUMED
+                })),
+                row(serde_json::json!({
+                    "ability_id": "Moves", "on_kill": true, "num_status_effects_to_transfer": 1,
+                    "status_effect_category_to_transfer": "Debuff"
+                })),
+            ],
+            [],
+        );
+        content.perk_effects = nw_content::perk_effects::PerkEffects::build([]).with_abilities(
+            std::collections::HashMap::from([(
+                "test_perk".to_owned(),
+                nw_content::perk_effects::PerkAbility::new("Bleeds,Consumes,Moves", None),
+            )]),
+        );
+        let rules = content.status_effects.clone();
+        world.content = Arc::new(content);
+        let entity = world.player_by_number(1).expect("player");
+        let kits = gear::tests::kits_with(&[]);
+        let gear = Gear::starter(&kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
+            .expect("kit");
+        let sword = {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.insert(gear);
+            gear.wear_perks_in_test(vec!["test_perk".to_owned()]);
+            drop(player);
+            world.spell_damage_base(entity)
+        };
+        assert!(sword > 0.0);
+        let health = |world: &SimWorld| world.mobs.health(mob()).expect("mob");
+        let tick_ms = 1_000;
+        let run = |world: &mut SimWorld, trigger| {
+            world.run_passives((entity, mob()), &[trigger], (None, 1), NOW);
+        };
+        run(&mut world, Trigger::Hit);
+        // The first change comes with the bleed, the next a second later.
+        world.tick_status_effects(NOW);
+        let full = health(&world);
+        world.server_ms += tick_ms;
+        world.tick_status_effects(NOW);
+        let one = full - health(&world);
+        let wanted = (sword * SHARE).round() as u32;
+        assert!(
+            one.abs_diff(wanted) <= wanted / 5 + 1 && one > 0,
+            "{one} a second, not {wanted}"
+        );
+        run(&mut world, Trigger::Crit);
+        let before = health(&world);
+        world.tick_status_effects(NOW);
+        let rest = before - health(&world);
+        assert!(
+            rest >= 3 * one && rest <= 5 * one,
+            "consumed {rest} at {one} a second"
+        );
+        world.server_ms += tick_ms;
+        world.tick_status_effects(NOW);
+        assert_eq!(health(&world), before - rest, "the bleed is over");
+        let server_ms = world.server_ms;
+        assert!(
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .status_effects
+                .add_by_id(&rules, CURSE, 1.0, 1, server_ms)
+        );
+        run(&mut world, Trigger::Kill);
+        let curse = nw_formats::objectstream::lowercase_crc32(CURSE);
+        assert!(world.mob_effects[&mob()].holds(curse), "on the mob");
+        assert!(
+            !world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .status_effects
+                .holds(curse),
+            "off the player"
+        );
     }
 
     /// A passive that `trigger_cell` fires (`"column": true`, or `"ability_trigger": cell`) with
@@ -12605,6 +14795,7 @@ mod tests {
             dodge_cancel_ms: Some(vec![[0, 200], [500, 1_420]]),
             block_disabled_ms: vec![[200, 533]],
             grit: Vec::new(),
+            strike: None,
         }
     }
 
@@ -13410,6 +15601,53 @@ mod tests {
             assert!(
                 world.cage_runner.runs(player.slayer.cage_state(), ACTION),
                 "kind {kind}"
+            );
+        }
+    }
+
+    /// The weapon stays away after a talk, also when the player picked an answer with the `1` key
+    /// (`dialogueOption1` shares the first weapon key's binding). Live 2026-12-25: a player
+    /// turned a quest in with the weapon away and had it in the hand after the talk.
+    #[test]
+    fn a_talk_leaves_the_weapon_away_whatever_key_answers() {
+        for (drawn_before, answers) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (mut world, entity, _) = drawn_sword();
+            if !drawn_before {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                assert!(player.gear.as_mut().expect("gear").put_away(0));
+            }
+            let talk = |world: &mut SimWorld, kind| {
+                world
+                    .world
+                    .get_mut::<Player>(entity)
+                    .expect("player")
+                    .interaction = kind;
+            };
+            let mut next = settle(&mut world, 1);
+            talk(&mut world, Some(nw_messages::client_input::TALK_KIND));
+            next = settle(&mut world, next);
+            assert_eq!(
+                drawn(&world),
+                None,
+                "in the talk, drawn before: {drawn_before}"
+            );
+            if answers {
+                read_key(
+                    &mut world,
+                    (InputDevice::Keys, ClientKey::Weapon1),
+                    next,
+                    Key::Press,
+                );
+                next = settle(&mut world, next + 1);
+            }
+            let in_talk = drawn(&world);
+            talk(&mut world, None);
+            settle(&mut world, next);
+            assert_eq!(
+                (in_talk, drawn(&world)),
+                (None, None),
+                "drawn before: {drawn_before}, answered with 1: {answers}"
             );
         }
     }
@@ -14800,6 +17038,44 @@ mod tests {
         );
     }
 
+    /// User report 2026-12-26: "last settlement", 4.8 km away, put the player at an unknown place
+    /// near its death.
+    #[test]
+    fn a_town_the_player_has_been_in_is_taken_from_any_distance() {
+        const TOWN: u16 = 40_186;
+        const TOWN_ENTITY: u64 = 0x8188_eb58_aa60_b52b;
+        const X: f32 = 9_349.6;
+        const Y: f32 = 2_702.2;
+        const Z: f32 = 79.6;
+        const FAR: Position = Position {
+            x: 6_321.8,
+            y: 6_391.1,
+            z: 66.2,
+        };
+        for visited in [true, false] {
+            let mut world = dead_fight();
+            Arc::make_mut(&mut world.content).travel = crate::travel_rules::TravelRules::build(
+                Vec::new(),
+                std::collections::HashMap::new(),
+                std::collections::HashMap::from([(TOWN_ENTITY, [X, Y, Z])]),
+                None,
+                nw_content::gameplay_config::TravelKeys::default(),
+            )
+            .with_towns();
+            let entity = world.player_by_number(1).expect("player");
+            world.place_player(entity, FAR, None, Placement::Stand, NOW);
+            assert!(FAR.horizontal_distance(Position { x: X, y: Y, z: Z }) > RESPAWN_REACH_M);
+            if visited {
+                world.visit_town(entity, TOWN);
+            }
+            let at = world
+                .request_respawn(&connection(1), Some(TOWN_ENTITY), NOW + MIN_RESPAWN_MS)
+                .expect("respawn");
+            let there = [at.x, at.y, at.z] == [X, Y, Z];
+            assert_eq!(there, visited, "only a town it knows: {at:?}");
+        }
+    }
+
     /// [`dead_fight`] with player 1 dead at `died_at` on the Windsward beach, its first quest
     /// `06_GetOffBeach` taken.
     fn dead_on_windsward(died_at: Position) -> SimWorld {
@@ -15234,6 +17510,7 @@ mod tests {
                 health: Some(10.0),
                 health_share: Some(0.0),
                 stamina: None,
+                mana: None,
                 remove_on_death: true,
                 has_fx: false,
             }],

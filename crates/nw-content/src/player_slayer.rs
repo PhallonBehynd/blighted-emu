@@ -319,6 +319,17 @@ impl PlayerSlayer {
         best.map(|(number, _)| number)
     }
 
+    /// Whether sequence `number`, counted from 0, attacks with a weapon or draws one
+    /// (`Attack_Start_Charge_C2`, `Bow_Shoot_HipFire`, `Unsheathe_UpperBody`).
+    #[must_use]
+    pub fn uses_weapon(&self, number: u32) -> bool {
+        const STARTS: [&str; 4] = ["attack_", "bow_", "firearm_", "unsheathe"];
+        self.fragments
+            .iter()
+            .filter(|(name, _)| STARTS.iter().any(|start| name.starts_with(start)))
+            .any(|(_, index)| self.of_fragment[*index].contains(&number))
+    }
+
     /// Whether sequence `number` is its fragment's entry with no tags (such as the plain `Aim`,
     /// 386), the one that any tag state holds.
     #[must_use]

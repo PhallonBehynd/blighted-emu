@@ -36,6 +36,7 @@ use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
 use nw_content::combat::{CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
 use nw_content::creature_animations::HitVolume;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_content::sight_levels::SightLevels;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
     MobState, Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health,
@@ -47,8 +48,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::combat::CombatSettings;
 use crate::mob_ai::{
-    COMBAT_LEASH_KEY, GritHit, GuardHit, HeldEffects, MobAi, PATH_ASK_LIFE, RemoteFact, Shown,
-    SpawnAi, SpellCast, Strike, Summon, Surroundings, TaggedMob, TreeMind,
+    COMBAT_LEASH_KEY, FIRST_MARK, GritHit, GuardHit, HeldEffects, MobAi, PATH_ASK_LIFE, RemoteFact,
+    Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TaggedMob, TreeMind,
 };
 use crate::objectives::KillTypes;
 use crate::tail_trace::{JoinSite, MobPart, PartClock};
@@ -56,6 +57,7 @@ use live::LiveMobs;
 pub use live::NEAR_REACH_M;
 
 mod live;
+pub mod nests;
 use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
 
 /// How far apart the points a knockback checks on its way are (our choice: a lunge's floor step).
@@ -73,6 +75,20 @@ const AWAY_FROM_HOME_M: f32 = 10.0;
 /// player online; live 2026-11-27: a mob in `ResetToHome` for 5 hours). What retail does with a
 /// mob that cannot walk home is Unknown; no player is near to see it.
 const STRANDED_MS: u64 = 120_000;
+/// A mob in its leash reset that stays within [`RESET_STEP_M`] of one place this long is stuck
+/// and is made anew at its spawn, also with a player beside it, ms. Live 2026-12-25 06:24Z: two
+/// knights of a Windsward camp stood in a wall and in their retreat, and no hit counted; with a
+/// player near nothing ended it. Our engineering limit.
+const RESET_STUCK_MS: u64 = 6_000;
+/// The longest leash reset, for a mob that walks to and fro at a wall, ms: past the walk home
+/// from a common leash. Our engineering limit.
+const RESET_LONGEST_MS: u64 = 60_000;
+/// A reset seen again this soon after its last tick is the same one, ms: a mob without a way
+/// home resets again every 3.5 s (live 2026-11-26).
+const RESET_GAP_MS: u64 = 5_000;
+/// A mob in its reset that came this far walks; one that bounces off a wall moves up to 2.5 m
+/// in one step of its mind.
+const RESET_STEP_M: f32 = 3.0;
 /// A player scans for mobs to wake again after moving this far (about 2 s of running); far less
 /// than the wake radius, so a mob wakes before the player can reach it.
 pub const WAKE_RESCAN_M: f32 = 10.0;
@@ -81,6 +97,23 @@ pub const WAKE_RESCAN_M: f32 = 10.0;
 /// `Invasion_Grunt`, `Invasion_Sniper`, ...), which the open map does not run, and the corrupted
 /// breaches' (`Darkness`, `DarknessAI`), which the encounter runner spawns.
 const UNRUN_ENCOUNTER_CATEGORIES: [&str; 2] = ["Invasion_", "Darkness"];
+/// The starts of the vitals ids of the season events' mobs, which do not stand as spawns either
+/// ([`is_season_event`]): season 2's egg defense, which nothing here runs, and the dryads of
+/// season 1's event, which its own script spawns.
+const SEASON_EVENT_MOBS: [&str; 5] = [
+    "Season_01_Event_",
+    "Season_02_Event_",
+    "Season_02_EventBoss",
+    "Season_02_EggDefend",
+    "Season_02_Sulfur_Elemental_",
+];
+/// The mobs of the Eternal Pool's siege ([`is_pool_siege`]), an event that nothing here runs yet:
+/// the start of its own kinds, and the end of the place's kinds that its waves share.
+const POOL_SIEGE_START: &str = "RW_Siege_Pool_";
+const POOL_KIND: &str = "_ELITE_05WC10";
+/// The siege's last boss (Orellani) stands all the same: "Cleansing the Eternal Pool" and two
+/// other tasks ask for the kill, and without the event there is no other way to it.
+const POOL_SIEGE_BOSS: &str = "Swamp_Dryad_Beast_Named_ELITE_05WC10";
 
 /// The first mob's number after [`MOB_ENTITY_BASE`]. A number whose low 32 bits are all zero
 /// gives a `GdeRef` that the client takes but never shows: in every live run the first spawned
@@ -95,6 +128,11 @@ const NO_SPAWN_CATEGORY: u32 = 0;
 /// floors a step that checks its walk lines costs far more; live hunt 2026-10-31: about 1,000
 /// awake mobs ran on one thread at 512, with a mob tick of 33 to 100 ms).
 pub const MIN_MOBS_PER_THREAD: usize = 128;
+
+/// The sight change of a player in Stealth: no distance is left, so a mob notices them only in
+/// its immediate vicinity, and hears no steps (client text: "harder for enemies to see you"; the
+/// retail distance is Unknown).
+pub(crate) const HIDDEN_SHIFT_M: f32 = f32::NEG_INFINITY;
 
 /// How long the grid of the awake mobs for the group aggro serves before it is made again (our
 /// engineering limit), and how far a mob may have moved since (a run of 7 m/s for a second,
@@ -189,6 +227,8 @@ const WAYPOINT_TASK_ACTIONS: [&str; 2] = ["POI_Waypoint_Loop", "POI_Waypoint"];
 pub struct Mob {
     /// Where it is.
     pub position: Position,
+    /// The level of its spawn.
+    level: u32,
     /// Its health.
     pub health: Health,
     /// Its attack.
@@ -820,6 +860,8 @@ pub struct Mobs {
     /// Mobs a tree spawned (`ExecuteSpawn`) by index; their indexes are of this sim's block
     /// ([`ExtraIndexes`]).
     summoned: FxHashMap<u32, Summoned>,
+    /// The nests that keep enemies around them.
+    nests: nests::Nests,
     /// The design overrides of each spawn of the spawn list (empty: none).
     overrides: Arc<[Option<SpawnAi>]>,
     /// The creatures' capsules ([`Mobs::capsule`]).
@@ -829,6 +871,12 @@ pub struct Mobs {
     data: Arc<CombatData>,
     ai: Arc<MobAi>,
     wake_radius_m: f32,
+    /// The level of each player whose level counts for the mobs' sight, and the changes
+    /// ([`Mobs::set_player_levels`]).
+    player_levels: FxHashMap<u64, u32>,
+    sight_levels: SightLevels,
+    /// The players in Stealth ([`Mobs::set_hidden_players`]).
+    hidden: Vec<u64>,
     sleep_after_ms: u64,
     respawn_ms: u64,
     /// Whether a dead world mob comes back ([`CombatSettings::world_mobs_respawn`]).
@@ -858,6 +906,8 @@ pub struct Mobs {
     encounter_events: Vec<(u64, String)>,
     /// The slice triggers the mobs ran since the last [`Mobs::take_triggers`]: (mob, trigger).
     triggers: Vec<(u64, SliceTriggerRef)>,
+    /// The mobs whose trees took them out of the world since the last [`Mobs::take_leaving`].
+    leaving: Vec<u64>,
     /// The status effects the sim holds on each mob ([`Mobs::set_held_effects`]).
     held: FxHashMap<u64, HeldEffects>,
     /// The status effects the mobs' trees put on them (`true`) or took off since the last
@@ -869,10 +919,27 @@ pub struct Mobs {
     paths: Option<PathPool>,
     /// The mobs that take no hits now, by spawn index ([`Mobs::set_invulnerable`]).
     invulnerable: FxHashMap<u32, Invulnerable>,
+    /// The leash resets that run, by spawn index ([`Mobs::end_stuck_resets`]).
+    resets: FxHashMap<u32, ResetWalk>,
+    /// The tagged points of the level that trees look for ([`Mobs::set_marks`]).
+    marks: Vec<TaggedMob>,
     /// The mobs whose mind waits now ([`Mobs::set_standing_by`]).
     standing_by: BTreeSet<u64>,
     /// The damageable structure spawns, by spawn index ([`Mobs::set_structure_boxes`]).
     structures: FxHashMap<u32, StructureSpawn>,
+}
+
+/// The walk home of a mob in its leash reset.
+#[derive(Debug, Clone, Copy)]
+struct ResetWalk {
+    /// The first tick of the reset, ms.
+    began_ms: u64,
+    /// The last tick it was seen in it, ms.
+    last_ms: u64,
+    /// When it came to `place`, ms.
+    there_ms: u64,
+    /// The place its next steps are measured from.
+    place: Position,
 }
 
 /// How a mob that takes no hits shows it: its vitals send `invulnerability` 1, and
@@ -954,17 +1021,63 @@ pub fn sim_spawns(
     ai: &[Option<SpawnAi>],
     filter: SpawnFilter<'_>,
 ) -> (Arc<[VitalsSpawn]>, Arc<[Option<SpawnAi>]>) {
+    let replaced = replaced_by_own_kind(spawns, filter.kill_types);
     let (kept, overrides): (Vec<VitalsSpawn>, Vec<Option<SpawnAi>>) = spawns
         .iter()
         .enumerate()
+        .filter(|(index, _)| !(filter.open_map && replaced.contains(index)))
         .filter(|(_, spawn)| {
             let scripted = filter.scripted && spawn.is_encounter;
-            let unrun = filter.open_map && is_unrun(spawn, filter.kill_types);
+            let unrun = filter.open_map
+                && (is_unrun(spawn, filter.kill_types)
+                    || is_season_event(spawn, filter.kill_types)
+                    || is_pool_siege(spawn, filter.kill_types));
             !(scripted || unrun || in_scripted_group(spawn, filter.scripted_at))
         })
         .map(|(index, spawn)| (spawn.clone(), ai.get(index).cloned().flatten()))
         .unzip();
     (kept.into(), overrides.into())
+}
+
+/// The indexes of the encounter spawns of `spawns` that share their exact place with an encounter
+/// spawn of a kind made from theirs for one fight (`<id>_<fight>`): only the fight's own kind
+/// stands. Observed (data, build 25810808): one place of the open map, Zane's fight at Ebonrock
+/// Armory (quest `99A_MSQ_07`), lists `Tendril_Corruption_ZaneFight` (level 18) and the plain
+/// `Tendril_Corruption` (level 60), which showed a level 43 player a skull (2026-12-26). That
+/// retail shows the fight's kind alone is Inferred.
+fn replaced_by_own_kind(
+    spawns: &[VitalsSpawn],
+    kill_types: &KillTypes,
+) -> std::collections::HashSet<usize> {
+    let mut places = std::collections::HashMap::<[u32; 3], Vec<usize>>::new();
+    for (index, spawn) in spawns.iter().enumerate().filter(|(_, s)| s.is_encounter) {
+        places
+            .entry(spawn.position.map(f32::to_bits))
+            .or_default()
+            .push(index);
+    }
+    let id = |index: usize| {
+        let (id, _) = kill_types.of(spawns[index].vitals_id)?;
+        Some(id.to_ascii_lowercase())
+    };
+    let mut replaced = std::collections::HashSet::new();
+    for place in places.into_values().filter(|place| place.len() > 1) {
+        let ids: std::collections::HashSet<String> =
+            place.iter().filter_map(|index| id(*index)).collect();
+        if ids.len() < 2 {
+            continue;
+        }
+        replaced.extend(place.into_iter().filter(|index| {
+            id(*index).is_some_and(|plain| {
+                ids.iter().any(|other| {
+                    other
+                        .strip_prefix(plain.as_str())
+                        .is_some_and(|rest| rest.starts_with('_'))
+                })
+            })
+        }));
+    }
+    replaced
 }
 
 /// Whether `spawn` is an encounter spawn of an encounter that the open map does not run (a
@@ -991,6 +1104,35 @@ fn is_unrun(spawn: &VitalsSpawn, kill_types: &KillTypes) -> bool {
                     .iter()
                     .any(|category| is_unrun_encounter(category))
             })
+}
+
+/// Whether `spawn` is a mob of a season event ([`SEASON_EVENT_MOBS`]), its eggs that the level
+/// lists as plain spawns too. Observed (data, build 25810808): each of the four sites of the
+/// event, which are world boss sites as well, lists the mobs of all its waves (levels 63 to 66)
+/// within 60 m. Live 2026-12-27 21:39 UTC they stood all at once 25 m from the Lakeshore Shrine
+/// of Brightwood, crowded on a few points, and killed two players nine times as they came back
+/// there.
+fn is_season_event(spawn: &VitalsSpawn, kill_types: &KillTypes) -> bool {
+    kill_types.of(spawn.vitals_id).is_some_and(|(id, _)| {
+        SEASON_EVENT_MOBS.iter().any(|start| {
+            id.get(..start.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(start))
+        })
+    })
+}
+
+/// Whether `spawn` is a mob of the Eternal Pool's siege that waits for the event
+/// ([`POOL_SIEGE_START`]). User video 2026-12-28 01:45 UTC: Wallbreaker, the Fist of Chardis and
+/// the waves of the siege stood all at once in the ruin's floor. The place's own mobs, its boss
+/// Viridulon too, are plain spawns (Observed, data, build 25810808).
+fn is_pool_siege(spawn: &VitalsSpawn, kill_types: &KillTypes) -> bool {
+    spawn.is_encounter
+        && kill_types.of(spawn.vitals_id).is_some_and(|(id, _)| {
+            let id = id.to_ascii_lowercase();
+            id.starts_with(&POOL_SIEGE_START.to_ascii_lowercase())
+                || (id.contains(&POOL_KIND.to_ascii_lowercase())
+                    && id != POOL_SIEGE_BOSS.to_ascii_lowercase())
+        })
 }
 
 /// Whether vitals category `category` starts with one of `UNRUN_ENCOUNTER_CATEGORIES` (case
@@ -1031,6 +1173,8 @@ struct Step {
     summons: Vec<Summon>,
     /// The slice triggers it ran.
     triggers: Vec<SliceTriggerRef>,
+    /// Its tree took it out of the world.
+    leaves: bool,
     /// The triggers it ran on other mobs: (mob, trigger name).
     remote_triggers: Vec<(u64, NameId)>,
     /// The facts it set on other mobs.
@@ -1049,6 +1193,8 @@ struct Summoned {
     spawn: VitalsSpawn,
     /// The creature slice it shows (its tree's `ExecuteSpawn` slice).
     asset: [u8; ASSET_ID_LEN],
+    /// The index of the mob whose tree or action spawned it; `None`: a nest's enemy.
+    owner: Option<u32>,
 }
 
 /// What every mind reads in a tick.
@@ -1065,6 +1211,11 @@ struct TickView<'a> {
     held: &'a FxHashMap<u64, HeldEffects>,
     /// The way searches off the tick.
     paths: Option<&'a PathPool>,
+    /// The levels of the players and what a level gap does to a mob's sight.
+    player_levels: &'a FxHashMap<u64, u32>,
+    sight_levels: &'a SightLevels,
+    /// The players in Stealth.
+    hidden: &'a [u64],
 }
 
 impl TickView<'_> {
@@ -1091,6 +1242,7 @@ impl TickView<'_> {
             encounter_events: Vec::new(),
             summons: Vec::new(),
             triggers: Vec::new(),
+            leaves: false,
             remote_triggers: Vec::new(),
             remote_facts: Vec::new(),
             orders: Vec::new(),
@@ -1116,9 +1268,22 @@ impl TickView<'_> {
         if mind.target().is_some() {
             mob.near_ms = self.now_ms;
         }
+        let level = mob.level;
+        let sight_shift: Vec<(u64, f32)> = seen
+            .iter()
+            .filter_map(|player| {
+                if self.hidden.contains(&player.entity) {
+                    return Some((player.entity, HIDDEN_SHIFT_M));
+                }
+                let of_player = *self.player_levels.get(&player.entity)?;
+                let shift = self.sight_levels.shift_m(level, of_player);
+                (shift != 0.0).then_some((player.entity, shift))
+            })
+            .collect();
         let around = Surroundings {
             now_ms: self.now_ms,
             seen: &seen,
+            sight_shift: &sight_shift,
             ground: self.ground,
             // A share of a health bar.
             #[allow(clippy::cast_precision_loss, reason = "a share of a health bar")]
@@ -1142,6 +1307,7 @@ impl TickView<'_> {
         step.encounter_events = thought.encounter_events;
         step.summons = thought.summons;
         step.triggers = thought.triggers;
+        step.leaves = thought.leaves;
         step.remote_triggers = thought.remote_triggers;
         step.remote_facts = thought.remote_facts;
         step.orders = thought.orders;
@@ -1176,12 +1342,16 @@ impl Mobs {
             area_groups: Vec::new(),
             area_group_vitals: Vec::new(),
             summoned: FxHashMap::default(),
+            nests: nests::Nests::default(),
             overrides: Arc::from([]),
             bodies: Arc::default(),
             extra: ExtraIndexes::of_block(combat.mob_id_block),
             data: Arc::clone(&combat.data),
             ai: Arc::clone(&combat.ai),
             wake_radius_m: combat.wake_radius_m,
+            player_levels: FxHashMap::default(),
+            sight_levels: SightLevels::default(),
+            hidden: Vec::new(),
             sleep_after_ms: combat.sleep_after_ms,
             respawn_ms: combat.mob_respawn_ms,
             world_mobs_respawn: combat.world_mobs_respawn,
@@ -1199,12 +1369,15 @@ impl Mobs {
             respawned: Vec::new(),
             slept: Vec::new(),
             encounter_events: Vec::new(),
+            leaving: Vec::new(),
             triggers: Vec::new(),
             held: FxHashMap::default(),
             status_changes: Vec::new(),
             casts: Vec::new(),
             paths: None,
             invulnerable: FxHashMap::default(),
+            resets: FxHashMap::default(),
+            marks: Vec::new(),
             standing_by: BTreeSet::new(),
             structures: FxHashMap::default(),
         }
@@ -1350,6 +1523,11 @@ impl Mobs {
         std::mem::take(&mut self.encounter_events)
     }
 
+    /// The mobs whose trees took them out of the world since the last call.
+    pub fn take_leaving(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.leaving)
+    }
+
     /// The slice triggers the mobs ran since the last call: (mob, trigger).
     pub fn take_triggers(&mut self) -> Vec<(u64, SliceTriggerRef)> {
         std::mem::take(&mut self.triggers)
@@ -1443,6 +1621,7 @@ impl Mobs {
             mind,
             dead_since_ms: None,
             awake: false,
+            level: spawn.level,
             near_ms: 0,
             grounded: false,
             buried: false,
@@ -1683,6 +1862,11 @@ impl Mobs {
         self.personal
             .get(&spawn_index(entity)?)
             .map(|personal| personal.owner)
+    }
+
+    /// Whether mob `entity` was spawned by the tree of another mob.
+    pub fn is_summoned(&self, entity: u64) -> bool {
+        spawn_index(entity).is_some_and(|index| self.summoned.contains_key(&index))
     }
 
     /// The slice asset of mob `entity`'s retail card, when it has its own (a personal, summoned
@@ -2031,6 +2215,15 @@ impl Mobs {
             .filter(|category| *category != NO_SPAWN_CATEGORY)
     }
 
+    /// Each awake living mob with a target, and the target.
+    pub fn targets(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.awake.iter().filter_map(|index| {
+            let mob = self.live.get(index)?;
+            let alive = mob.dead_since_ms.is_none() && !mob.health.is_dead();
+            Some((mob_entity(*index), mob.target().filter(|_| alive)?))
+        })
+    }
+
     /// The entity mob `entity` chases or hits, when it lives here.
     pub fn target(&self, entity: u64) -> Option<u64> {
         self.live.get(&spawn_index(entity)?)?.target()
@@ -2079,7 +2272,22 @@ impl Mobs {
             return;
         };
         let at = summon.at.unwrap_or(home);
-        for (x, y) in ring(at.x, at.y, summon.count) {
+        // Helpers with a limit take the free places of a ring of that many.
+        let living = summon.most.map_or(0, |_| {
+            let mine =
+                |other: &&Summoned| other.owner == Some(owner) && other.asset == summon.asset;
+            let alive = |index: &u32| {
+                self.live
+                    .get(index)
+                    .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
+            };
+            self.summoned
+                .iter()
+                .filter(|(index, other)| mine(other) && alive(index))
+                .count()
+        });
+        let places = ring(at.x, at.y, summon.most.unwrap_or(summon.count));
+        for (x, y) in places.into_iter().skip(living).take(summon.count as usize) {
             let spawn = VitalsSpawn {
                 vitals_id,
                 level,
@@ -2104,6 +2312,7 @@ impl Mobs {
                 Summoned {
                     spawn,
                     asset: summon.asset,
+                    owner: Some(owner),
                 },
             );
         }
@@ -2256,6 +2465,26 @@ impl Mobs {
             .is_some_and(|route| route.tasks.is_empty())
     }
 
+    /// The players whose level changes how far a mob sees them, with their levels, and the
+    /// changes; a player left out is seen as far as the mob's own sight goes.
+    pub fn set_player_levels(
+        &mut self,
+        levels: impl IntoIterator<Item = (u64, u32)>,
+        changes: &SightLevels,
+    ) {
+        self.player_levels.clear();
+        self.player_levels.extend(levels);
+        if self.sight_levels != *changes {
+            self.sight_levels.clone_from(changes);
+        }
+    }
+
+    /// The players in Stealth: a mob without a target notices them only beside it
+    /// ([`HIDDEN_SHIFT_M`]).
+    pub fn set_hidden_players(&mut self, hidden: Vec<u64>) {
+        self.hidden = hidden;
+    }
+
     /// One tick at `now_ms` with the living players and player ghosts near this sim's mobs, on
     /// up to `threads` threads. Returns the hits the mobs make.
     pub fn tick(
@@ -2274,6 +2503,7 @@ impl Mobs {
         }
         let mut clock = PartClock::new();
         self.respawn_due(now_ms);
+        self.tick_nests(now_ms);
         clock.mob(MobPart::Respawn);
         self.wake_near(players);
         crate::tail_trace::awake(self.awake.len());
@@ -2325,6 +2555,9 @@ impl Mobs {
                 tagged: &tagged,
                 held: &self.held,
                 paths: self.paths.as_ref(),
+                player_levels: &self.player_levels,
+                sight_levels: &self.sight_levels,
+                hidden: &self.hidden,
             };
             let threads = threads.min(trees.len() / MIN_MOBS_PER_THREAD).max(1);
             clock.mob(MobPart::Select);
@@ -2350,6 +2583,9 @@ impl Mobs {
                 self.summon(step.index, summon);
             }
             let mob = mob_entity(step.index);
+            if step.leaves {
+                self.leaving.push(mob);
+            }
             self.triggers
                 .extend(step.triggers.into_iter().map(|trigger| (mob, trigger)));
             for (target, trigger) in step.remote_triggers {
@@ -2379,6 +2615,7 @@ impl Mobs {
                 self.sleep_if_alone(step.index, now_ms);
             }
         }
+        self.end_stuck_resets(now_ms);
         clock.mob(MobPart::Apply);
         self.share_aggro(&acquired, now_ms);
         clock.mob(MobPart::Aggro);
@@ -2402,7 +2639,23 @@ impl Mobs {
                     tags: mind.nw_tags().to_vec(),
                 })
             })
+            .chain(self.marks.iter().cloned())
             .collect()
+    }
+
+    /// The level has the tagged points `marks` (tag, place): objects without a body that a
+    /// boss's tree looks for by their tag and walks to. A tag no tree names is left out.
+    pub fn set_marks(&mut self, marks: &[(&str, Position)]) {
+        self.marks = (FIRST_MARK..)
+            .zip(marks)
+            .filter_map(|(entity, (tag, position))| {
+                Some(TaggedMob {
+                    entity,
+                    position: *position,
+                    tags: vec![self.ai.data().name_id(tag)?],
+                })
+            })
+            .collect();
     }
 
     /// The tree of living mob `entity`.
@@ -2595,6 +2848,50 @@ impl Mobs {
         }
     }
 
+    /// Makes the mobs whose leash reset does not get them home anew at their spawns
+    /// ([`RESET_STUCK_MS`], [`RESET_LONGEST_MS`]): a mob in its reset takes no hits. Personal
+    /// and GM mobs keep theirs, as in [`Mobs::sleep_if_alone`].
+    fn end_stuck_resets(&mut self, now_ms: u64) {
+        let returning: Vec<(u32, Position)> = self
+            .awake
+            .iter()
+            .filter(|index| !self.personal.contains_key(index) && !self.gm.contains_key(index))
+            .filter_map(|index| {
+                let mob = self.live.get(index)?;
+                (mob.dead_since_ms.is_none() && !mob.health.is_dead() && mob.returning(&self.ai))
+                    .then_some((*index, mob.position))
+            })
+            .collect();
+        self.resets
+            .retain(|_, walk| now_ms.saturating_sub(walk.last_ms) <= RESET_GAP_MS);
+        for (index, place) in returning {
+            let walk = self.resets.entry(index).or_insert(ResetWalk {
+                began_ms: now_ms,
+                last_ms: now_ms,
+                there_ms: now_ms,
+                place,
+            });
+            walk.last_ms = now_ms;
+            if walk.place.horizontal_distance(place) > RESET_STEP_M {
+                walk.place = place;
+                walk.there_ms = now_ms;
+            }
+            if now_ms.saturating_sub(walk.there_ms) >= RESET_STUCK_MS
+                || now_ms.saturating_sub(walk.began_ms) >= RESET_LONGEST_MS
+            {
+                tracing::info!(
+                    mob = mob_entity(index),
+                    x = place.x,
+                    y = place.y,
+                    z = place.z,
+                    "a mob stuck in its reset goes home at once"
+                );
+                self.resets.remove(&index);
+                self.make_anew_at_home(index);
+            }
+        }
+    }
+
     /// Makes mob `index` anew at its spawn, asleep.
     fn make_anew_at_home(&mut self, index: u32) {
         let Some(spawn) = self.spawn_of(index).cloned() else {
@@ -2660,7 +2957,11 @@ impl Mobs {
                 .filter(|(other, _)| *other != index)
                 .filter_map(|(other, _)| {
                     let mob = self.live.get(&other).filter(|mob| mob.awake)?;
-                    let distance = mob.position.horizontal_distance(at);
+                    // A mob on another floor is as far as it is.
+                    let distance = mob
+                        .position
+                        .horizontal_distance(at)
+                        .hypot(mob.position.z - at.z);
                     (distance <= distance_m).then_some((other, distance))
                 })
                 .collect();
@@ -2904,6 +3205,18 @@ impl Mobs {
         mind.grit_hit(&ai, (mob.position, from), now_ms, stagger, held)
     }
 
+    /// Living mob `entity` goes from its stage tag `from` to `to` at `now_ms`
+    /// ([`TreeMind::change_tag`]).
+    pub fn change_tag(&mut self, entity: u64, tags: (NameId, NameId), now_ms: u64) {
+        let ai = Arc::clone(&self.ai);
+        if let Some(mob) = spawn_index(entity).and_then(|index| self.live.get_mut(&index))
+            && !mob.health.is_dead()
+            && let Mind::Tree(mind) = &mut mob.mind
+        {
+            mind.change_tag(&ai, mob.position, now_ms, tags);
+        }
+    }
+
     /// A hit reaction of `length_ms` of mob `entity` starts at `now_ms`.
     pub fn react(&mut self, entity: u64, now_ms: u64, length_ms: u64) {
         let ai = Arc::clone(&self.ai);
@@ -2964,6 +3277,27 @@ impl Mobs {
                     asset: self.asset(mob_entity(*index)),
                 },
             ))
+        })
+    }
+
+    /// How many living awake mobs are within `reach_m` of `at` on the map.
+    pub fn living_within(&self, at: Position, reach_m: f32) -> usize {
+        self.awake
+            .iter()
+            .filter_map(|index| self.live.get(index))
+            .filter(|mob| {
+                !mob.buried
+                    && mob.health.current() > 0
+                    && mob.position.horizontal_distance(at) <= reach_m
+            })
+            .count()
+    }
+
+    /// Whether the grit of mob `entity` is on at `now_ms`.
+    pub fn grit_on(&self, entity: u64, now_ms: u64) -> bool {
+        self.get(entity).is_some_and(|mob| match &mob.mind {
+            Mind::Tree(mind) => mind.has_grit(&self.ai, now_ms, self.held.get(&entity)),
+            _ => false,
         })
     }
 
@@ -3351,6 +3685,98 @@ mod tests {
     }
 
     #[test]
+    fn the_open_map_leaves_out_the_mobs_of_the_season_events() {
+        const WAVE: &str = "Season_02_Event_Sulfur_Elemental_Soldier_Wave_1";
+        const EGG: &str = "Season_02_EggDefend";
+        const QUEST: &str = "Season_02_BabySandworm";
+        let kill_types =
+            KillTypes::build([WAVE, EGG, QUEST].map(|id| (id.to_owned(), "Hostile".to_owned())));
+        let wave = VitalsSpawn {
+            is_encounter: true,
+            ..spawn_at(0.0, WAVE, TEST_LEVEL)
+        };
+        let quest = spawn_at(2.0, QUEST, TEST_LEVEL);
+        let spawns = [wave, spawn_at(1.0, EGG, TEST_LEVEL), quest.clone()];
+        let ai = [marked_ai(0.0), marked_ai(1.0), marked_ai(2.0)];
+        let (kept, kept_ai) = sim_spawns(
+            &spawns,
+            &ai,
+            SpawnFilter {
+                scripted: false,
+                open_map: true,
+                kill_types: &kill_types,
+                scripted_at: &[],
+            },
+        );
+        assert_eq!(
+            &*kept,
+            &[quest][..],
+            "a quest's own mob of the season stays"
+        );
+        assert_eq!(&*kept_ai, &[marked_ai(2.0)][..]);
+    }
+
+    #[test]
+    fn the_pool_siege_waits_for_its_event_but_for_the_boss_of_the_quest() {
+        const FIST: &str = "RW_Siege_Pool_Named_Spriggan_70";
+        const BREAKER: &str = "BearElemental_Named_ELITE_05WC10_Invulnerable";
+        const SOLDIER: &str = "Swamp_Dryad_Soldier_ELITE_05WC10";
+        const ORELLANI: &str = "Swamp_Dryad_Beast_Named_ELITE_05WC10";
+        const VIRIDULON: &str = "Swamp_Dryad_Tendril_Named_ELITE_05WC10";
+        let kinds = [FIST, BREAKER, SOLDIER, ORELLANI, VIRIDULON];
+        let kill_types = KillTypes::build(kinds.map(|id| (id.to_owned(), "Hostile".to_owned())));
+        let siege = |x: f32, id: &str| VitalsSpawn {
+            is_encounter: true,
+            ..spawn_at(x, id, TEST_LEVEL)
+        };
+        let stay = [
+            siege(3.0, ORELLANI),
+            spawn_at(4.0, VIRIDULON, TEST_LEVEL),
+            spawn_at(5.0, SOLDIER, TEST_LEVEL),
+        ];
+        let mut spawns = vec![siege(0.0, FIST), siege(1.0, BREAKER), siege(2.0, SOLDIER)];
+        spawns.extend(stay.iter().cloned());
+        let filter = SpawnFilter {
+            scripted: false,
+            open_map: true,
+            kill_types: &kill_types,
+            scripted_at: &[],
+        };
+        let (kept, _) = sim_spawns(&spawns, &[], filter);
+        assert_eq!(&*kept, &stay[..]);
+    }
+
+    #[test]
+    fn a_kind_made_for_one_fight_stands_instead_of_its_plain_kind() {
+        // Zane's fight at Ebonrock Armory: both tendrils and his swordsman on one place.
+        const PLAIN: &str = "Tendril_Corruption";
+        const OWN: &str = "Tendril_Corruption_ZaneFight";
+        const SWORDSMAN: &str = "Damned_1H_Swordsman_M_Named_07";
+        let kill_types =
+            KillTypes::build([PLAIN, OWN, SWORDSMAN].map(|id| (id.to_owned(), String::new())));
+        let encounter = |x: f32, id: &str, level: u32| VitalsSpawn {
+            is_encounter: true,
+            ..spawn_at(x, id, level)
+        };
+        let spawns = [
+            encounter(0.0, PLAIN, 60),
+            encounter(0.0, OWN, 18),
+            encounter(0.0, SWORDSMAN, 21),
+            encounter(50.0, PLAIN, 60),
+        ];
+        let filter = |open_map| SpawnFilter {
+            scripted: false,
+            open_map,
+            kill_types: &kill_types,
+            scripted_at: &[],
+        };
+        let (kept, _) = sim_spawns(&spawns, &[], filter(true));
+        assert_eq!(&*kept, &spawns[1..], "the plain one elsewhere stays");
+        let (all, _) = sim_spawns(&spawns, &[], filter(false));
+        assert_eq!(&*all, &spawns[..], "an instance keeps them");
+    }
+
+    #[test]
     fn the_encounter_spawns_of_a_scripted_group_are_left_to_its_script() {
         // The storm priest's group: the level file puts him and his six swarmers at the
         // group's place and within 0.62 m of it; the open world script spawns them.
@@ -3646,6 +4072,7 @@ mod tests {
                 asset: [9; ASSET_ID_LEN],
                 count: ADDS,
                 at: None,
+                most: None,
             },
         );
         assert_eq!(mobs.live_entities().len(), before, "no card, no mob");
@@ -3655,6 +4082,7 @@ mod tests {
                 asset: SLICE,
                 count: ADDS,
                 at: None,
+                most: None,
             },
         );
         let adds: Vec<u64> = mobs
@@ -3689,6 +4117,113 @@ mod tests {
         mobs.bury(add);
         assert!(!mobs.live_entities().contains(&add), "gone with its corpse");
         assert!(mobs.take_left().contains(&add));
+    }
+
+    /// User report 2026-12-28 (Shallow Waters Alpha): an alpha wolf calls two wolves. Each of its
+    /// two clips brings one, both to a place of its own, and no third while the two live.
+    #[test]
+    fn helpers_with_a_limit_fill_their_places_only() {
+        const MOST: u32 = 2;
+        const SLICE: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.ai = Arc::new(
+            MobAi::empty()
+                .with_slice_vitals(SliceVitals::from([(SLICE, lowercase_crc32(TEST_MOB))])),
+        );
+        mobs.set_cells(every);
+        let call = Summon {
+            asset: SLICE,
+            count: 1,
+            at: None,
+            most: Some(MOST),
+        };
+        let helpers = |mobs: &Mobs| -> Vec<u64> {
+            mobs.live_entities()
+                .into_iter()
+                .filter(|entity| *entity != mob_entity(0))
+                .collect()
+        };
+        for _ in 0..4 {
+            mobs.summon(0, call);
+        }
+        let called = helpers(&mobs);
+        assert_eq!(called.len(), MOST as usize);
+        let place = |mobs: &Mobs, mob: u64| {
+            mobs.live
+                .get(&spawn_index(mob).expect("index"))
+                .expect("live mob")
+                .position
+        };
+        assert!(
+            place(&mobs, called[0]).horizontal_distance(place(&mobs, called[1])) > 0.5,
+            "a place each"
+        );
+        let mob = mobs.get_mut(called[1]).expect("helper");
+        mob.health.take(mob.health.max());
+        mobs.died(called[1], 1);
+        mobs.bury(called[1]);
+        mobs.summon(0, call);
+        assert_eq!(
+            helpers(&mobs).len(),
+            MOST as usize,
+            "a new one for the dead"
+        );
+    }
+
+    /// User report 2026-12-26 (Amrine): the withered nest spawns nothing. It keeps three risen: the
+    /// first ones 1.5 s after a player comes near, a dead one's successor 5 s later, none after
+    /// the nest's death, and the living ones stay.
+    #[test]
+    fn a_withered_nest_keeps_three_risen_until_it_dies() {
+        const NEST: &str = "Totem_Withered_Nest_DG_Windsward_00";
+        const RISEN: &str = "Risen_Whole_Body_DG_Windsward_00_Minion";
+        let mut source = crate::combat::test_support::test_source();
+        for id in [NEST, RISEN] {
+            source
+                .base_types
+                .push((id.to_owned(), nw_content::combat::MobType::PLAIN));
+        }
+        let mut combat = test_combat();
+        combat.data = Arc::new(crate::combat::test_support::test_data_of(source));
+        let mut mobs = Mobs::new(vec![spawn_at(SPAWN_X, NEST, TEST_LEVEL)].into(), &combat);
+        mobs.set_cells(every);
+        let near = [player_at(SPAWN_X + 20.0)];
+        let nest = mob_entity(0);
+        let living = |mobs: &Mobs| -> Vec<u64> {
+            mobs.live_entities()
+                .into_iter()
+                .filter(|mob| *mob != nest && mobs.health(*mob).is_some_and(|left| left > 0))
+                .collect()
+        };
+        let run = |mobs: &mut Mobs, from: u64, to: u64| {
+            for now in (from..to).step_by(100) {
+                tick(mobs, &near, now);
+            }
+        };
+        run(&mut mobs, 1_000, 2_300);
+        assert!(living(&mobs).is_empty(), "not before 1.5 s");
+        run(&mut mobs, 2_300, 4_000);
+        let first = living(&mobs);
+        assert_eq!(first.len(), 3);
+        for risen in &first {
+            assert_eq!(mobs.vitals_of(*risen), Some(lowercase_crc32(RISEN)));
+            assert_eq!(mobs.level(*risen), Some(TEST_LEVEL), "the nest's level");
+        }
+        let kill = |mobs: &mut Mobs, mob: u64, now: u64| {
+            let body = mobs.get_mut(mob).expect("mob");
+            body.health.take(body.health.max());
+            mobs.died(mob, now);
+        };
+        kill(&mut mobs, first[0], 4_000);
+        run(&mut mobs, 4_000, 8_800);
+        assert_eq!(living(&mobs).len(), 2, "not before 5 s");
+        run(&mut mobs, 8_800, 9_800);
+        assert_eq!(living(&mobs).len(), 3, "the next one");
+        kill(&mut mobs, nest, 9_800);
+        let risen = living(&mobs)[0];
+        kill(&mut mobs, risen, 9_800);
+        run(&mut mobs, 9_800, 20_000);
+        assert_eq!(living(&mobs).len(), 2, "the dead nest sends no more");
     }
 
     /// Ground that rises [`SLOPE_RISE`] metres per metre east of [`SPAWN_X`].
@@ -4249,6 +4784,109 @@ mod tests {
         assert_eq!(taken(0.0, PAST_SIGHT_M), None, "past its 12 m");
     }
 
+    /// User report 2026-12-25: open-world enemies notice players from too far, and those of a
+    /// tower through its floors.
+    #[test]
+    fn a_mob_far_below_the_players_level_sees_it_10_m_less_far() {
+        const IN_FRONT_M: f32 = 8.5;
+        let changes = SightLevels::build([(-20, -10), (-10, -10), (10, 10), (20, 10)]);
+        let taken = |player_level: u32, distance_m: f32| {
+            let mut mobs = mob_with_vision(COMMON_AMBIENT, Some(COMMON_COMBAT));
+            mobs.set_player_levels([(PLAYER, player_level)], &changes);
+            run(
+                &mut mobs,
+                &[player_seen_at(0.0, distance_m)],
+                0,
+                3 * TICK_MS,
+            );
+            mobs.target(mob_entity(0))
+        };
+        assert_eq!(
+            taken(TEST_LEVEL, IN_FRONT_M),
+            Some(PLAYER),
+            "the same level"
+        );
+        assert_eq!(taken(TEST_LEVEL + 9, IN_FRONT_M), Some(PLAYER), "9 levels");
+        assert_eq!(taken(TEST_LEVEL + 10, IN_FRONT_M), None, "10 levels");
+        assert_eq!(
+            taken(TEST_LEVEL + 60, 3.0),
+            Some(PLAYER),
+            "it still sees who is near"
+        );
+    }
+
+    #[test]
+    fn a_mob_notices_a_player_in_stealth_only_beside_it_and_fights_on() {
+        let taken = |hidden: bool, distance_m: f32| {
+            let mut mobs = mob_with_vision(COMMON_AMBIENT, Some(COMMON_COMBAT));
+            mobs.set_hidden_players(if hidden { vec![PLAYER] } else { Vec::new() });
+            // Two places in turn: steps a mob hears.
+            for step in 0..60_u64 {
+                let aside = if step / 10 % 2 == 0 { 0.0 } else { 20.0 };
+                mobs.tick(
+                    &[player_seen_at(aside, distance_m)],
+                    step * TICK_MS,
+                    &Flat,
+                    1,
+                );
+            }
+            mobs.target(mob_entity(0))
+        };
+        assert_eq!(taken(false, 5.0), Some(PLAYER), "seen");
+        assert_eq!(taken(true, 5.0), None, "in stealth");
+        assert_eq!(taken(true, 3.0), Some(PLAYER), "in stealth, beside it");
+        let mut mobs = mob_with_vision(COMMON_AMBIENT, Some(COMMON_COMBAT));
+        run(&mut mobs, &[player_seen_at(0.0, 5.0)], 0, 3 * TICK_MS);
+        mobs.set_hidden_players(vec![PLAYER]);
+        run(&mut mobs, &[player_seen_at(0.0, 8.0)], 4 * TICK_MS, 1_000);
+        assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "a fight goes on");
+    }
+
+    /// A flat ground with a wall across the way between the spawn and a player north of it, and
+    /// a floor over the spawn.
+    struct Hidden;
+
+    const WALL_AWAY_M: f32 = 2.0;
+    const FLOOR_UP_M: f32 = 2.3;
+
+    impl Ground for Hidden {
+        fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+            Some(HEIGHT)
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let crosses = |a: f32, b: f32, at: f32| (a - at) * (b - at) < 0.0;
+            (crosses(from.y, to.y, SPAWN_PLACE.y + WALL_AWAY_M)
+                || crosses(from.z, to.z, HEIGHT + FLOOR_UP_M))
+            .then_some((from, None))
+        }
+    }
+
+    #[test]
+    fn a_mob_notices_no_player_behind_a_wall_or_on_the_floor_above() {
+        let taken = |player: Seen| {
+            let mut mobs = mob_with_vision(COMMON_AMBIENT, Some(COMMON_COMBAT));
+            for step in 0..3 {
+                mobs.tick(&[player], step * TICK_MS, &Hidden, 1);
+            }
+            mobs.target(mob_entity(0))
+        };
+        assert_eq!(taken(player_seen_at(0.0, 8.5)), None, "behind the wall");
+        assert_eq!(
+            taken(player_seen_at(0.0, 3.0)),
+            None,
+            "near, behind the wall"
+        );
+        assert_eq!(
+            taken(player_seen_at(70.0, 5.0)),
+            Some(PLAYER),
+            "beside the wall"
+        );
+        let mut above = player_seen_at(90.0, 1.0);
+        above.position.z += 3.0;
+        assert_eq!(taken(above), None, "on the floor above");
+    }
+
     #[test]
     fn a_mob_keeps_a_player_it_fights_past_its_combat_vision_inside_its_leash() {
         // Retail (`aggro/chase.py`, 2026-11-12): of 147 mobs that walked home alive, a quarter
@@ -4807,6 +5445,32 @@ mod tests {
         assert!(
             mobs.hurt(entity, PLAYER, near.position, 1, now_ms + TICK_MS),
             "a player's hit lands again"
+        );
+    }
+
+    /// Live 2026-12-25 06:24Z: knights stuck on their way home took no hits with a player there.
+    #[test]
+    fn a_mob_stuck_in_its_reset_beside_a_player_goes_home_and_takes_hits_again() {
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let wall_x = SPAWN_X + TEST_LEASH_M + 5.0;
+        mobs.get_mut(entity).expect("mob").position.x = wall_x;
+        let beside = player_at(SPAWN_X + 2.0 * TEST_LEASH_M);
+        let mut now_ms = 0;
+        while at(&mobs, 0).x > SPAWN_X + 1.0 {
+            assert!(now_ms <= RESET_STUCK_MS + RESET_GAP_MS, "still stuck");
+            // A wall holds it.
+            mobs.get_mut(entity).expect("mob").position.x = wall_x;
+            tick(&mut mobs, std::slice::from_ref(&beside), now_ms);
+            now_ms += TICK_MS;
+        }
+        assert!(now_ms >= RESET_STUCK_MS, "a walk home gets its time");
+        let near = player_at(SPAWN_X + 1.0);
+        tick(&mut mobs, std::slice::from_ref(&near), now_ms);
+        assert!(
+            mobs.hurt(entity, PLAYER, near.position, 1, now_ms + TICK_MS),
+            "a hit lands again"
         );
     }
 
@@ -5758,10 +6422,10 @@ mod retail_tests {
     ) -> Vec<String> {
         /// How far the player is: out of every sense of the mob.
         const FAR_M: f32 = 40.0;
-        /// Where the player then is from the spawn: where a sleeping navigator of this server
-        /// saw a player (live 2026-11-30 19:28:09 UTC: the player at 6857.0, 2217.0, 41.84 and
-        /// the mob at 6861.80, 2208.43, 43.11).
-        const NEAR_OFFSET_M: [f32; 3] = [-4.80, 8.57, -1.27];
+        /// Where the player then is from the spawn: 5 m off, on the side where nothing stands
+        /// between the two (the live place of 2026-11-30 19:28:09 UTC, 9.8 m off, lies behind
+        /// solids of the camp, which hide a player since the mobs' sight stops at walls).
+        const NEAR_OFFSET_M: [f32; 3] = [-1.91, 4.62, 0.0];
         let (mut mobs, spawn) = mob_at_its_spawn(ground, vitals_id, slice, place, MobType::PLAIN);
         let far = Seen {
             entity: PLAYER,
@@ -5868,6 +6532,69 @@ mod retail_tests {
                 "a mob seen at once is at its place task: {seen_at_once:?}"
             );
         }
+    }
+
+    /// User report 2026-12-28 (Shallow Waters Alpha): the creatures that call helpers by a clip
+    /// of an action (`SpawnSlice`) bring them in a fight, on their retail trees, and never more
+    /// than their spawner keeps alive.
+    #[test]
+    fn callers_bring_their_helpers_in_a_fight() {
+        const FIGHT_MS: u64 = 60_000;
+        const CALLERS: [(&str, &str, &str, &str, usize); 3] = [
+            (
+                "Wolf_Alpha",
+                "721f88d00c1354f28dd0d4e2d87affd4",
+                "Wolf_Minion",
+                "524d6e11e7f55c8788f78254406a43fd",
+                2,
+            ),
+            (
+                "Damned_Priest_Named_07SM06",
+                "2ad0c6bf81d459589fe2f2fe1a24bc36",
+                "Priest_Lesser_DamnedHound",
+                "4fdd641df88f599197b9e03e35f56cdf",
+                4,
+            ),
+            (
+                "Swamp_Dryad_Shaman_58",
+                "4c02575ded3c50fda413f3175133bd52",
+                "Swamp_Dryad_Shaman_Minion",
+                "5b0adb095e7058c880698f30c85653a1",
+                2,
+            ),
+        ];
+        let mut missing = Vec::new();
+        for (caller, caller_slice, helper, helper_slice, most) in CALLERS {
+            let kinds = [(caller, asset(caller_slice)), (helper, asset(helper_slice))];
+            let mut mobs = retail_mobs(vec![spawn_at(SPAWN_X, caller, TEST_LEVEL)], &kinds);
+            let looks: LookAssets = kinds
+                .iter()
+                .map(|(id, slice)| (lowercase_crc32(id), *slice))
+                .collect();
+            mobs.ai = Arc::new(
+                MobAi::new(retail_data(), AiRates::default(), looks).with_slice_vitals(
+                    [(asset(helper_slice), lowercase_crc32(helper))]
+                        .into_iter()
+                        .collect(),
+                ),
+            );
+            let player = player_at(SPAWN_X + 4.0);
+            let (mut fragments, mut serial, mut first) = (Vec::new(), None, None);
+            for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
+                mobs.tick(&[player], now, &Flat, 1);
+                played(&mobs, mob_entity(0), &mut serial, &mut fragments);
+                let helpers = mobs.live_entities().len() - 1;
+                assert!(helpers <= most, "{caller}: {helpers} helpers");
+                if helpers > 0 && first.is_none() {
+                    first = Some((now, helpers));
+                }
+            }
+            println!("{caller}: first {first:?} of {fragments:?}");
+            if first.is_none() {
+                missing.push(caller);
+            }
+        }
+        assert!(missing.is_empty(), "no helpers: {missing:?}");
     }
 
     /// The captain of the pirate shore camp of Monarch's Bluffs (`Undead_Berserker_Named_07`,
@@ -7066,6 +7793,225 @@ mod retail_tests {
             designed_retail_mobs(vec![spawn], &[(vitals_id, asset(slice))], design_ai),
             real_ground(),
         )
+    }
+
+    /// Live 2026-12-25 07:01Z: Captain Dauti knocked a player down each 1.9 s, whom he could
+    /// not walk to, below his platform. It was his shield, cast again and again; he casts it
+    /// once and then waits (`ShieldCD`, 30 s).
+    #[test]
+    fn captain_dauti_waits_between_his_heavy_attacks() {
+        const ID: &str = "Undead_Officer_Named_00";
+        const SLICE: &str = "365014526ccb5f8dae527c8dac23ca88";
+        const CASES: [([f32; 3], [f32; 3]); 3] = [
+            (
+                [8_845.316, 2_221.043, 93.591],
+                [8_838.162, 2_221.321, 90.017],
+            ),
+            (
+                [8_851.896, 2_226.981, 93.591],
+                [8_849.573, 2_235.377, 87.731],
+            ),
+            (
+                [8_839.961, 2_220.796, 90.017],
+                [8_832.095, 2_220.391, 88.219],
+            ),
+        ];
+        const FIGHT_MS: u64 = 25_000;
+        for (place, player) in CASES {
+            let (mut mobs, ground) = mob_on_real_ground(ID, SLICE, place, Arc::default());
+            let [x, y, z] = player;
+            let player = Seen {
+                entity: PLAYER,
+                position: Position { x, y, z },
+            };
+            let (mut serial, mut shown, mut lines) = (None, Vec::new(), Vec::new());
+            for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
+                let hits = mobs.tick(&[player], now, &ground, 1);
+                if now == 0 {
+                    mobs.provoke(mob_entity(0), PLAYER, now);
+                }
+                played(&mobs, mob_entity(0), &mut serial, &mut shown);
+                for fragment in shown.drain(..) {
+                    lines.push(format!("{now} plays {fragment}"));
+                }
+                for strike in hits.into_iter().filter_map(|hit| hit.strike) {
+                    lines.push(format!(
+                        "{now} HIT {} ranged={}",
+                        strike.row,
+                        strike.ranged.is_some()
+                    ));
+                }
+            }
+            println!(
+                "CASE {place:?} -> {:?} ends at {:?}\n  {}",
+                player.position,
+                at(&mobs, 0),
+                lines.join("\n  ")
+            );
+            let shields = lines
+                .iter()
+                .filter(|line| line.ends_with("plays Officer_OceanShield"));
+            assert_eq!(shields.count(), 1, "{lines:?}");
+        }
+    }
+
+    /// Live 2026-12-25 07:38Z: Rafflebones ran from a player until the first hit and then stood
+    /// still. He has no attack; his tree flees again after each hit reaction.
+    #[test]
+    fn rafflebones_runs_on_after_a_hit() {
+        const ID: &str = "Loot_Goblin";
+        const SLICE: &str = "175294584c5d5dbb9e239b8c0e946841";
+        const PLACE: [f32; 3] = [9_194.0, 3_257.0, 77.0];
+        const REACTION_MS: u64 = 700;
+        const RUN_MS: u64 = 40_000;
+        const PLAYER_SPEED_MPS: f32 = 5.0;
+        // The times of the hits, and whether the player runs after him.
+        let cases: [(&str, &[u64], bool); 3] = [
+            ("no hit", &[], false),
+            ("one hit", &[3_000], false),
+            ("hits in a chase", &[3_000, 5_000, 7_000, 9_000], true),
+        ];
+        let mut after = Vec::new();
+        for (case, hits, chases) in cases {
+            let (mut mobs, ground) = mob_on_real_ground(ID, SLICE, PLACE, Arc::default());
+            let z = ground
+                .height_at(PLACE[0], PLACE[1] - 5.0)
+                .unwrap_or(PLACE[2]);
+            let mut player = Position {
+                x: PLACE[0],
+                y: PLACE[1] - 5.0,
+                z,
+            };
+            let (mut serial, mut shown) = (None, Vec::new());
+            let (mut last, mut still_since, mut longest_ms) = (at(&mobs, 0), 0, 0);
+            let (mut second, mut anchor, mut shown_way) = (0.0, last, None);
+            for tick in 0..RUN_MS / TICK_MS {
+                let now = tick * TICK_MS;
+                let seen = Seen {
+                    entity: PLAYER,
+                    position: player,
+                };
+                if hits.iter().any(|hit| (now..now + TICK_MS).contains(hit)) {
+                    mobs.hurt(mob_entity(0), PLAYER, player, 50, now);
+                    mobs.react(mob_entity(0), now, REACTION_MS);
+                    println!("{case} {now} HIT");
+                }
+                mobs.tick(&[seen], now, &ground, 1);
+                if now == 0 {
+                    mobs.provoke(mob_entity(0), PLAYER, now);
+                }
+                let here = at(&mobs, 0);
+                let step = here.horizontal_distance(last);
+                second += step;
+                // Steps left and right on one spot gain no ground.
+                if here.horizontal_distance(anchor) > 1.0 {
+                    anchor = here;
+                    still_since = now;
+                }
+                longest_ms = longest_ms.max(now - still_since);
+                last = here;
+                played(&mobs, mob_entity(0), &mut serial, &mut shown);
+                for fragment in shown.drain(..) {
+                    println!("{case} {now} plays {fragment}");
+                }
+                let gap = here.horizontal_distance(player);
+                if chases && gap > 2.0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let part = PLAYER_SPEED_MPS * TICK_MS as f32 / 1_000.0 / gap;
+                    player.x += (here.x - player.x) * part;
+                    player.y += (here.y - player.y) * part;
+                    player.z = ground.height_at(player.x, player.y).unwrap_or(player.z);
+                }
+                let way = mobs.tree(mob_entity(0)).and_then(TreeMind::goal_for_test);
+                if way.map(|(_, path, misses)| (path, misses)) != shown_way {
+                    shown_way = way.map(|(_, path, misses)| (path, misses));
+                    println!("{case} {now} WAY {way:?} at {:.2} {:.2}", here.x, here.y);
+                }
+                if tick % 30 == 0 {
+                    println!(
+                        "{case} {now} at {:.1} {:.1} {:.1} went {second:.2} m gap {gap:.1} {:?} target {:?}",
+                        here.x,
+                        here.y,
+                        here.z,
+                        mobs.state(mob_entity(0)),
+                        mobs.tree(mob_entity(0)).and_then(TreeMind::target)
+                    );
+                    second = 0.0;
+                }
+            }
+            after.push((case, longest_ms));
+        }
+        println!("longest stand: {after:?}");
+        // His pause between two flights is 3 s; a flight against a rock ends after 4 s more.
+        assert!(
+            after.iter().all(|(_, still_ms)| *still_ms < 9_000),
+            "{after:?}"
+        );
+    }
+
+    /// Live 2026-12-25 05:33Z: the named ghosts on the top floor of the Tower of Arcturus
+    /// (`99A_Enc_MSQ_09_Torment`) never fought a player who stood beside them.
+    #[test]
+    fn the_ghosts_of_arcturus_fight_a_player_on_their_platform() {
+        const GHOSTS: [(&str, [f32; 3]); 4] = [
+            (
+                "Ghost_Starved_Named_99A_Enc_Torment_SW01",
+                [9_531.012, 4_518.282_7, 153.844_07],
+            ),
+            (
+                "Ghost_Starved_Named_99A_Enc_Torment_SW02",
+                [9_533.348, 4_513.130_4, 153.844_07],
+            ),
+            (
+                "Ghost_Starved_Named_99A_Enc_Torment_SW03",
+                [9_536.164, 4_520.618_7, 153.844_07],
+            ),
+            (
+                "Ghost_Starved_Named_99A_Enc_Torment",
+                [9_534.756, 4_516.874_5, 153.844_07],
+            ),
+        ];
+        const SLICE: &str = "cb3ec9120da75ee99980eb0e2ec70dd5";
+        const FIGHT_MS: u64 = 15_000;
+        let player = Seen {
+            entity: PLAYER,
+            position: Position {
+                x: 9_531.664,
+                y: 4_518.706,
+                z: 153.843_93,
+            },
+        };
+        let mut still = Vec::new();
+        for (ghost, place) in GHOSTS {
+            let (mut mobs, ground) = mob_on_real_ground(ghost, SLICE, place, Arc::default());
+            let mut strikes = 0;
+            for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
+                if now == 0 {
+                    mobs.tick(&[player], now, &ground, 1);
+                    mobs.provoke(mob_entity(0), PLAYER, now);
+                    continue;
+                }
+                strikes += mobs
+                    .tick(&[player], now, &ground, 1)
+                    .into_iter()
+                    .filter(|hit| hit.strike.is_some())
+                    .count();
+                if now % 1_000 < TICK_MS {
+                    let here = at(&mobs, 0);
+                    println!(
+                        "{ghost} {now} at {:.2} {:.2} {:.2} strikes {strikes} target {:?}",
+                        here.x,
+                        here.y,
+                        here.z,
+                        mobs.tree(mob_entity(0)).and_then(|mind| mind.target())
+                    );
+                }
+            }
+            if strikes == 0 {
+                still.push(ghost);
+            }
+        }
+        assert!(still.is_empty(), "never strike: {still:?}");
     }
 
     /// A player on the real ground at `distance_m` from Janszoon's spawn, toward `bearing_rad`.
@@ -8344,8 +9290,19 @@ mod retail_tests {
                 }
                 fought |= mobs.target(entity) == Some(PLAYER);
             }
-            assert!(fought, "it takes the player at ({x:.1}, {y:.1})");
-            fights += 1;
+            // A pillar of the platform may hide the player from the mob at its spawn.
+            let [spawn_x, spawn_y, spawn_z] = SPAWN;
+            let spawn = Position {
+                x: spawn_x,
+                y: spawn_y,
+                z: spawn_z,
+            };
+            let in_view = nw_sim_core::clear_between(&ground, spawn, 1.7, player.position);
+            assert!(
+                fought || !in_view,
+                "it takes the player in its view at ({x:.1}, {y:.1})"
+            );
+            fights += u32::from(fought);
         }
         assert!(fights >= 6, "player places on the platform: {fights}");
     }

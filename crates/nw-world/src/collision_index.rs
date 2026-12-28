@@ -14,6 +14,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nw_formats::rigid::{Vec3, add, cross, dot, length, scale, sub};
 
@@ -394,9 +395,55 @@ pub struct CollisionIndex {
     shapes: Arc<Shapes>,
     bodies: Vec<PlacedBody>,
     grid: BoxGrid,
+    /// The bodies that do not stand now, by their index: harvested trees and stones
+    /// ([`CollisionIndex::set_plant`]). The copies of an index share them.
+    gone: Arc<[AtomicBool]>,
 }
 
+/// How far a plant's bodies may be placed from its gatherable point, m.
+pub const PLANT_MATCH_M: f32 = 0.05;
+
 impl CollisionIndex {
+    /// The bodies that belong to no level entity (a row of `region.distribution`, or a region
+    /// chunk) and are placed within `reach_m` of (`x`, `y`): the solids of the tree or stone
+    /// there.
+    pub fn plants_at(&self, x: f32, y: f32, reach_m: f32) -> Vec<u32> {
+        let mut found: Vec<u32> = [
+            (0.0, 0.0),
+            (reach_m, 0.0),
+            (-reach_m, 0.0),
+            (0.0, reach_m),
+            (0.0, -reach_m),
+        ]
+        .into_iter()
+        .filter_map(|(dx, dy)| self.grid.cell_of(x + dx, y + dy))
+        .flat_map(|(column, row)| self.grid.bodies_in(column, row).iter().copied())
+        .filter(|index| {
+            let placed = &self.bodies[*index as usize];
+            let [[.., at_x], [.., at_y], _] = placed.body.place;
+            placed.entity.is_none() && (at_x - x).hypot(at_y - y) <= reach_m
+        })
+        .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// The tree or stone at (`x`, `y`) was harvested (`standing` false) or has grown back: its
+    /// solids go or stand again. The number of its solids.
+    pub fn set_plant(&self, x: f32, y: f32, standing: bool) -> usize {
+        let plants = self.plants_at(x, y, PLANT_MATCH_M);
+        for index in &plants {
+            self.gone[*index as usize].store(!standing, Ordering::Relaxed);
+        }
+        plants.len()
+    }
+
+    /// Whether body `index` does not stand now ([`Self::set_plant`]).
+    fn is_gone(&self, index: u32) -> bool {
+        self.gone[index as usize].load(Ordering::Relaxed)
+    }
+
     /// The index of `collision`, each body with its level entity. A body whose geometry index is
     /// out of range or whose place cannot be inverted is left out.
     pub fn new(collision: LevelCollision) -> Self {
@@ -430,7 +477,9 @@ impl CollisionIndex {
         self.grid.bodies_in(column, row).iter().any(|&index| {
             let placed = &self.bodies[index as usize];
             let bounds = &placed.bounds;
-            (0..AXES).all(|axis| (bounds.min[axis]..=bounds.max[axis]).contains(&point[axis]))
+            !self.is_gone(index)
+                && (0..AXES)
+                    .all(|axis| (bounds.min[axis]..=bounds.max[axis]).contains(&point[axis]))
                 && self.body_contains(placed, point)
         })
     }
@@ -500,10 +549,12 @@ impl CollisionIndex {
             })
             .collect();
         let grid = BoxGrid::of(&bodies, |placed| &placed.bounds);
+        let gone = bodies.iter().map(|_| AtomicBool::new(false)).collect();
         Self {
             shapes,
             bodies,
             grid,
+            gone,
         }
     }
 
@@ -646,6 +697,7 @@ impl CollisionIndex {
                 || y > bounds.max[1]
                 || bounds.min[UP] > top
                 || best.is_some_and(|(floor, _)| bounds.max[UP] <= floor)
+                || self.is_gone(index)
             {
                 continue;
             }
@@ -737,6 +789,7 @@ impl CollisionIndex {
                 || y - radius > bounds.max[1]
                 || bounds.min[UP] > top
                 || best.is_some_and(|floor| bounds.max[UP] <= floor)
+                || self.is_gone(index)
             {
                 continue;
             }
@@ -870,7 +923,7 @@ impl CollisionIndex {
             for column in first_column..=last_column {
                 for &index in self.grid.bodies_in(column, row) {
                     let placed = &self.bodies[index as usize];
-                    if !placed.bounds.meets(&around) {
+                    if !placed.bounds.meets(&around) || self.is_gone(index) {
                         continue;
                     }
                     if !one_cell {
@@ -981,7 +1034,7 @@ impl CollisionIndex {
                 for &index in self.grid.bodies_in(column, row) {
                     let placed = &self.bodies[index as usize];
                     let reach = best.map_or(length, |(t, _, _)| t);
-                    if placed.bounds.clip(from, unit, reach).is_none() {
+                    if placed.bounds.clip(from, unit, reach).is_none() || self.is_gone(index) {
                         continue;
                     }
                     // A body of several cells is taken once, in the first of its cells that the
@@ -2139,6 +2192,38 @@ mod tests {
     use crate::collision::{IDENTITY_AFFINE, place_of};
 
     const TOLERANCE: f32 = 1e-4;
+
+    /// A harvested boulder is no solid for any copy of the index until it has grown back; a body
+    /// of a level entity at the same place stays.
+    #[test]
+    fn a_harvested_stone_does_not_stand_until_it_grows_back() {
+        const HALF_M: f32 = 0.5;
+        let level = CollisionIndex::new(LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [HALF_M; 3],
+            }],
+            bodies: vec![Body {
+                geometry: 0,
+                place: IDENTITY_AFFINE,
+            }],
+            ..LevelCollision::default()
+        });
+        let players = level.clone();
+        let stands = |index: &CollisionIndex| {
+            [
+                index.floor_at(0.0, 0.0, 1.0).is_some(),
+                index.round_floor_at(0.0, 0.0, 1.0, 0.3, ANY_TOPS).is_some(),
+                index.contains([0.0, 0.0, 0.1]),
+                index.raycast([-2.0, 0.0, 0.1], [2.0, 0.0, 0.1]).is_some(),
+            ]
+        };
+        assert_eq!(stands(&players), [true; 4]);
+        assert_eq!(level.set_plant(1.0, 0.0, false), 0, "no stone there");
+        assert_eq!(level.set_plant(0.0, 0.0, false), 1);
+        assert_eq!(stands(&players), [false; 4]);
+        assert_eq!(level.set_plant(0.0, 0.0, true), 1);
+        assert_eq!(stands(&players), [true; 4]);
+    }
 
     #[test]
     fn a_box_grid_finds_each_box_in_the_cells_it_reaches_and_leaves_out_an_empty_box() {

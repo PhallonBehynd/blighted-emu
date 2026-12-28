@@ -88,6 +88,10 @@ pub enum SystemsCheck {
     Economy,
     /// One bot sells at a trading post, a second bot buys.
     Trade,
+    /// One bot buys from and sells to the market merchant ([`crate::market_check`]).
+    Market,
+    /// One bot applies skins, buys for nothing and dyes ([`crate::skins_check`]).
+    Skins,
     /// Two bots chat, become friends, group, leave the group and share a company.
     Social,
     /// One bot levels up, spends points and dies; a second bot revives it.
@@ -143,7 +147,9 @@ impl SystemsCheck {
             | Self::FactionBoard
             | Self::Store
             | Self::MobTrees
-            | Self::InfluenceTower => 1..=1,
+            | Self::InfluenceTower
+            | Self::Market
+            | Self::Skins => 1..=1,
             Self::Trade | Self::Social | Self::Progress => 2..=2,
             Self::GroupFinder => GROUP_FINDER_BOTS..=GROUP_FINDER_BOTS,
             Self::RandomQueue => RANDOM_QUEUE_BOTS..=RANDOM_QUEUE_BOTS,
@@ -295,6 +301,8 @@ pub fn seat_steps(
         SystemsCheck::SaveCheck => save_check(data)?,
         SystemsCheck::Economy => economy(data)?,
         SystemsCheck::Trade => trade(seat, data)?,
+        SystemsCheck::Market => crate::market_check::market(data)?,
+        SystemsCheck::Skins => crate::skins_check::skins(data)?,
         SystemsCheck::Social => social(seat, data)?,
         SystemsCheck::Progress => progress(seat, data)?,
         SystemsCheck::KillXp => kill_xp(),
@@ -412,7 +420,7 @@ pub(crate) fn item_index(data: &SystemsData<'_>, item_id: &str) -> Result<u32, S
 
 /// A settlement of the level: the capital whose trading post and storage the checks use (the
 /// first settlement capital by slice name, so every run uses the same one).
-fn settlement<'a>(data: &SystemsData<'a>) -> Result<&'a Capital, String> {
+pub(crate) fn settlement<'a>(data: &SystemsData<'a>) -> Result<&'a Capital, String> {
     data.activity
         .world
         .capitals
@@ -934,7 +942,7 @@ fn other_items(bag: &[nw_messages::ItemRecord], item_index: u32) -> u32 {
 }
 
 /// The step that goes to settlement `capital` and opens its trading post.
-fn open_trading_post(capital: &Capital) -> Step {
+pub(crate) fn open_trading_post(capital: &Capital) -> Step {
     step(
         format!(
             "go to the settlement of {} and open its trading post",
@@ -959,7 +967,7 @@ fn open_trading_post(capital: &Capital) -> Step {
 }
 
 /// A request id of the bot `own`'s call `salt`: unique per bot and call.
-fn request_id(own: u64, salt: u64) -> [u8; RAW_ID_LEN] {
+pub(crate) fn request_id(own: u64, salt: u64) -> [u8; RAW_ID_LEN] {
     let mut id = [0; RAW_ID_LEN];
     id[..size_of::<u64>()].copy_from_slice(&own.to_be_bytes());
     id[size_of::<u64>()..].copy_from_slice(&salt.to_be_bytes());
@@ -985,7 +993,7 @@ fn created_contract(messages: &[Received]) -> Option<[u8; RAW_ID_LEN]> {
 }
 
 /// The coins of the newest `!state` line among `lines`.
-fn state_coins(lines: &[String]) -> Option<u64> {
+pub(crate) fn state_coins(lines: &[String]) -> Option<u64> {
     let line = lines
         .iter()
         .rev()

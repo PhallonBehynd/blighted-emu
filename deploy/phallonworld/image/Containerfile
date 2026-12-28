@@ -1,0 +1,4 @@
+FROM docker.io/library/rust:1.95.0-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 nsis nasm cmake clang lld llvm libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev p7zip-full && rm -rf /var/lib/apt/lists/*
+RUN rustup target add x86_64-pc-windows-gnu && rustup component add rustfmt clippy
+RUN cargo install tauri-cli --version 2.12.4 --locked -j 7

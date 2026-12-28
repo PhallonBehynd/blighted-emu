@@ -263,10 +263,11 @@ pub async fn lifestyle_buffs(world: &PgPool) -> Result<Vec<LifestyleBuff>, DbErr
         .collect()
 }
 
-/// Starts `start` in one transaction: the company owns the territory, the type's slot is free
-/// (no Active or Blocking project before its end), the upgrade's tier (of a project that raises
+/// Starts `start` in one transaction: the company owns the territory, the type's slot is
+/// free (before its end neither a Blocking project nor this one, Active), the upgrade's tier (of a project that raises
 /// one) is one below the level, and the treasury pays when it pays (reason `territory progression`). The new project replaces
-/// an Expired or Cancelled one of its slot. A start whose id the slot holds already is the same
+/// an Expired or Cancelled one of its slot, and another Active one with its points (Observed: the
+/// client asks `@ui_replace_project_desc` and then sends the start alone, with no cancel). A start whose id the slot holds already is the same
 /// start tried again: it is started, and nothing is paid again.
 ///
 /// # Errors
@@ -290,14 +291,15 @@ pub async fn start_town_project(
         return Ok(ProjectStarted::Refused(ProjectRefusal::NotOwner));
     }
     let slot: Option<(Uuid, bool)> = sqlx::query_as(
-        "SELECT start_id, state IN ($3, $4) AND ends_ms > $5 FROM territory_project \
-         WHERE territory_id = $1 AND progression_type = $2 FOR UPDATE",
+        "SELECT start_id, (state = $4 OR (state = $3 AND project_crc = $6)) AND ends_ms > $5 \
+         FROM territory_project WHERE territory_id = $1 AND progression_type = $2 FOR UPDATE",
     )
     .bind(territory)
     .bind(i16::from(start.kind))
     .bind(i16::from(PROJECT_ACTIVE))
     .bind(i16::from(PROJECT_BLOCKING))
     .bind(at_ms)
+    .bind(i64::from(start.project))
     .fetch_optional(&mut *transaction)
     .await?;
     match slot {
@@ -659,6 +661,69 @@ mod infra_tests {
             assert!(
                 town_projects(pool).await.expect("projects").is_empty(),
                 "slot free"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_start_replaces_another_active_project_but_no_blocking_one() {
+        with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let owner = company(pool, OWNER, 1).await;
+            let member = Uuid::new_v4();
+            set_territory_owner(pool, TERRITORY, OWNER)
+                .await
+                .expect("owner");
+            let of = |project: u32, upgrade: u8, from_treasury: bool| ProjectStart {
+                project,
+                upgrade: Some(upgrade),
+                level: 1,
+                ..start(owner, member, from_treasury)
+            };
+            let begin =
+                async |start: ProjectStart| start_town_project(pool, &start).await.expect("start");
+            let running = async || {
+                let stored = town_projects(pool).await.expect("projects");
+                stored
+                    .iter()
+                    .map(|p| (p.project, p.state, p.points))
+                    .collect::<Vec<_>>()
+            };
+            let started = ProjectStarted::Started { treasury: None };
+            assert_eq!(begin(of(PROJECT, COOKING, false)).await, started);
+            add_project_points(pool, TERRITORY, SETTLEMENT, Some(COOKING), 10, START_MS)
+                .await
+                .expect("points");
+            assert_eq!(
+                begin(of(PROJECT + 1, COOKING + 1, true)).await,
+                ProjectStarted::Refused(ProjectRefusal::TooFewCoins)
+            );
+            assert_eq!(
+                running().await,
+                [(PROJECT, PROJECT_ACTIVE, 10)],
+                "a refused start leaves the running project"
+            );
+            assert_eq!(begin(of(PROJECT + 1, COOKING + 1, false)).await, started);
+            assert_eq!(
+                running().await,
+                [(PROJECT + 1, PROJECT_ACTIVE, 0)],
+                "replaced, from no points"
+            );
+            add_project_points(
+                pool,
+                TERRITORY,
+                SETTLEMENT,
+                Some(COOKING + 1),
+                NEEDED,
+                START_MS,
+            )
+            .await
+            .expect("points");
+            assert_eq!(
+                begin(of(PROJECT, COOKING, false)).await,
+                ProjectStarted::Refused(ProjectRefusal::SlotBusy),
+                "a done project keeps its slot to its end"
             );
         })
         .await;

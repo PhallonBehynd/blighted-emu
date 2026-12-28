@@ -1,0 +1,8 @@
+schema = 1
+kind = "perk"
+action = "override"
+id = "PerkID_Artifact_Set2_FireStaff"
+perk_type = "SkillCharm"
+item_class = "FireStaff"
+exclude_from_trading_post = ""
+display_name = "@AN73"

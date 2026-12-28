@@ -50,6 +50,7 @@ use nw_messages::{
     Writer,
 };
 use nw_sim_core::Position;
+use nw_world::door_frames::DoorFrame;
 use nw_world::dungeon_scripts::{Encounter, EncounterTasks};
 
 use crate::player_content::MobLook;
@@ -580,7 +581,7 @@ fn row_members(members: &[Vec<u8>]) -> Option<Vec<BundleMember>> {
 }
 
 /// The class of `MB::VariationComponentReplicatedState`: the variant row a slice shows.
-const VARIATION_CLASS: u64 = 14;
+pub(super) const VARIATION_CLASS: u64 = 14;
 /// The first byte of a variation state body.
 const VARIATION_HEAD: u8 = 0x01;
 /// The field mask of a variation row of one byte (`Variation Index`).
@@ -591,7 +592,7 @@ const VARIATION_INDEX_16_BIT: u8 = 0x02;
 /// The variation state body of row `row`: one byte for a row below 256, else two. Observed:
 /// all 46 retail start object cards of a row below 256 send `01 01 row`, all 28 of a higher
 /// row `01 02 row:u16` (the open world encounter objects table).
-fn variation_body(row: u16) -> Vec<u8> {
+pub(super) fn variation_body(row: u16) -> Vec<u8> {
     match u8::try_from(row) {
         Ok(small) => vec![VARIATION_HEAD, VARIATION_INDEX_8_BIT, small],
         Err(_) => {
@@ -1182,6 +1183,8 @@ struct StartObject {
     slice: String,
     gde_ref: [u8; nw_messages::RAW_ID_LEN],
     position: Position,
+    /// Its turn about the up axis, degrees.
+    yaw_deg: f32,
     members: Vec<BundleMember>,
     /// Bumped by each change of its states after its spawn.
     version: u32,
@@ -1595,6 +1598,7 @@ impl EncounterObjects {
                 slice: slice.to_owned(),
                 gde_ref,
                 position: Position { x, y, z },
+                yaw_deg,
                 members,
                 version: 0,
                 depleted: false,
@@ -1975,6 +1979,27 @@ impl EncounterObjects {
                     && object.position.horizontal_distance(position) <= reach_m
             })
             .map(|(number, _)| *number)
+    }
+
+    /// The frame of the standing teleport door whose id is `gde_ref`, one that a stage spawned:
+    /// the level's own doors have theirs from their capitals ([`nw_world::door_frames`]), a
+    /// spawned one from its place and turn. Without it the only way out of the Trial of the Old
+    /// Warrior (the holdout's one-way door) moved nobody, and `99A_MSQ_01B_LearnSoulwardens`
+    /// stopped there.
+    pub(super) fn door_frame(&self, gde_ref: &[u8; nw_messages::RAW_ID_LEN]) -> Option<DoorFrame> {
+        self.objects
+            .values()
+            .find(|object| object.gde_ref == *gde_ref)
+            .filter(|object| {
+                object
+                    .members
+                    .iter()
+                    .any(|member| matches!(member.state, MemberState::Door(_)))
+            })
+            .map(|object| {
+                let Position { x, y, z } = object.position;
+                DoorFrame::of_turn([x, y, z], object.yaw_deg.to_radians())
+            })
     }
 
     /// The numbers of the start objects within `radius_m` of `position`.

@@ -1,0 +1,10 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "PW_ArtifactCharmCache"
+base = "ReekwaterRandPerkItemCache"
+notes = "@place-of:ArcaneReactorT5"
+name = "@ACCache"
+description = "@ACCacheD"
+force_rarity = 4
+repair_recipe = "[LTID]PW_ArtifactCharm"

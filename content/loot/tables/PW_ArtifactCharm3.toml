@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_ArtifactCharm3"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "ACharm_ShirkingBlessing", 2 = "ACharm_ShrugOff", 3 = "ACharm_SnideRemarks", 4 = "ACharm_SteadyFoundation", 5 = "ACharm_StunnyGaze", 6 = "ACharm_Survive", 7 = "ACharm_TheThirst", 8 = "ACharm_UnendingFreedom", 9 = "ACharm_Unmovable", 10 = "ACharm_Unstoppable", 11 = "ACharm_Weightless", 12 = "ACharm_BalancedBlade", 13 = "ACharm_Burnanation", 14 = "ACharm_ChaosBlast", 15 = "ACharm_Contagion", 16 = "ACharm_CrescentWave", 17 = "ACharm_EndlessSpin", 18 = "ACharm_ExtraLevers", 19 = "ACharm_FrozenTomb", 20 = "ACharm_HighlyRefreshing", 21 = "ACharm_JaggedWhirls", 22 = "ACharm_LightTouch", 23 = "ACharm_MendingRupture", 24 = "ACharm_OffensiveSpeed", 25 = "ACharm_Spark", 26 = "ACharm_Sting", 27 = "ACharm_ThrownMastery", 28 = "ACharm_Yeet" }

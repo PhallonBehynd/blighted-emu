@@ -3248,6 +3248,7 @@ mod tests {
             umbral,
             seasons_xp: 0.0,
             item: Some((REWARD_ITEM.to_owned(), items)),
+            ..ModeReward::default()
         };
         let currency = |id: &str, cap| ProgressionSource {
             id: id.to_owned(),

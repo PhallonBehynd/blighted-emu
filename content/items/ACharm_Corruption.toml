@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Corruption"
+base = "PerkCharm_DmgThrust"
+notes = "@place-of:FirstAidSuppliesT5"
+name = "@AC_Corruption"
+description = "@AD_Corruption"
+icon_path = "lyshineui/images/icons/items/weapon/2hclubt1.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hclubt1.png"
+weight = 0.0

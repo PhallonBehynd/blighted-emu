@@ -128,6 +128,7 @@ async fn walk(global: &PgPool, world_pool: &PgPool) {
         username: USERNAME.to_owned(),
         password: PASSWORD.to_owned(),
         totp_code: None,
+        invite_code: None,
     })
     .expect("credentials");
     let _: LauncherSession = parse(

@@ -699,6 +699,27 @@ impl Transform {
         }
     }
 
+    /// The transform that undoes `self` (its basis turned back and unscaled by its columns'
+    /// lengths: a rotation with one scale per axis).
+    pub fn undone(&self) -> Self {
+        let mut basis = self.basis;
+        for (row, own) in basis.iter_mut().enumerate() {
+            let length: f64 = self.basis.iter().map(|line| line[row] * line[row]).sum();
+            for (column, cell) in own.iter_mut().enumerate() {
+                *cell = if length > 0.0 {
+                    self.basis[column][row] / length
+                } else {
+                    0.0
+                };
+            }
+        }
+        let back = crate::slice_data::apply(&basis, &self.translation);
+        Self {
+            basis,
+            translation: back.map(|part| -part),
+        }
+    }
+
     /// The transform of a placement at `position` turned by quaternion `rotation` and scaled
     /// by `scale`.
     pub fn placed(position: [f32; 3], rotation: [f32; 4], scale: f32) -> Self {
@@ -779,6 +800,8 @@ pub struct ScriptEntity {
     pub detection_radius_m: Option<f32>,
     /// Its detection volume's first query shape (`m_shape`) and that volume's offset.
     pub detection_shape: Option<(Element, [f32; 3])>,
+    /// The entity its detection volume stands at ([`DETECTION_ENTITY_NAME`]), when it names one.
+    pub detection_at: Option<u64>,
     /// The shape of its engine shape component, centred on it ([`engine_shape`]).
     pub shape: Option<Geometry>,
     /// It holds a [`TRIGGER_AREA_TYPE`] component.
@@ -1063,6 +1086,7 @@ impl SliceScript {
                     name: owner.name.clone(),
                     component: u64::from(component.index),
                     length_s: asset.as_ref().map_or(0.0, |asset| length_of(&asset.path)),
+                    plays_in: None,
                 }),
                 _ => None,
             })
@@ -1105,6 +1129,11 @@ impl SliceScript {
 /// The name CRC of a `DetectionVolumeComponent`'s shape offset, `m_center` (a vector, 0 in the
 /// volumes seen; the name is the lower-case CRC-32 of that client string in `NewWorld.exe`).
 pub const DETECTION_OFFSET_NAME: u32 = 0x0a63_b9da;
+/// The name CRC of the entity a `DetectionVolumeComponent` takes its place from,
+/// `m_shapeEntityId` (the lower-case CRC-32 of that name). Observed in
+/// `worldevent_enc_tarottower_bossfight_master`: the encounter's root stands at the tower's foot
+/// and names its `DetectionVolumeShape` entity 131.8 m higher, where the boss spawns.
+pub const DETECTION_ENTITY_NAME: u32 = 0x4675_9b63;
 /// The name CRC of the list of difficulty rewards of a corrupted breach's root (Observed in
 /// `enc_darkness_minor_monolith_00`: a container of type `{B555F388-8F89-5380-AF27-467E63D18147}`
 /// whose entries hold a number and a list of game events). The field is `m_successRewards` (the
@@ -2038,6 +2067,9 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                             .unwrap_or_default();
                         (shape.clone(), offset)
                     });
+                read.detection_at = component
+                    .child(DETECTION_ENTITY_NAME)
+                    .and_then(|entity| reference(entity, names).ok().flatten());
             }
             GATHERABLE_CONTROLLER_TYPE => {
                 let table = text(component, names.loot_table, LOOT_TABLE_DEPTH)?;
@@ -2191,6 +2223,7 @@ mod tests {
             (TIMELINE_ASSET_NAME, "TimelineAsset"),
             (DELAY_NAME, "m_timeDelaySeconds"),
             (DETECTION_OFFSET_NAME, "m_center"),
+            (DETECTION_ENTITY_NAME, "m_shapeEntityId"),
             (DIFFICULTY_REWARDS_NAME, "m_successRewards"),
             (REWARD_RADIUS_NAME, "m_requiredContribution"),
             (REWARD_EVENTS_NAME, "m_rewardEventIdStrs"),
@@ -2999,6 +3032,19 @@ mod tests {
             script.entity(1).expect("entity").area_effects,
             ["Stunned_Afflict"]
         );
+    }
+
+    #[test]
+    fn an_undone_transform_takes_a_turn_a_scale_and_a_place_back() {
+        const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        let turned = Transform::placed([7.0, -3.0, 2.0], [0.0, 0.0, HALF, HALF], 2.0);
+        let back = turned.then(&turned.undone());
+        for (row, line) in back.basis.iter().enumerate() {
+            for (column, cell) in line.iter().enumerate() {
+                assert!((cell - f64::from(u8::from(row == column))).abs() < 1e-6);
+            }
+        }
+        assert!(back.translation.iter().all(|part| part.abs() < 1e-6));
     }
 
     /// A transform component with `m_localTM` and `m_worldTM` at `translation` under `parent`.

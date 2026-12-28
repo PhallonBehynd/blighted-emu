@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_FinisherHarmony"
+base = "PerkCharm_DurPoison"
+socket_type = "Offense"
+perk_bucket = "ACB_FinisherHarmony"

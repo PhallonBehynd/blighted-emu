@@ -100,6 +100,9 @@ mod tests {
     /// The door's height in metres (the raw height 8495), where the test player stands.
     const DOOR_Z_M: f32 = 172.22;
     const DOOR_ROTATION_Z: u16 = 10630;
+    /// The middle and half sizes (x, y) of the quest volume `TriggerVol_MSQ_ExitHoldout`.
+    const EXIT_AREA: [f32; 2] = [8555.46, 4278.95];
+    const EXIT_AREA_HALF: [f32; 2] = [2.169, 1.338];
     /// The retail door animation's place and the rotation's z (245.635 s).
     const ANIM_X: f32 = 8553.375;
     const ANIM_Y: f32 = 4278.6416;
@@ -781,6 +784,25 @@ mod tests {
         );
         assert!(z_raw.abs_diff(DOOR_Z_RAW) <= HEIGHT_STEPS, "{z_raw}");
         assert!(turn.abs_diff(DOOR_ROTATION_Z) <= TURN_STEPS, "{turn}");
+        // Its pass puts a player who stands inside in the quest's exit area
+        // (`TriggerVol_MSQ_ExitHoldout`, the box of `99A_MSQ_01B_02D_01_TaskTrigger_CompleteHoldout`).
+        let MemberState::GdeMetadata(door_card) = &group.members[0].state else {
+            panic!("the door's card");
+        };
+        let frame = host
+            .objects
+            .door_frame(&door_card.gde_ref.expect("id"))
+            .expect("the spawned door has a frame");
+        let out = frame.other_side(Position {
+            x: DOOR_X - 1.0,
+            ..door_at
+        });
+        assert!(
+            (out.x - EXIT_AREA[0]).abs() <= EXIT_AREA_HALF[0]
+                && (out.y - EXIT_AREA[1]).abs() <= EXIT_AREA_HALF[1],
+            "{out:?}"
+        );
+        assert!(host.objects.door_frame(&[0; 16]).is_none(), "no such door");
         let anims = objects_of(&host.objects, DOOR_ANIM, door_at);
         assert_eq!(anims.len(), 1, "the door animation spawns");
         let (x, y, _, turn) = place_of(&anims[0].1, ANIM_POSITION_COMPONENT);

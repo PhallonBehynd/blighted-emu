@@ -43,6 +43,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ArenaSeat;
 use nw_content::instances::{InstanceKind, InstanceMap};
 use nw_messages::components::DelayedEventState;
+use nw_messages::entity_ids::phased_gde_ref;
 use nw_messages::game_mode_participant::{GameModeParticipantState, PARTICIPANT_FLAGS_LEN};
 use nw_messages::game_mode_state::{GameModeState, Keyed};
 use nw_messages::list_delta::{ListChange, ReplicatedList};
@@ -111,6 +112,15 @@ pub(super) const CLEANUP_TIMER: u32 = 0xca48_34d9;
 pub(super) const GAME_MODE_TIMEOUT_MS: u64 = 10_800_000;
 pub(super) const PREGAME_MS: u64 = 90_000;
 const INTER_ROUND_MS: u64 = 15_000;
+/// The pregame of a match of two once both have loaded in (user 2026-12-27: 90 s without damage
+/// looked like a fault).
+const DUEL_WARM_UP_MS: u64 = 20_000;
+const WARM_UP_LINE: &str = "Warm-up: no damage for 20 seconds. First to win 3 rounds.";
+/// In a match of two, how long the round still waits when both are ready (our rule: retail's
+/// timers run on).
+const BOTH_READY_MS: u64 = 5_000;
+/// The players of a match of two.
+const PLAYERS_OF_TWO: usize = 2;
 const HEALING_DEBUFF_MS: u64 = 30_000;
 const POST_ROUND_MS: u64 = 3_000;
 const OVERTIME_MS: u64 = 10_000;
@@ -290,8 +300,12 @@ pub(super) struct ArenaMatch {
     hazards: Vec<u64>,
     /// Both teams had a participant here: from then on a team with none loses.
     both_teams_seen: bool,
+    /// The short pregame of a match of two started.
+    warm_up: bool,
     /// The war board ([`super::outpost_rush::board`]).
     board: Board,
+    /// Every character that joined it, with its team; one that left stays.
+    joined: Vec<([u8; RAW_ID_LEN], u8)>,
 }
 
 /// The matches of this instance sim: the running arena match, how many ran, and the running
@@ -525,6 +539,7 @@ impl SimWorld {
             place: seat.place,
             status: PLAYING_STATUS,
         });
+        running.joined.push((character, seat.team));
         running.both_teams_seen |= (0..TEAMS as u8).all(|team| running.present(team));
         let lists = running.participant_lists();
         let (game_mode_entity, gde_ref, crc, map_crc) = (
@@ -612,7 +627,9 @@ impl SimWorld {
             swapped: false,
             hazards: Vec::new(),
             both_teams_seen: false,
+            warm_up: false,
             board: Board::new(&[0; RAW_ID_LEN]),
+            joined: Vec::new(),
         };
         let version = running.version;
         let state = GameModeState {
@@ -638,7 +655,15 @@ impl SimWorld {
             ..GameModeState::default()
         };
         let middle = middle_of(&running.map);
-        let (entity, gde_ref) = self.place_game_mode_entity(MATCH_NAMESPACE, None, middle, state);
+        let phase = self.instance_run.as_ref().map_or(0, |run| run.phase());
+        let (entity, gde_ref) = match content.arena_mode {
+            Some(capital) => {
+                let gde_ref = phased_gde_ref(capital, phase);
+                let entity = self.place_level_game_mode_entity(gde_ref, middle, state);
+                (entity, gde_ref)
+            }
+            None => self.place_game_mode_entity(MATCH_NAMESPACE, None, middle, state),
+        };
         running.entity = entity;
         running.gde_ref = gde_ref;
         running.board = Board::new(&gde_ref);
@@ -690,6 +715,101 @@ impl SimWorld {
                 ..GameModeState::default()
             },
         );
+        self.start_when_both_ready();
+    }
+
+    /// Whether this sim runs an arena match of two players: a duel, or a 1v1 of the queue.
+    fn match_of_two(&self) -> bool {
+        self.instance_run
+            .as_ref()
+            .is_some_and(|run| run.members().len() == PLAYERS_OF_TWO)
+    }
+
+    /// In a match of two, both ready: the round comes in [`BOTH_READY_MS`].
+    fn start_when_both_ready(&mut self) {
+        let of_two = self.match_of_two();
+        let soon = self.server_ms.saturating_add(BOTH_READY_MS);
+        let Some(running) = self.arena_matches.running.as_mut() else {
+            return;
+        };
+        let timer = match running.state {
+            PREGAME => PREGAME_TIMER,
+            BETWEEN_ROUNDS => INTER_ROUND_TIMER,
+            _ => return,
+        };
+        let all_ready = running.participants.len() == PLAYERS_OF_TWO
+            && running
+                .participants
+                .iter()
+                .all(|participant| participant.status & READY_BIT != 0);
+        if !of_two || !all_ready || running.ends_ms.is_none_or(|end| end <= soon) {
+            return;
+        }
+        running.ends_ms = Some(soon);
+        let timers = vec![(GAME_MODE_TIMEOUT, running.timeout_ms), (timer, soon)];
+        let version = running.next_version();
+        let entity = running.entity;
+        self.change_game_mode_state(
+            entity,
+            GameModeState {
+                timers: Some(full(version, timers)),
+                ..GameModeState::default()
+            },
+        );
+    }
+
+    /// In the pregame of a match of two, both have loaded in: the first round comes in
+    /// [`DUEL_WARM_UP_MS`], and both are told so.
+    fn warm_up_of_two(&mut self) {
+        let of_two = self.match_of_two();
+        let soon = self.server_ms.saturating_add(DUEL_WARM_UP_MS);
+        let Some(running) = self.arena_matches.running.as_ref() else {
+            return;
+        };
+        if !of_two
+            || running.warm_up
+            || running.state != PREGAME
+            || running.participants.len() != PLAYERS_OF_TWO
+        {
+            return;
+        }
+        let characters: Vec<uuid::Uuid> = running
+            .participants
+            .iter()
+            .filter(|participant| {
+                self.world
+                    .get::<Vitals>(participant.entity)
+                    .is_some_and(|vitals| vitals.spawned)
+            })
+            .filter_map(|participant| self.world.get::<Player>(participant.entity))
+            .map(|player| player.character)
+            .collect();
+        if characters.len() != PLAYERS_OF_TWO {
+            return;
+        }
+        let Some(running) = self.arena_matches.running.as_mut() else {
+            return;
+        };
+        running.warm_up = true;
+        if running.ends_ms.is_none_or(|end| end <= soon) {
+            return;
+        }
+        running.ends_ms = Some(soon);
+        let timers = vec![
+            (GAME_MODE_TIMEOUT, running.timeout_ms),
+            (PREGAME_TIMER, soon),
+        ];
+        let version = running.next_version();
+        let entity = running.entity;
+        self.change_game_mode_state(
+            entity,
+            GameModeState {
+                timers: Some(full(version, timers)),
+                ..GameModeState::default()
+            },
+        );
+        self.queue_system_lines(characters, vec![WARM_UP_LINE.to_owned()]);
+        tracing::info!("arena warm-up of two started");
     }
 
     /// Player `target` died to `attacker`: in the match, its status is dead, every participant
@@ -848,6 +968,7 @@ impl SimWorld {
             .as_mut()
             .map(|running| running.board.flush(now_ms, &content.arena_board));
         self.send_board(pushes.unwrap_or_default());
+        self.warm_up_of_two();
         let Some(running) = self.arena_matches.running.as_ref() else {
             return;
         };
@@ -914,6 +1035,13 @@ impl SimWorld {
             .collect();
         self.change_game_mode_state(entity, change);
         self.put_flags(&players, FIGHT_FLAGS);
+        tracing::info!("arena round started");
+        // A duel is fair: both start each round whole, whatever they came in with.
+        if self.match_of_two() {
+            for player in players {
+                self.stand_arena_player(player);
+            }
+        }
     }
 
     /// `HealingDebuffTimer` ended: the timer goes and the healing debuff slice spawns.
@@ -1133,6 +1261,37 @@ impl SimWorld {
             self.count_arena_stat(player, stat_type, value);
         }
         tracing::info!(winner, "arena match ended");
+        self.tell_duel_winner(winner);
+    }
+
+    /// The director hears who won a match of two; it knows whether it was a duel. A match one of
+    /// them never came to has no loser.
+    fn tell_duel_winner(&mut self, winner: u8) {
+        let Some(instance) = self
+            .instance_run
+            .as_ref()
+            .filter(|_| self.match_of_two())
+            .map(|run| run.id())
+        else {
+            return;
+        };
+        let Some(running) = self.arena_matches.running.as_ref() else {
+            return;
+        };
+        let character_of = |won: bool| {
+            running
+                .joined
+                .iter()
+                .find(|(_, team)| (*team == winner) == won)
+                .map(|(character, _)| uuid::Uuid::from_bytes(*character))
+        };
+        if let (Some(winner), Some(loser)) = (character_of(true), character_of(false)) {
+            self.queue_calls.push(nw_bus::QueueCall::DuelWon {
+                instance,
+                winner,
+                loser,
+            });
+        }
     }
 
     /// `Cleanup` ended: the players still in the match go back (Inferred), and the instance
@@ -1213,6 +1372,8 @@ impl SimWorld {
             self.leave_outpost_rush(entity);
             return;
         }
+        // A duel bars no queue: its players may go again at once.
+        let of_two = self.match_of_two();
         let now_ns = unix_ns(self.server_ms);
         let Some(running) = self.arena_matches.running.as_mut() else {
             self.exit_instance(entity);
@@ -1228,7 +1389,7 @@ impl SimWorld {
         };
         let participant = running.participants.remove(index);
         running.board.leave(participant.number);
-        let running_match = running.state != ENDED;
+        let running_match = running.state != ENDED && !of_two;
         let crc = running.crc;
         running.list_version += 1;
         let list_version = running.list_version;
@@ -1261,6 +1422,8 @@ impl SimWorld {
             self.outpost_rush_left_sim(entity);
             return;
         }
+        // A duel bars no queue: its players may go again at once.
+        let of_two = self.match_of_two();
         let now_ns = unix_ns(self.server_ms);
         let Some(running) = self.arena_matches.running.as_mut() else {
             return;
@@ -1274,7 +1437,7 @@ impl SimWorld {
         };
         running.participants.remove(index);
         let crc = running.crc;
-        let running_match = running.state != ENDED;
+        let running_match = running.state != ENDED && !of_two;
         let lists = running.participant_lists();
         let mode_entity = running.entity;
         self.change_game_mode_state(mode_entity, lists);
@@ -1488,6 +1651,11 @@ pub(super) mod tests {
 
     /// The arena instance sim with the match open and two players, one per team.
     fn arena_sim() -> SimWorld {
+        arena_sim_for(0)
+    }
+
+    /// As [`arena_sim`], with `absent` more players the match was opened for.
+    fn arena_sim_for(absent: u128) -> SimWorld {
         let mode = arena();
         let mut settings = crate::world::tests::settings(MANY_PLAYERS, MANY_PLAYERS as u32);
         settings.instance_role = true;
@@ -1526,7 +1694,13 @@ pub(super) mod tests {
                 admit
             })
             .collect();
-        let members = admits.iter().map(|admit| admit.character).collect();
+        /// The first character id of the players that never come.
+        const ABSENT: u128 = 0xab00;
+        let members = admits
+            .iter()
+            .map(|admit| admit.character)
+            .chain((0..absent).map(|number| Uuid::from_u128(ABSENT + number)))
+            .collect();
         assert_eq!(
             world.open_instance(
                 Uuid::from_u128(INSTANCE),
@@ -1769,8 +1943,184 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_leave_of_a_running_match_bars_the_queue_and_the_other_team_wins() {
+    fn a_match_of_two_starts_twenty_seconds_after_both_have_loaded() {
+        // A player that enters an instance spawns once its client has loaded the level.
+        let set_loaded = |world: &mut SimWorld, number: u64, spawned: bool| {
+            let entity = world.player_by_number(number).expect("the player");
+            world
+                .world
+                .get_mut::<Vitals>(entity)
+                .expect("vitals")
+                .spawned = spawned;
+        };
         let mut world = arena_sim();
+        set_loaded(&mut world, FIRST, true);
+        set_loaded(&mut world, SECOND, false);
+        // The test's players arrive loaded in: back to a match whose warm-up has not begun.
+        let running = world.arena_matches.running.as_mut().expect("the match");
+        running.warm_up = false;
+        running.ends_ms = Some(START_MS + PREGAME_MS);
+        let from_ms = START_MS + 1_000;
+        world.server_ms = from_ms;
+        world.tick_arena();
+        assert!(
+            !world
+                .arena_matches
+                .running
+                .as_ref()
+                .expect("the match")
+                .warm_up,
+            "one still loads"
+        );
+        set_loaded(&mut world, SECOND, true);
+        world.tick_arena();
+        world.server_ms = from_ms + DUEL_WARM_UP_MS - 1;
+        world.tick_arena();
+        assert_eq!(state(&world), Some(PREGAME));
+        world.server_ms = from_ms + DUEL_WARM_UP_MS;
+        world.tick_arena();
+        assert_eq!(state(&world), Some(ROUND));
+    }
+
+    /// The match entity is the level's own: its capital's id, then the instance's phase.
+    #[test]
+    fn each_arena_level_holds_its_game_mode_entity() {
+        let layout = nw_content::layout::repo_layout();
+        for level in ["nw_arena01", "nw_arena02", "nw_arena_3v3_04"] {
+            let file = nw_world::WorldFile::load(&layout, level).expect("the level");
+            assert!(
+                crate::player_content::arena_mode_capital(&file).is_some(),
+                "{level}"
+            );
+        }
+        let vertical = nw_world::WorldFile::load(&layout, "nw_opr_005_vertical").expect("level");
+        assert_eq!(crate::player_content::arena_mode_capital(&vertical), None);
+        let retail = vertical
+            .capitals
+            .iter()
+            .find(|capital| capital.slice_name.contains("GameMode_OutpostRush"))
+            .and_then(|capital| nw_world::capitals::capital_id(&capital.id));
+        assert_eq!(retail, Some(0x5818_28d4_11cf_ec1b), "retail's match entity");
+    }
+
+    /// A duel or queue match with the game's own tables: 3-0 gives the winner and the loser the
+    /// arena's PvP experience, azoth salt and cache (live 2026-12-27: neither got any).
+    #[test]
+    fn the_end_of_a_match_gives_the_game_s_arena_rewards() {
+        use crate::world::game_event_log::PVP_XP;
+        use crate::world::tradeskill::AZOTH_SALT_CURRENCY;
+        const LIMIT: &str = "Arena3v3_Limit";
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let mut world = arena_sim();
+        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            instances: InstanceCatalog::build([arena()]),
+            arena_board: arena_board_rules(),
+            mode_rewards: nw_content::game_mode_rewards::ModeRewards::from_tables(tables),
+            event_grants: nw_content::rewards::EventGrants::from_tables(tables),
+            progression: nw_content::progression::Progression::of_tables(tables),
+            loot: nw_content::loot::LootTables::from_tables(tables),
+            kits: nw_content::starter::StarterKits::from_tables(tables),
+            player_loot_levels: nw_content::loot::PlayerLootLevels::from_tables(tables),
+            ..crate::player_content::PlayerContent::default()
+        });
+        let points = |world: &mut SimWorld, number: u64, id: &str| {
+            let entity = world.player_by_number(number).expect("the player");
+            let content = std::sync::Arc::clone(&world.content);
+            let mastery = content.progression.categorical(id).expect("progression");
+            let player = world.world.get::<Player>(entity).expect("a player");
+            player.masteries.experience(mastery)
+        };
+        let running = world.arena_matches.running.as_mut().expect("the match");
+        running.wins = [ROUNDS_TO_WIN, 0];
+        world.end_arena_match(0);
+        assert_eq!(points(&mut world, FIRST, PVP_XP), 1_500);
+        assert_eq!(points(&mut world, FIRST, AZOTH_SALT_CURRENCY), 500);
+        assert_eq!(points(&mut world, SECOND, PVP_XP), 750);
+        assert_eq!(points(&mut world, SECOND, AZOTH_SALT_CURRENCY), 250);
+        for (number, event) in [(FIRST, "Arena3v3_Win_3_Round"), (SECOND, "Arena3v3_Loss")] {
+            let content = std::sync::Arc::clone(&world.content);
+            let reward = content.mode_rewards.get(event).expect(event);
+            assert_eq!(
+                content
+                    .event_grants
+                    .get(event)
+                    .and_then(|grant| grant.loot_limit.as_deref()),
+                Some(LIMIT)
+            );
+            let item = reward.item.clone().expect("the item");
+            let given = world.give_loot_tagged(
+                number,
+                vec![item],
+                &reward.loot_tags,
+                crate::world::gear::ItemReason::GameEvent,
+                START_MS,
+            );
+            assert!(
+                given
+                    .iter()
+                    .any(|(item, _)| item.starts_with("DailyArenaCacheL")),
+                "{event}: {given:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn both_ready_in_a_match_of_two_start_the_round_in_five_seconds() {
+        let opened_ms = |world: &SimWorld| {
+            let running = world.arena_matches.running.as_ref().expect("the match");
+            running.ends_ms.expect("a timer") - PREGAME_MS
+        };
+        let mut world = arena_sim();
+        let start_ms = opened_ms(&world);
+        world.arena_ready(FIRST, true);
+        tick_at(&mut world, start_ms + BOTH_READY_MS);
+        assert_eq!(state(&world), Some(PREGAME), "one of the two is not ready");
+        world.arena_ready(SECOND, true);
+        let from_ms = world.server_ms;
+        tick_at(&mut world, from_ms + BOTH_READY_MS - 1);
+        assert_eq!(state(&world), Some(PREGAME));
+        tick_at(&mut world, from_ms + BOTH_READY_MS);
+        assert_eq!(state(&world), Some(ROUND));
+        let mut six = arena_sim_for(4);
+        six.arena_ready(FIRST, true);
+        six.arena_ready(SECOND, true);
+        tick_at(&mut six, start_ms + BOTH_READY_MS);
+        assert_eq!(state(&six), Some(PREGAME), "a 3v3 keeps retail's timer");
+    }
+
+    #[test]
+    fn a_match_of_two_tells_its_winner_and_a_leave_bars_no_queue() {
+        let mut world = arena_sim();
+        let of = |world: &mut SimWorld, number: u64| {
+            let entity = world.player_by_number(number).expect("player");
+            (
+                entity,
+                world.world.get::<Player>(entity).expect("player").character,
+            )
+        };
+        let (_, winner) = of(&mut world, FIRST);
+        let (second, loser) = of(&mut world, SECOND);
+        tick_at(&mut world, START_MS + PREGAME_MS);
+        world.take_queue_calls();
+        world.leave_arena(second);
+        let barred = world.world.get::<Player>(second).expect("player");
+        assert!(barred.arena.queue_eligible().is_empty());
+        tick_at(&mut world, START_MS + PREGAME_MS + 1);
+        assert_eq!(
+            world.take_queue_calls(),
+            [nw_bus::QueueCall::DuelWon {
+                instance: Uuid::from_u128(INSTANCE),
+                winner,
+                loser,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_leave_of_a_running_match_bars_the_queue_and_the_other_team_wins() {
+        let mut world = arena_sim_for(4);
         tick_at(&mut world, START_MS + PREGAME_MS);
         let second = world.player_by_number(SECOND).expect("player");
         world.leave_arena(second);

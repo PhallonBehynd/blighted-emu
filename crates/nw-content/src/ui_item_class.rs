@@ -15,7 +15,11 @@
 //! `UI_Furniture`, `UI_OutpostRush` and `UI_Alchemy` before `UI_Bait` and `UI_Dye`: a table in
 //! string order left the "move all" and "take all" of 75 to 89 without a class (live
 //! 2026-11-10: the dye section sent 82, the cooking section 83, and nothing moved).
-//! `eItemClass_UI_Catacombs` has no function in that run; its number is Unknown.
+//! Two later classes lie apart ([`LATER_NAMES`]): each class's function leads to one that returns
+//! its number (`mov eax, 71; ret` at 0x144a6bdf0 for `UI_Weapon`, and the same for 72, 86, 95 and
+//! 104), and theirs return 179 (0x144a6c2b0) and 180 (0x144a6c2c0). `UI_Charms` is the class of
+//! the cut gems and the perk charms, 529 items; bug before: without its number their "move all"
+//! moved nothing (player report 2026-12-26).
 
 /// The `UiItemClass` names in the order of their numbers, from [`FIRST_NUMBER`].
 const UI_NAMES: [&str; 34] = [
@@ -57,8 +61,14 @@ const UI_NAMES: [&str; 34] = [
 /// The number of the first UI class (`eItemClass_UI_Weapon`).
 const FIRST_NUMBER: u64 = 71;
 
+/// The UI classes added after [`UI_NAMES`], with their numbers.
+const LATER_NAMES: [(u64, &str); 2] = [(179, "UI_Catacombs"), (180, "UI_Charms")];
+
 /// The `UiItemClass` name of wire number `number`; `None` for a number no class is known for.
 pub fn ui_item_class(number: u64) -> Option<&'static str> {
+    if let Some((_, name)) = LATER_NAMES.iter().find(|(later, _)| *later == number) {
+        return Some(name);
+    }
     let index = number.checked_sub(FIRST_NUMBER)?;
     UI_NAMES.get(usize::try_from(index).ok()?).copied()
 }
@@ -96,6 +106,8 @@ mod tests {
             (83, "UI_Cooking"),
             (98, "UI_BasicFood"),
             (104, "UI_PatternItem"),
+            (179, "UI_Catacombs"),
+            (180, "UI_Charms"),
         ] {
             assert_eq!(ui_item_class(number), Some(name), "client {number}");
         }

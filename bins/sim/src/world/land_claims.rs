@@ -72,7 +72,7 @@ use nw_db::{
     territory_wars,
 };
 use nw_messages::gde::AssetId;
-use nw_messages::items::FullList;
+use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::land_claim::CLAIM_POSITIONS;
 use nw_messages::position::{PositionInTheWorldReplicatedState, WorldPosition};
 use nw_messages::social::crest_of_bytes;
@@ -182,14 +182,17 @@ pub(super) fn station_fee(details: &RecipeDetails, crafts: u32) -> u32 {
     fee.max(LEAST_STATION_FEE)
 }
 
-/// One value per claim.
-fn per_claim<T: Clone>(value: T) -> Option<ReplicatedList<T>> {
-    all_claims(vec![value; CLAIM_KEYS.len()])
+/// One value per claim, as list version `version`.
+fn per_claim<T: Clone>(version: u64, value: T) -> Option<ReplicatedList<T>> {
+    all_claims(version, vec![value; CLAIM_KEYS.len()])
 }
 
-/// A full list of the claims' `values`, by claim index.
-fn all_claims<T>(values: Vec<T>) -> Option<ReplicatedList<T>> {
-    Some(ReplicatedList::Full(FullList::first(values)))
+/// A full list of the claims' `values`, by claim index, as list version `version`.
+fn all_claims<T>(version: u64, values: Vec<T>) -> Option<ReplicatedList<T>> {
+    Some(ReplicatedList::Full(FullList {
+        version: Some(version),
+        elements: values,
+    }))
 }
 
 /// The claim entry of `owner`: the company id is its UUID bytes, as the company states of the
@@ -212,6 +215,8 @@ pub(crate) enum OwnerChange {
     Set(String),
     /// No company owns it.
     Clear,
+    /// The company of this id owns it from now on ([`super::region_goals`]).
+    Give(Uuid),
 }
 
 /// A change a game master asked for: the territory, the change and the client to answer.
@@ -219,7 +224,8 @@ pub(crate) enum OwnerChange {
 struct AskedChange {
     territory: u16,
     change: OwnerChange,
-    answer_to: ConnectionRef,
+    /// `None`: nobody asked, the region goals gave it.
+    answer_to: Option<ConnectionRef>,
 }
 
 /// Influence a player's faction gained in a territory ([`super::influence`]).
@@ -323,6 +329,9 @@ impl TerritoryJob {
                     set_territory_owner(world, asked.territory, company).await
                 }
                 OwnerChange::Clear => clear_territory_owner(world, asked.territory).await,
+                OwnerChange::Give(company) => {
+                    nw_db::give_territory(world, asked.territory, *company).await
+                }
             }),
         };
         TerritoryDone {
@@ -446,46 +455,59 @@ pub(super) struct Territories {
 }
 
 impl Territories {
+    /// The version the lists have now. It rises with each change: the client keeps the list it
+    /// has for a list of the same version (as [`super::wars`] found). With every list at
+    /// [`FIRST_VERSION`] a captured fort showed on the map only after the next login (user
+    /// report 2026-12-28, Reekwater).
+    const fn list_version(&self) -> u64 {
+        FIRST_VERSION.saturating_add(self.version)
+    }
+
     /// The manager state of the claims.
     fn state(&self) -> LandClaimManagerState {
+        let version = self.list_version();
         LandClaimManagerState {
-            fcp_lock_timers: all_claims(self.control.locks()),
+            fcp_lock_timers: all_claims(version, self.control.locks()),
             // Observed: one retail ledger leaves the anchor out; Inferred: no anchor while no
             // lock runs.
             fcp_lock_anchor: self.control.anchor_ms(),
-            claim_keys: all_claims(CLAIM_KEYS.to_vec()),
+            claim_keys: all_claims(version, CLAIM_KEYS.to_vec()),
             conflict_faction: self.per_conflict(|conflict| conflict.conflict_faction, NO_FACTION),
             conflict_lottery_end_time: self
                 .per_conflict(|conflict| ns_of(conflict.lottery_end_ms), NO_TIME),
             conflict_start_time: self
                 .per_conflict(|conflict| ns_of(conflict.conflict_start_ms), NO_TIME),
             darkness_threshold: all_claims(
+                version,
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.dominion.level(*key))
                     .collect(),
             ),
             darkness_cycle_end_time: all_claims(
+                version,
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.dominion.cycle_end_ns(*key))
                     .collect(),
             ),
-            faction_control_point_data: all_claims(self.control.data()),
+            faction_control_point_data: all_claims(version, self.control.data()),
             faction_influence: [0, 1, 2].map(|faction| {
                 self.per_conflict(|conflict| conflict.influence[faction], NO_INFLUENCE)
             }),
-            governance: per_claim(TERRITORY_GOVERNANCE),
+            governance: per_claim(version, TERRITORY_GOVERNANCE),
             influence_race_start_time: self
                 .per_conflict(|conflict| ns_of(conflict.race_start_ms), NO_TIME),
-            positions: all_claims(CLAIM_POSITIONS.to_vec()),
+            positions: all_claims(version, CLAIM_POSITIONS.to_vec()),
             progression: all_claims(
+                version,
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.dominion.progression(*key))
                     .collect(),
             ),
             owners: all_claims(
+                version,
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.owners.get(key).cloned().unwrap_or(ClaimOwner::NONE))
@@ -506,6 +528,7 @@ impl Territories {
         T: Clone,
     {
         all_claims(
+            self.list_version(),
             CLAIM_KEYS
                 .iter()
                 .map(|key| self.conflicts.get(key).map_or(none.clone(), &value))
@@ -593,7 +616,7 @@ impl Territories {
             change: Some(AskedChange {
                 territory,
                 change,
-                answer_to,
+                answer_to: Some(answer_to),
             }),
             wars: None,
             gains: Vec::new(),
@@ -602,6 +625,18 @@ impl Territories {
             control_writes: Vec::new(),
         });
         Ok(())
+    }
+
+    /// The claim of `territory` goes to the company `company`, or to nobody.
+    pub(super) fn give(&mut self, territory: u16, company: Option<Uuid>) {
+        self.jobs.push(TerritoryJob {
+            change: Some(AskedChange {
+                territory,
+                change: company.map_or(OwnerChange::Clear, OwnerChange::Give),
+                answer_to: None,
+            }),
+            ..TerritoryJob::default()
+        });
     }
 
     /// The darkness and the upgrades as last read ([`super::invasions`]).
@@ -745,7 +780,7 @@ impl Territories {
         let line = match done.written? {
             Ok(true) => DONE,
             Ok(false) => match asked.change {
-                OwnerChange::Set(_) => NO_SUCH_COMPANY,
+                OwnerChange::Set(_) | OwnerChange::Give(_) => NO_SUCH_COMPANY,
                 OwnerChange::Clear => NO_OWNER,
             },
             Err(error) => {
@@ -753,7 +788,7 @@ impl Territories {
                 NOT_STORED
             }
         };
-        Some((asked.answer_to, line))
+        Some((asked.answer_to?, line))
     }
 }
 
@@ -979,6 +1014,32 @@ mod tests {
             Ok(None),
             "the same owners go once"
         );
+    }
+
+    #[test]
+    fn a_capture_sends_the_claims_lists_with_a_higher_version() {
+        let mut territories = Territories::default();
+        let versions = |territories: &Territories| {
+            let state = territories.state();
+            let points = state.faction_control_point_data.expect("the points");
+            let locks = state.fcp_lock_timers.expect("the locks");
+            let owners = state.owners.expect("the owners");
+            [
+                points.full().expect("a full list").version,
+                locks.full().expect("a full list").version,
+                owners.full().expect("a full list").version,
+            ]
+        };
+        let mut data = territories.control.data();
+        let locks = territories.control.locks();
+        territories.show_control_points(data.clone(), locks.clone(), None);
+        let before = versions(&territories);
+        data[1] = 0x50;
+        territories.show_control_points(data.clone(), locks.clone(), None);
+        let after = versions(&territories);
+        assert!(before.iter().zip(&after).all(|(old, new)| new > old));
+        territories.show_control_points(data, locks, None);
+        assert_eq!(versions(&territories), after, "no change, no new version");
     }
 
     #[test]

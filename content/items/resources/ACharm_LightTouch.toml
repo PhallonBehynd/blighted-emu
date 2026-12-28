@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_LightTouch"
+base = "PerkCharm_Hammer_ClearOut"
+socket_type = "Skill"
+perk_bucket = "ACB_LightTouch"

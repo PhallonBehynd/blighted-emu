@@ -73,12 +73,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_tracked_remote_config_disables_the_dagger_as_retail() {
+    fn the_tracked_remote_config_allows_the_dagger() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join(DEFAULT_REMOTE_GAMEPLAY);
         let gameplay = gameplay_of(&path).expect("the tracked remote config reads");
-        assert!(gameplay.is_class_disabled("Dagger"));
+        assert!(!gameplay.is_class_disabled("Dagger"));
         assert!(!gameplay.is_class_disabled("Sword"));
         assert!(matches!(
             gameplay_of(Path::new("no-such-file.json")),

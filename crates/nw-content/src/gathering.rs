@@ -26,6 +26,9 @@ pub const ONE_GATHERER: u32 = 1;
 /// The tradeskills of the gatherables whose node entity holds its gatherable controller in bundle
 /// slot 3 and its interact in slot 4: every card of the 110 kinds of these tradeskills in 2,265
 /// retail ledgers (scan of 2026-11-10).
+/// What the game event of an object that a quest has used holds, lower case (`_interact`,
+/// `_interact_success`).
+const INTERACT_EVENT: &str = "_interact";
 const PLANT_LAYOUT_TRADESKILLS: [&str; 3] = ["Harvesting", "Logging", "Mining"];
 /// The gatherables of no such tradeskill whose every retail card had the same slots (the same
 /// scan). Doors, locks, banners and cannons of no tradeskill had other slots, and some changed
@@ -121,14 +124,28 @@ impl Gatherable {
     /// Its node entity has the gatherable controller in bundle slot 3 and the interact in slot 4,
     /// so the server can send its node state. A client crashed when a state went into a slot
     /// that held another class (2026-11-10, the Fire Cannon); the server sends none for the
-    /// others, and the client keeps its own.
+    /// others, and the client keeps its own. A quest object that a tool works
+    /// ([`Self::quest_tool_object`]) is no plant.
     pub fn plant_layout(&self) -> bool {
         self.tradeskill
             .as_deref()
             .is_some_and(|tradeskill| PLANT_LAYOUT_TRADESKILLS.contains(&tradeskill))
+            && !self.quest_tool_object()
             || PLANT_LAYOUT_OTHERS
                 .iter()
                 .any(|id| id.eq_ignore_ascii_case(&self.id))
+    }
+
+    /// It is a quest object that a gathering tool works: its event is an interact event of its
+    /// own (`99B_MSQ_10_SmashHeartgem`, Mining, `99B_MSQ_10_SmashHeartgem_interact`), where a
+    /// node's is its gather event (`Gather_LoggingT6`). Its slice has other slots than a plant's:
+    /// the heartgem holds spawned parts in 3 and 4 (its slice file), and live 2026-12-27 22:42
+    /// and 23:01 UTC the game of each player who smashed it closed as its gather began, and
+    /// again at each login beside it.
+    pub fn quest_tool_object(&self) -> bool {
+        self.game_event
+            .as_deref()
+            .is_some_and(|event| event.to_ascii_lowercase().contains(INTERACT_EVENT))
     }
 
     /// Its node entity is the Fire Cannon of a breaking walls vignette
@@ -946,8 +963,40 @@ mod tests {
             !gatherable_of("Gimmick_BreakingWallsCannon_Vignette", Some("None")).plant_layout(),
             "the Fire Cannon has its controller in slot 2"
         );
+        let with_event = |id: &str, tradeskill: &str, event: &str| Gatherable {
+            game_event: Some(event.to_owned()),
+            ..gatherable_of(id, Some(tradeskill))
+        };
+        assert!(
+            !with_event(
+                "99B_MSQ_10_SmashHeartgem",
+                "Mining",
+                "99B_MSQ_10_SmashHeartgem_interact"
+            )
+            .plant_layout(),
+            "a quest object that a pickaxe works is no vein"
+        );
+        assert!(with_event("Wolf_Elemental_Wood", "Logging", "Gather_LoggingT6").plant_layout());
         assert!(!gatherable_of("17dw_DoorLarge", None).plant_layout());
         assert!(!gatherable_of("16BS_AncientGlyphLock", Some("AzothStaff")).plant_layout());
+    }
+
+    #[test]
+    #[ignore = "a list to read"]
+    fn list_the_tool_gatherables_with_an_event() {
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        for row in Gatherables::from_tables(&bundle.tables).by_crc.values() {
+            if row.quest_tool_object() || (row.plant_layout() && row.game_event.is_some()) {
+                println!(
+                    "ROW plant={} quest={} {} {:?} {:?}",
+                    row.plant_layout(),
+                    row.quest_tool_object(),
+                    row.id,
+                    row.tradeskill,
+                    row.game_event
+                );
+            }
+        }
     }
 
     #[test]

@@ -92,7 +92,7 @@ impl ProtonSwitch {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaunchOptions {
-    /// The patched game copy, `.../Bin64/BlightedNewWorld.exe`.
+    /// The patched game copy, `.../Bin64/PhallonWorld.exe`.
     pub game_exe: String,
     /// The `proton` program (Linux).
     pub proton: String,
@@ -237,16 +237,16 @@ mod tests {
     #[test]
     fn env_variables_fill_only_empty_options() {
         let mut options = LaunchOptions {
-            game_exe: "/saved/BlightedNewWorld.exe".to_owned(),
+            game_exe: "/saved/PhallonWorld.exe".to_owned(),
             ..LaunchOptions::default()
         };
         options.fill_from_env(lookup(&[
-            (GAME_EXE_ENV, "/env/BlightedNewWorld.exe"),
+            (GAME_EXE_ENV, "/env/PhallonWorld.exe"),
             (PROTON_ENV, "/env/proton"),
             (PREFIX_ENV, ""),
             (OVERRIDE_CONFIG_ENV, "Z:/x/ClientOverride.json"),
         ]));
-        assert_eq!(options.game_exe, "/saved/BlightedNewWorld.exe");
+        assert_eq!(options.game_exe, "/saved/PhallonWorld.exe");
         assert_eq!(options.proton, "/env/proton");
         assert_eq!(options.prefix, "");
         assert_eq!(options.override_config(), Some("Z:/x/ClientOverride.json"));
@@ -260,7 +260,7 @@ mod tests {
         };
         let found = Found {
             steam_install: Some(PathBuf::from("/s")),
-            game_exe: Some(PathBuf::from("/g/BlightedNewWorld.exe")),
+            game_exe: Some(PathBuf::from("/g/PhallonWorld.exe")),
             protons: vec![
                 build("GE-Proton10-11"),
                 build("GE-Proton10-12"),
@@ -270,7 +270,7 @@ mod tests {
         let mut options = LaunchOptions::default();
         options.fill_from_scan(&found);
         assert_eq!(options.steam_install, "/s");
-        assert_eq!(options.game_exe, "/g/BlightedNewWorld.exe");
+        assert_eq!(options.game_exe, "/g/PhallonWorld.exe");
         assert_eq!(options.proton, "/s/GE-Proton10-12/proton");
         let mut chosen = LaunchOptions {
             proton: "/mine/proton".to_owned(),
@@ -288,9 +288,9 @@ mod tests {
 
     #[test]
     fn the_direct_launch_needs_three_paths_and_defaults_the_prefix() {
-        let settings_dir = Path::new("/cfg/blighted-launcher");
+        let settings_dir = Path::new("/cfg/phallonworld-launcher");
         let mut options = LaunchOptions {
-            game_exe: "/g/BlightedNewWorld.exe".to_owned(),
+            game_exe: "/g/PhallonWorld.exe".to_owned(),
             proton: "/p/proton".to_owned(),
             ..LaunchOptions::default()
         };
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(LaunchOptions::default().windows_launch(), None);
         assert_eq!(
             options.windows_launch().expect("windows").exe,
-            PathBuf::from("/g/BlightedNewWorld.exe")
+            PathBuf::from("/g/PhallonWorld.exe")
         );
     }
 

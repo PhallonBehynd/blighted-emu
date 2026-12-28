@@ -30,6 +30,12 @@
 //! 80 % bar; `gaterules.py` of the capture tools over 65 retail ledgers of 28 level scripts), so
 //! it is not used.
 //!
+//! The object that offers to leave an expedition ([`Gate::offers_exit`]) stands beside the portal
+//! stone's picture; the retail server spawns it (its spawner starts nothing itself). Ours comes
+//! with the success of the encounter next to it, or stands from the start without one
+//! (Inferred, `make-gate-rules.py`). Bug before: it was never sent, so a finished Amrine had no
+//! way out at its stone (live 2026-12-25 02:59 UTC).
+//!
 //! While a gate stands, its slice's solids stand in every player's ground, those of its state
 //! ([`crate::asset_solids`]; level-collision note section 5.2): the bridges the players cross,
 //! the blockers and doors that stop them.
@@ -37,7 +43,7 @@
 use std::sync::Arc;
 
 use nw_content::dungeon_gates::{
-    Entry, Gate, GateAction, GateLevel, GateRule, LevelRules, TimelineRole, Trigger,
+    Entry, Gate, GateAction, GateLevel, GatePart, GateRule, LevelRules, TimelineRole, Trigger,
 };
 use nw_messages::timeline_state::{TIMELINE_TYPE_INDEX, TimelineState};
 use nw_messages::{
@@ -50,8 +56,10 @@ use nw_world::collision::{Body, SliceState};
 use super::crafting::{Station, dynamic_ref};
 use super::dungeon_script::DungeonRun;
 use super::encounter_roots::{
-    STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED, card, place_member,
+    STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED, VARIATION_CLASS, card, place_member,
+    recorded, variation_body,
 };
+use super::teleport_pads::{Arrival, arrival_of};
 use super::{Player, SimWorld};
 use crate::asset_solids::{ShownSolids, SliceSolids};
 
@@ -146,6 +154,16 @@ struct LiveGate {
     closed_by: Option<String>,
     /// Its slot key in [`super::crafting::Stations`].
     number: Option<u64>,
+    /// The slot keys of its parts ([`Gate::parts`]).
+    part_numbers: Vec<u64>,
+    /// The `GdeRef` it takes when it opens as a chest without a lock ([`Self::open_chest`]).
+    opened_ref: [u8; RAW_ID_LEN],
+    /// The variation row of the [`OPEN_CHEST`] it is; `None` for any other gate.
+    open_chest: Option<u16>,
+    /// Where it takes the player who uses it ([`super::teleport_pads`]).
+    pad: Option<Arrival>,
+    /// Set while it is used up: when it stands again, sim ms ([`LevelGates::object_used`]).
+    back_at_ms: Option<u64>,
 }
 
 /// The gatherable state member of component `component`.
@@ -196,6 +214,11 @@ const fn role_of(state: u8) -> TimelineRole {
     }
 }
 
+/// How near a plate's middle a player stands on it, metres (Observed: the 3.0 m detection
+/// sphere for players of `interactobject_pressureplate_ancient_locked` and
+/// `dungeon_reekwater_pressureplate_large`).
+const PLATE_RADIUS_M: f32 = 3.0;
+
 /// Puts `changed` into `members`: each replaces the member of its component, or joins them.
 pub(super) fn merge_members(members: &mut Vec<BundleMember>, changed: &[BundleMember]) {
     for change in changed {
@@ -208,6 +231,48 @@ pub(super) fn merge_members(members: &mut Vec<BundleMember>, changed: &[BundleMe
         }
     }
 }
+
+/// `gatherableState` Locked (client enum).
+const LOCKED_GATHERABLE: u8 = 0x80;
+/// The world's own loot chest (`slices/master_lootcontainer.dynamicslice`): it has no `Locked`
+/// part and takes its pictures, its gatherable and its table from its variant.
+const OPEN_CHEST: [u8; 16] = [
+    0xb0, 0x0a, 0x72, 0xfe, 0xba, 0x8f, 0x5c, 0xd6, 0xa5, 0xfc, 0x01, 0x4f, 0x7e, 0x77, 0x17, 0x69,
+];
+/// The components of [`OPEN_CHEST`]'s variation, position and gatherable states.
+const OPEN_CHEST_VARIATION: u64 = 1;
+const OPEN_CHEST_POSITION: u64 = 2;
+const OPEN_CHEST_GATHERABLE: u64 = 3;
+/// The rows of `Abandoned_T3_L` and `Ancient_T3_L` in `Gatherable_LootContainers` (build
+/// 25810808): both hold the gatherable `LootLargeT3` of the expeditions' chests.
+const ABANDONED_CHEST_ROW: u16 = 6;
+const ANCIENT_CHEST_ROW: u16 = 22;
+/// The pictures of the ancient chest (`ancient_t3_l_chest`, `ancient_t3_l_loot`), for a chest
+/// whose own slice draws it without parts.
+const ANCIENT_CHEST_PARTS: [(&str, [u8; 16]); 2] = [
+    (
+        "Visual_Chest",
+        [
+            0x27, 0x4f, 0xd8, 0xf3, 0xf4, 0x35, 0x50, 0x80, 0x87, 0x40, 0x67, 0xfb, 0x25, 0xa2,
+            0x24, 0xd3,
+        ],
+    ),
+    (
+        "Visual_Loot",
+        [
+            0x9b, 0x0f, 0x89, 0xe3, 0xc6, 0xad, 0x59, 0xe4, 0x8f, 0xad, 0x9d, 0x8d, 0x27, 0x4a,
+            0x99, 0xa5,
+        ],
+    ),
+];
+/// The component of a chest picture's position state.
+const CHEST_PART_POSITION: u64 = 1;
+/// How long a used quest object of a trial (a smashed heartgem) is gone, ms (our choice: its
+/// player goes on meanwhile, and another player of the group can still do its own step).
+const USED_OBJECT_MS: u64 = 30_000;
+/// What an opened chest's id namespace differs by from its locked one's: another object for the
+/// client, not a change of the locked one.
+const OPENED_NAMESPACE: u64 = 0x6f70_656e;
 
 /// The version of `gate`'s timeline lists at its spawn ([`VERSIONS_PER_TIMELINE`]).
 fn entry_version(gate: &Gate) -> u64 {
@@ -226,7 +291,68 @@ impl LiveGate {
             end: None,
             closed_by: None,
             number: None,
+            part_numbers: Vec::new(),
+            opened_ref: dynamic_ref(namespace ^ OPENED_NAMESPACE, index),
+            open_chest: None,
+            pad: None,
+            back_at_ms: None,
         }
+    }
+
+    /// It is a locked expedition chest.
+    fn is_locked_chest(&self) -> bool {
+        self.def.container.is_some() && self.def.locked_component.is_some()
+    }
+
+    /// A locked expedition chest becomes the world's own chest of the same gatherable, which has
+    /// no lock ([`OPEN_CHEST`]), under a new id. The client never left the `Locked` part of the
+    /// expeditions' chest slices, whatever it was sent: live 2026-12-25 and 2026-12-26, every
+    /// chest of Amrine but the candle's (which is of the world's own kind) stayed locked, with
+    /// the gatherable state alone and with the interact states.
+    fn open_chest(&mut self) {
+        if self.def.parts.is_empty() {
+            self.open_chest = Some(ANCIENT_CHEST_ROW);
+            self.def.parts = ANCIENT_CHEST_PARTS
+                .into_iter()
+                .map(|(name, asset)| GatePart {
+                    name: name.to_owned(),
+                    asset,
+                    position_component: CHEST_PART_POSITION,
+                })
+                .collect();
+        } else {
+            self.open_chest = Some(ABANDONED_CHEST_ROW);
+        }
+        self.gde_ref = self.opened_ref;
+        self.def.position_component = Some(OPEN_CHEST_POSITION);
+        self.def.gatherable_component = Some(OPEN_CHEST_GATHERABLE);
+        self.def.interact_component = None;
+        self.def.locked_component = None;
+        self.def.timelines.clear();
+        self.state = Some(HEALTHY_GATHERABLE);
+        self.end = None;
+    }
+
+    /// The cards of its parts, each at its own place with an id made from its own: the parts of
+    /// a loot container are what a player sees of it ([`Gate::parts`]).
+    fn part_cards(&self) -> Vec<([u8; RAW_ID_LEN], Vec<BundleMember>)> {
+        let half_yaw = self.def.yaw_deg.to_radians() * HALF;
+        let namespace = u64::from_be_bytes(std::array::from_fn(|index| self.gde_ref[index]));
+        self.def
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                let gde_ref = dynamic_ref(namespace, index);
+                (
+                    gde_ref,
+                    vec![
+                        card(part.asset, gde_ref),
+                        place_member(part.position_component, self.def.position, half_yaw),
+                    ],
+                )
+            })
+            .collect()
     }
 
     fn position(&self) -> Position {
@@ -237,13 +363,27 @@ impl LiveGate {
     /// Its spawn members: card, position, gatherable and every timeline, the one of its state
     /// stopped at its end and the others at 0.
     fn spawn_members(&self) -> Vec<BundleMember> {
-        let mut members = vec![card(self.def.asset, self.gde_ref)];
+        let asset = self.open_chest.map_or(self.def.asset, |_| OPEN_CHEST);
+        let mut members = vec![card(asset, self.gde_ref)];
+        members.extend(
+            self.open_chest
+                .map(|row| recorded(OPEN_CHEST_VARIATION, VARIATION_CLASS, variation_body(row))),
+        );
         if let Some(component) = self.def.position_component {
             let half_yaw = self.def.yaw_deg.to_radians() * HALF;
             members.push(place_member(component, self.def.position, half_yaw));
         }
         if let (Some(component), Some(state)) = (self.def.gatherable_component, self.state) {
             members.push(gatherable_member(component, state));
+        }
+        if self.def.offers_exit() {
+            members.extend(self.def.interact_component.map(|component| BundleMember {
+                component,
+                state: MemberState::Interact(InteractState {
+                    enabled: Some(true),
+                    has_interactors: None,
+                }),
+            }));
         }
         let current = self.state.map(role_of);
         for timeline in &self.def.timelines {
@@ -371,6 +511,8 @@ pub(super) struct LevelGates {
     switches_used: Vec<String>,
     /// Switches whose use began since the last step.
     switches_started: Vec<String>,
+    /// What the script did that a rule of several triggers waits for ([`GateRule::and`]).
+    happened: Vec<ScriptEvent>,
     /// The encounter statuses of the last step.
     watch: EncounterWatch,
     /// The solids of the standing gates.
@@ -394,12 +536,23 @@ impl LevelGates {
         let mut all_rules = Vec::new();
         let mut spawns = Vec::new();
         for (index, gate) in gates.iter_mut().enumerate() {
+            gate.pad = arrival_of(&level.script_slice, &gate.def.name);
             let mined = rules.and_then(|rules| rules.of_gate(&gate.def.name));
             let entry = match mined {
                 Some(set) => set.entry,
-                None if gate.def.gatherable_component.is_some() => Entry::Present {
-                    state: Some(DEPLETED_GATHERABLE),
+                // A teleport pad offers its use in this state alone.
+                None if gate.pad.is_some() => Entry::Present {
+                    state: Some(HEALTHY_GATHERABLE),
                 },
+                // An expedition chest without a rule is open from the start (the user,
+                // 2026-12-26).
+                None if gate.def.container.is_some() => Entry::Present {
+                    state: Some(HEALTHY_GATHERABLE),
+                },
+                None if gate.def.gatherable_component.is_some() => Entry::Present {
+                    state: Some(gate.def.entry_state.unwrap_or(DEPLETED_GATHERABLE)),
+                },
+                None if gate.def.offers_exit() => Entry::Present { state: None },
                 None => Entry::Absent,
             };
             if let Some(set) = mined {
@@ -408,6 +561,9 @@ impl LevelGates {
             if let Entry::Present { state } = entry {
                 gate.present = true;
                 gate.state = state;
+                if gate.is_locked_chest() && state != Some(LOCKED_GATHERABLE) {
+                    gate.open_chest();
+                }
                 spawns.push(GateChange::Spawn {
                     gate: index,
                     members: gate.spawn_members(),
@@ -419,10 +575,27 @@ impl LevelGates {
             rules: all_rules,
             switches_used: Vec::new(),
             switches_started: Vec::new(),
+            happened: Vec::new(),
             watch: EncounterWatch::default(),
             solids: ShownSolids::default(),
         };
         (gates, spawns)
+    }
+
+    /// The cards of the parts of gate `gate`, and its place.
+    fn part_cards(&self, gate: usize) -> Vec<([u8; RAW_ID_LEN], Vec<BundleMember>)> {
+        self.gates
+            .get(gate)
+            .map(LiveGate::part_cards)
+            .unwrap_or_default()
+    }
+
+    /// The parts of gate `gate` have the slot keys `numbers`; returns those they had.
+    fn set_part_numbers(&mut self, gate: usize, numbers: Vec<u64>) -> Vec<u64> {
+        self.gates
+            .get_mut(gate)
+            .map(|live| std::mem::replace(&mut live.part_numbers, numbers))
+            .unwrap_or_default()
     }
 
     /// Gate `gate`'s entity has slot key `number`.
@@ -443,6 +616,7 @@ impl LevelGates {
         self.gates
             .iter()
             .filter(|live| live.present)
+            .filter(|live| !(live.def.opens_healthy() && live.state == Some(HEALTHY_GATHERABLE)))
             .flat_map(|live| {
                 let state = match live.state {
                     Some(DEPLETED_GATHERABLE) => SliceState::Depleted,
@@ -471,7 +645,8 @@ impl LevelGates {
     }
 
     /// The slot key of the standing gate with `GdeRef` `gde_ref` within `reach_m` of
-    /// `position` (a switch a player gathers).
+    /// `position` (a switch a player gathers); a loot container is none: its gather is that of
+    /// the level's gather point it stands on, with its loot and each player's own lock.
     pub(super) fn switch_at(
         &self,
         gde_ref: &[u8; RAW_ID_LEN],
@@ -482,22 +657,69 @@ impl LevelGates {
             .iter()
             .find(|live| {
                 live.present
+                    && live.def.container.is_none()
                     && live.gde_ref == *gde_ref
                     && live.position().horizontal_distance(position) <= reach_m
             })
             .and_then(|live| live.number)
     }
 
+    /// The slot keys of the waiting plates that one of the players at `players` stands on
+    /// ([`PLATE_RADIUS_M`]). One player on one plate is enough: a solo player can go on.
+    fn plates_under(&self, players: &[Position]) -> Vec<u64> {
+        self.gates
+            .iter()
+            .filter(|live| {
+                live.present && live.state == Some(HEALTHY_GATHERABLE) && live.def.is_plate()
+            })
+            .filter(|live| {
+                let at = live.position();
+                players.iter().any(|player| {
+                    player.horizontal_distance(at) <= PLATE_RADIUS_M
+                        && (player.z - at.z).abs() <= PLATE_RADIUS_M
+                })
+            })
+            .filter_map(|live| live.number)
+            .collect()
+    }
+
+    /// The gate of slot key `number`, when its use changes the gates: a teleport pad's does not,
+    /// it stays as it is for the next player.
+    fn switch(&self, number: u64) -> Option<&LiveGate> {
+        self.gates
+            .iter()
+            .find(|live| live.number == Some(number) && live.pad.is_none())
+    }
+
+    /// Where the pad of slot key `number` leads; `None` for another gate.
+    pub(super) fn pad_arrival(&self, number: u64) -> Option<Arrival> {
+        self.gates
+            .iter()
+            .find(|live| live.number == Some(number))
+            .and_then(|live| live.pad)
+    }
+
     /// A player used the gate of slot key `number` (its gather ended).
     pub(super) fn switch_used(&mut self, number: u64) {
-        if let Some(live) = self.gates.iter().find(|live| live.number == Some(number)) {
+        if let Some(live) = self.switch(number) {
             self.switches_used.push(live.def.name.clone());
+        }
+    }
+
+    /// A player finished its gather of the quest object of gatherable `gatherable` at `now_ms`: it
+    /// goes from the next step on, and stands again [`USED_OBJECT_MS`] later for the next player.
+    fn object_used(&mut self, gatherable: &str, now_ms: u64) {
+        for live in &mut self.gates {
+            let its = live.def.container.as_deref();
+            if live.present && its.is_some_and(|id| id.eq_ignore_ascii_case(gatherable)) {
+                live.back_at_ms = Some(now_ms.saturating_add(USED_OBJECT_MS));
+            }
         }
     }
 
     /// A player began to use the gate of slot key `number` (its gather started).
     pub(super) fn switch_started(&mut self, number: u64) {
-        if let Some(live) = self.gates.iter().find(|live| live.number == Some(number)) {
+        if let Some(live) = self.switch(number) {
             self.switches_started.push(live.def.name.clone());
         }
     }
@@ -544,14 +766,33 @@ impl LevelGates {
                     }
                 }
             }
+            self.happened.push(event.clone());
             for (index, rule) in &self.rules {
-                if !fires(&rule.when, event) {
+                let of_rule = || std::iter::once(&rule.when).chain(&rule.and);
+                if !of_rule().any(|trigger| fires(trigger, event))
+                    || !of_rule()
+                        .all(|trigger| self.happened.iter().any(|event| fires(trigger, event)))
+                {
                     continue;
                 }
                 let Some(live) = self.gates.get_mut(*index) else {
                     continue;
                 };
                 match &rule.then {
+                    GateAction::Set { state, .. }
+                        if live.is_locked_chest() && *state != LOCKED_GATHERABLE =>
+                    {
+                        if live.present {
+                            changes.push(GateChange::Remove { gate: *index });
+                        }
+                        live.open_chest();
+                        live.present = true;
+                        tracing::info!(chest = live.def.name, "chest unlocks");
+                        changes.push(GateChange::Spawn {
+                            gate: *index,
+                            members: live.spawn_members(),
+                        });
+                    }
                     GateAction::Set { state, timeline } => {
                         if let Some(members) =
                             live.set(*state, Play::Named(timeline.as_deref()), now_ms)
@@ -582,6 +823,23 @@ impl LevelGates {
                     }
                     GateAction::Spawn | GateAction::Remove => {}
                 }
+            }
+        }
+        for (index, live) in self.gates.iter_mut().enumerate() {
+            let Some(back_at_ms) = live.back_at_ms else {
+                continue;
+            };
+            if live.present {
+                live.present = false;
+                changes.push(GateChange::Remove { gate: index });
+            } else if now_ms >= back_at_ms {
+                live.back_at_ms = None;
+                live.present = true;
+                live.state = live.def.gatherable_component.map(|_| HEALTHY_GATHERABLE);
+                changes.push(GateChange::Spawn {
+                    gate: index,
+                    members: live.spawn_members(),
+                });
             }
         }
         for (index, live) in self.gates.iter_mut().enumerate() {
@@ -743,8 +1001,37 @@ impl SimWorld {
         }
     }
 
+    /// The plates that living players stand on are used, as a switch is by its gather: their
+    /// rules fire and the run's task of them ends.
+    fn use_plates(&mut self) {
+        let standing = self.standing_players();
+        let used = self
+            .dungeon_gates
+            .as_ref()
+            .map(|gates| gates.plates_under(&standing))
+            .unwrap_or_default();
+        for plate in used {
+            tracing::info!(plate, "pressure plate used");
+            self.expedition_object_used(plate);
+            self.gate_switch_used(plate);
+        }
+    }
+
+    /// Where the living players stand.
+    fn standing_players(&mut self) -> Vec<Position> {
+        let mut query = self
+            .world
+            .query::<(&Player, &super::Body, &super::Vitals)>();
+        query
+            .iter(&self.world)
+            .filter(|(_, _, vitals)| vitals.spawned && !vitals.health.is_dead())
+            .map(|(_, body, _)| body.motion.position())
+            .collect()
+    }
+
     /// The gates' part of the tick at `now_ms`, after `run`'s step.
     pub(super) fn tick_gates(&mut self, run: &DungeonRun, now_ms: u64) {
+        self.use_plates();
         let Some(mut gates) = self.dungeon_gates.take() else {
             return;
         };
@@ -774,6 +1061,15 @@ impl SimWorld {
         }
     }
 
+    /// A player's gather of the trial's quest object of gatherable `gatherable` ended at
+    /// `now_ms`. Player report 2026-12-28 00:02 UTC: the heartgem of Caer Dun stayed whole after
+    /// each of ten complete smashes, so its player went on smashing.
+    pub(super) fn gate_object_used(&mut self, gatherable: &str, now_ms: u64) {
+        if let Some(gates) = &mut self.dungeon_gates {
+            gates.object_used(gatherable, now_ms);
+        }
+    }
+
     /// A player's gather of the gate of slot key `number` started.
     pub(super) fn gate_switch_started(&mut self, number: u64) {
         if let Some(gates) = &mut self.dungeon_gates {
@@ -799,6 +1095,17 @@ impl SimWorld {
                         members,
                     });
                     gates.set_number(gate, Some(number));
+                    let mut numbers = Vec::new();
+                    for (gde_ref, members) in gates.part_cards(gate) {
+                        numbers.push(self.stations.place_camp(|_| Station {
+                            gde_ref,
+                            position,
+                            station_type: String::new(),
+                            name: Vec::new(),
+                            members,
+                        }));
+                    }
+                    gates.set_part_numbers(gate, numbers);
                 }
                 GateChange::Change { gate, members } => {
                     if let Some(number) = gates.number(gate) {
@@ -814,6 +1121,9 @@ impl SimWorld {
                         self.stations.remove_camp(number);
                     }
                     gates.set_number(gate, None);
+                    for number in gates.set_part_numbers(gate, Vec::new()) {
+                        self.stations.remove_camp(number);
+                    }
                 }
             }
         }
@@ -857,16 +1167,22 @@ pub(in crate::world) mod tests {
             position_component: Some(POSITION),
             gatherable_component: Some(GATHERABLE),
             interact_component: None,
+            container: None,
+            parts: Vec::new(),
+            locked_component: None,
+            entry_state: None,
             timelines: vec![
                 GateTimeline {
                     name: "Timeline_Close".to_owned(),
                     component: CLOSE_TIMELINE,
                     length_s: GATE_S,
+                    plays_in: None,
                 },
                 GateTimeline {
                     name: "Timeline_Open".to_owned(),
                     component: OPEN_TIMELINE,
                     length_s: GATE_S,
+                    plays_in: None,
                 },
             ],
         }
@@ -899,7 +1215,11 @@ pub(in crate::world) mod tests {
         let closed = Entry::Present {
             state: Some(HEALTHY_GATHERABLE),
         };
-        let rule = |when, then| GateRule { when, then };
+        let rule = |when, then| GateRule {
+            when,
+            and: Vec::new(),
+            then,
+        };
         LevelRules {
             script_slice: level().script_slice,
             ledgers: vec!["test".to_owned()],
@@ -990,6 +1310,101 @@ pub(in crate::world) mod tests {
         );
     }
 
+    /// Player report 2026-12-26 ("Lost Legacy" does not complete): the two doors to the crown
+    /// stand closed when the trial starts, and both open in the tick Gawain falls.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn gawain_s_two_doors_stand_closed_until_he_falls() {
+        use nw_content::dungeon_gates::{DungeonGates, GateRules};
+
+        let layout = nw_content::layout::repo_layout();
+        let content = DungeonGates::load(&layout).expect("gates");
+        let level = content.of_mode("QuestGawain").expect("the trial");
+        let rules = GateRules::load(&layout).expect("rules");
+        let (mut gates, spawns) =
+            LevelGates::new(level, rules.of_level(&level.script_slice), NAMESPACE);
+        let state = |members: &[BundleMember]| {
+            members.iter().find_map(|member| match &member.state {
+                MemberState::GatherableController(state) => state.gatherable_state,
+                _ => None,
+            })
+        };
+        let doors = ["GawainsDoorLeft", "GawainsDoorRight"]
+            .map(|name| level.gate(name).expect("the door").0);
+        for door in doors {
+            let stood = spawns.iter().find_map(|spawn| match spawn {
+                GateChange::Spawn { gate, members, .. } if *gate == door => Some(state(members)),
+                _ => None,
+            });
+            assert_eq!(
+                stood,
+                Some(Some(HEALTHY_GATHERABLE)),
+                "door {door} at the start"
+            );
+        }
+        let changes = gates.step(&[ScriptEvent::EncounterSucceeded(BOSS.to_owned())], NOW);
+        for door in doors {
+            let opened = change_of(&changes, door).expect("the door changes");
+            assert_eq!(
+                state(opened),
+                Some(DEPLETED_GATHERABLE),
+                "door {door} opens"
+            );
+        }
+    }
+
+    /// Player report 2026-12-26: J. O. stood in Gawain's crown room and had nothing to take. The
+    /// quest objects that a trial's script places stand, seen, from the start of the trial.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_quest_objects_of_a_trial_stand_from_its_start() {
+        use nw_content::dungeon_gates::{DungeonGates, GateRules};
+
+        let layout = nw_content::layout::repo_layout();
+        let content = DungeonGates::load(&layout).expect("gates");
+        let rules = GateRules::load(&layout).expect("rules");
+        for (mode, name, parts) in [
+            ("QuestGawain", "DefeatGawain_Crown", 2),
+            ("QuestCaerDun", "PlaceHeartgem", 0),
+            ("QuestCaerDun", "SmashHeartgem", 1),
+        ] {
+            let level = content.of_mode(mode).expect("the trial");
+            let object = level.gate(name).expect(name).0;
+            let (gates, spawns) =
+                LevelGates::new(level, rules.of_level(&level.script_slice), NAMESPACE);
+            let members = spawns
+                .iter()
+                .find_map(|spawn| match spawn {
+                    GateChange::Spawn { gate, members, .. } if *gate == object => Some(members),
+                    _ => None,
+                })
+                .expect(name);
+            assert_eq!(gatherable_of(members), Some(HEALTHY_GATHERABLE), "{name}");
+            assert_eq!(gates.gates[object].part_cards().len(), parts, "{name}");
+            // Used up, it goes for a while.
+            let mut gates = gates;
+            let Some(gatherable) = gates.gates[object].def.container.clone() else {
+                continue;
+            };
+            gates.object_used(&gatherable, NOW);
+            let gone = gates.step(&[], NOW);
+            assert!(
+                matches!(gone[..], [GateChange::Remove { gate }] if gate == object),
+                "{name}"
+            );
+            assert!(
+                gates.step(&[], NOW + USED_OBJECT_MS - 1).is_empty(),
+                "{name}"
+            );
+            let back = gates.step(&[], NOW + USED_OBJECT_MS);
+            assert!(matches!(back[..], [GateChange::Spawn { gate, .. }] if gate == object));
+            assert!(
+                gates.step(&[], NOW + 2 * USED_OBJECT_MS).is_empty(),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn the_boss_door_closes_at_engage_and_opens_with_the_portal_stone_at_success() {
         let rules = rules();
@@ -1044,6 +1459,277 @@ pub(in crate::world) mod tests {
                 .step(&[ScriptEvent::EncounterSucceeded(BOSS.to_owned())], NOW)
                 .is_empty()
         );
+    }
+
+    /// The pad behind the priest's hall of The Depths offers its use (live 2026-12-27: it glowed
+    /// without a prompt), leads into the core room, and stays usable after a player took it.
+    #[test]
+    fn a_teleport_pad_offers_its_use_again_and_again() {
+        let mut depths = level();
+        depths.script_slice =
+            "slices/dungeon/levelscripts/restlessshores01dungeon.dynamicslice".to_owned();
+        depths.gates = vec![
+            gate("InteractTeleport_02", [838.249, 1_357.25, 194.5]),
+            gate(EXIT_DOOR, [895.5, 797.3, 145.2]),
+        ];
+        let (mut gates, spawns) = LevelGates::new(&depths, None, NAMESPACE);
+        let states: Vec<_> = spawns
+            .iter()
+            .map(|spawn| match spawn {
+                GateChange::Spawn { members, .. } => gatherable_of(members),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [Some(HEALTHY_GATHERABLE), Some(DEPLETED_GATHERABLE)]
+        );
+        gates.set_number(0, Some(70));
+        gates.set_number(1, Some(71));
+        let arrival = gates.pad_arrival(70).expect("a pad");
+        assert!((arrival.to[0] - 1_008.5).abs() < 0.01);
+        assert_eq!(gates.pad_arrival(71), None);
+        gates.switch_started(70);
+        gates.switch_used(70);
+        assert!(gates.step(&[], NOW).is_empty());
+    }
+
+    /// One player on Amrine's plate draws the light bridge out; nobody near it, or a plate
+    /// already down, does nothing.
+    #[test]
+    fn one_player_on_the_plate_draws_the_bridge_out() {
+        const PLATE: &str = "PressureGlyph";
+        const BRIDGE: &str = "LightBridge";
+        const PLATE_NUMBER: u64 = 70;
+        let plate = Gate {
+            slice: "slices/test/interactobject_pressureplate_ancient_locked.dynamicslice"
+                .to_owned(),
+            ..gate(PLATE, [855.0, 674.0, 141.1])
+        };
+        let level = GateLevel {
+            gates: vec![plate, gate(BRIDGE, [855.0, 685.0, 141.0])],
+            ..level()
+        };
+        let opens = |name: &str| GateRuleSet {
+            gate: name.to_owned(),
+            entry: Entry::Present {
+                state: Some(HEALTHY_GATHERABLE),
+            },
+            rules: vec![GateRule {
+                and: Vec::new(),
+                when: Trigger::SwitchUsed {
+                    switch: PLATE.to_owned(),
+                },
+                then: set(DEPLETED_GATHERABLE, "Timeline_Open"),
+            }],
+        };
+        let rules = LevelRules {
+            gates: vec![opens(PLATE), opens(BRIDGE)],
+            ..rules()
+        };
+        let (mut gates, _) = LevelGates::new(&level, Some(&rules), NAMESPACE);
+        gates.set_number(0, Some(PLATE_NUMBER));
+        let at = |y| Position {
+            x: 856.0,
+            y,
+            z: 141.2,
+        };
+        assert!(gates.plates_under(&[at(682.8)]).is_empty(), "beside it");
+        assert_eq!(gates.plates_under(&[at(675.0)]), [PLATE_NUMBER]);
+        gates.switch_used(PLATE_NUMBER);
+        let changes = gates.step(&[], NOW);
+        assert_eq!(
+            gatherable_of(change_of(&changes, 1).expect("the bridge")),
+            Some(DEPLETED_GATHERABLE)
+        );
+        assert!(gates.plates_under(&[at(675.0)]).is_empty(), "already down");
+    }
+
+    /// Amrine's light bridge (its timeline named for no state, not usable in the game on
+    /// 2026-12-24) spawns drawn out, and a bridge that is gone at 8 spawns whole at 4.
+    #[test]
+    fn a_bridge_without_rules_spawns_whole() {
+        const BRIDGE_S: f32 = 6.0;
+        let bridge = |entry_state, plays_in| Gate {
+            entry_state,
+            timelines: vec![GateTimeline {
+                name: "Timeline_Bridge".to_owned(),
+                component: OPEN_TIMELINE,
+                length_s: BRIDGE_S,
+                plays_in: Some(plays_in),
+            }],
+            ..gate("LightBridge", [855.0, 685.0, 141.0])
+        };
+        for (entry_state, plays_in) in [
+            (None, DEPLETED_GATHERABLE),
+            (Some(HEALTHY_GATHERABLE), HEALTHY_GATHERABLE),
+        ] {
+            let level = GateLevel {
+                gates: vec![bridge(entry_state, plays_in)],
+                ..level()
+            };
+            let (_, spawns) = LevelGates::new(&level, None, NAMESPACE);
+            let GateChange::Spawn { members, .. } = &spawns[0] else {
+                panic!("the bridge spawns");
+            };
+            assert_eq!(gatherable_of(members), Some(plays_in));
+            assert_eq!(
+                body_of(members, OPEN_TIMELINE),
+                Some(TimelineState::end(2, BRIDGE_S).body().expect("end"))
+            );
+        }
+    }
+
+    /// A locked expedition chest named `name`.
+    fn locked_chest(name: &str, parts: &[&str]) -> Gate {
+        Gate {
+            container: Some("LootLargeT3".to_owned()),
+            interact_component: Some(3),
+            locked_component: Some(4),
+            parts: parts
+                .iter()
+                .map(|name| GatePart {
+                    name: (*name).to_owned(),
+                    asset: [0xe3; 16],
+                    position_component: POSITION,
+                })
+                .collect(),
+            timelines: Vec::new(),
+            ..gate(name, [755.0, 647.3, 137.0])
+        }
+    }
+
+    /// Whether `members` are the card of an expedition chest without a lock that shows `row`.
+    fn is_open_chest(members: &[BundleMember], gde_ref: [u8; RAW_ID_LEN], row: u16) -> bool {
+        let shows = recorded(OPEN_CHEST_VARIATION, VARIATION_CLASS, variation_body(row));
+        members[0] == card(OPEN_CHEST, gde_ref)
+            && members.contains(&shows)
+            && members.contains(&gatherable_member(
+                OPEN_CHEST_GATHERABLE,
+                HEALTHY_GATHERABLE,
+            ))
+            && members
+                .iter()
+                .any(|member| member.component == OPEN_CHEST_POSITION)
+    }
+
+    /// The chests of an expedition's level script stand open from the start without a rule, as
+    /// the world's own chest that has no lock, and are no switch (live 2026-12-26: Amrine's
+    /// entrance, statue and waterfall chests stayed locked).
+    #[test]
+    fn an_expedition_chest_without_a_rule_is_open_from_the_start() {
+        const CHEST_NUMBER: u64 = 70;
+        for (own, row) in [
+            (&["Visual_Chest", "Visual_Loot"][..], ABANDONED_CHEST_ROW),
+            (&[], ANCIENT_CHEST_ROW),
+        ] {
+            let mut level = level();
+            let chest = level.gates.len();
+            level.gates.push(locked_chest("LockedChest_Entrance", own));
+            for rules in [None, Some(&rules())] {
+                let (mut gates, spawns) = LevelGates::new(&level, rules, NAMESPACE);
+                let members = spawned(&spawns, chest).expect("the chest spawns");
+                let (gde_ref, at) = gates.identity(chest).expect("identity");
+                assert!(is_open_chest(members, gde_ref, row), "{members:?}");
+                // What a player sees of it: one card per part, at the chest's place.
+                let parts = gates.part_cards(chest);
+                assert_eq!(parts.len(), 2);
+                assert_ne!(parts[0].0, parts[1].0);
+                for (part_ref, part) in &parts {
+                    assert_eq!(part[0].component, CARD_COMPONENT);
+                    assert!(part.iter().any(|member| member.component == POSITION));
+                    assert_ne!(*part_ref, gde_ref);
+                }
+                gates.set_number(chest, Some(CHEST_NUMBER));
+                assert_eq!(gates.switch_at(&gde_ref, at, 15.0), None);
+            }
+        }
+    }
+
+    /// The members gate `wanted` spawns with in `changes`.
+    fn spawned(changes: &[GateChange], wanted: usize) -> Option<&[BundleMember]> {
+        changes.iter().find_map(|change| match change {
+            GateChange::Spawn { gate, members } if *gate == wanted => Some(members.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// The user's rules for Amrine (2026-12-26), as the content holds them: the vestibule's
+    /// chest opens with the orb, the Foreman's and Simon's with their deaths, the others stand
+    /// open; the bridge's plate works only once the orb is used and the vestibule's fight is
+    /// won, in either order.
+    #[test]
+    fn amrine_s_chests_and_plate_follow_the_user_s_rules() {
+        const ORB: &str = "PressureGlyphVestibule";
+        const ORB_NUMBER: u64 = 71;
+        const PLATE_NUMBER: u64 = 72;
+        let layout = nw_content::layout::repo_layout();
+        let levels = nw_content::dungeon_gates::DungeonGates::load(&layout).expect("gates");
+        let rules = nw_content::dungeon_gates::GateRules::load(&layout).expect("rules");
+        let level = levels.of_mode("DungeonAmrine").expect("Amrine");
+        let rules = rules.of_level(&level.script_slice);
+        let index = |name: &str| {
+            level
+                .gates
+                .iter()
+                .position(|gate| gate.name == name)
+                .expect("gate")
+        };
+        let won = |name: &str| ScriptEvent::EncounterSucceeded(name.to_owned());
+        let start = || {
+            let (mut gates, spawns) = LevelGates::new(level, rules, NAMESPACE);
+            gates.set_number(index(ORB), Some(ORB_NUMBER));
+            gates.set_number(index("PressureGlyph"), Some(PLATE_NUMBER));
+            (gates, spawns)
+        };
+        let (mut gates, spawns) = start();
+        let chest = |name: &str| index(&format!("LockedChest_{name}"));
+        for name in ["Entrance", "Statue", "Waterfall"] {
+            let (gde_ref, _) = gates.identity(chest(name)).expect("identity");
+            let members = spawned(&spawns, chest(name)).expect("spawns");
+            assert!(
+                is_open_chest(members, gde_ref, ABANDONED_CHEST_ROW),
+                "{name}"
+            );
+        }
+        let opens = |gates: &mut LevelGates, name: &str, event: Option<ScriptEvent>| {
+            let gate = chest(name);
+            let before = gates.identity(gate).expect("identity").0;
+            let members = spawned(&spawns, gate).expect("spawns");
+            assert_eq!(gatherable_of(members), Some(LOCKED_GATHERABLE), "{name}");
+            let events: Vec<ScriptEvent> = event.into_iter().collect();
+            let changes = gates.step(&events, NOW);
+            assert!(changes.contains(&GateChange::Remove { gate }), "{name}");
+            let after = gates.identity(gate).expect("identity").0;
+            assert_ne!(before, after, "another object for the client");
+            let members = spawned(&changes, gate).expect("opens");
+            assert!(is_open_chest(members, after, ABANDONED_CHEST_ROW), "{name}");
+            assert!(spawned(&gates.step(&events, NOW), gate).is_none(), "once");
+        };
+        gates.switch_used(ORB_NUMBER);
+        opens(&mut gates, "Vestibule", None);
+        opens(&mut gates, "Foreman", Some(won("EncounterChamber")));
+        opens(&mut gates, "Simon", Some(won("EncounterBoss")));
+
+        for orb_first in [true, false] {
+            let (mut gates, _) = start();
+            let [x, y, z] = level.gates[index("PressureGlyph")].position;
+            let on_plate = [Position { x, y, z }];
+            for orb in [orb_first, !orb_first] {
+                assert!(gates.plates_under(&on_plate).is_empty(), "too early");
+                if orb {
+                    gates.switch_used(ORB_NUMBER);
+                    gates.step(&[], NOW);
+                } else {
+                    gates.step(&[won("EncounterVestibule")], NOW);
+                }
+            }
+            assert_eq!(gates.plates_under(&on_plate), [PLATE_NUMBER]);
+            gates.switch_used(PLATE_NUMBER);
+            let changes = gates.step(&[], NOW);
+            let bridge = change_of(&changes, index("LightBridge")).expect("the bridge");
+            assert_eq!(gatherable_of(bridge), Some(DEPLETED_GATHERABLE));
+        }
     }
 
     #[test]
@@ -1104,6 +1790,53 @@ pub(in crate::world) mod tests {
     }
 
     #[test]
+    fn the_exit_of_an_expedition_comes_with_its_boss_death_or_stands_from_the_start() {
+        const EXIT: &str = "PortalStoneInteract";
+        const EXIT_INTERACT: u64 = 3;
+        let mut level = level();
+        let mut exit = gate(EXIT, [868.2, 891.9, 142.6]);
+        exit.slice =
+            "slices/interactobjects/portalstone/interactobject_portalstone.dynamicslice".to_owned();
+        exit.gatherable_component = None;
+        exit.interact_component = Some(EXIT_INTERACT);
+        exit.timelines.clear();
+        assert!(exit.offers_exit());
+        level.gates.push(exit);
+        let offers = |members: &[BundleMember]| {
+            members.iter().any(|member| {
+                member.component == EXIT_INTERACT
+                    && matches!(&member.state, MemberState::Interact(state) if state.enabled == Some(true))
+            })
+        };
+        let mut rules = rules();
+        rules.gates.push(GateRuleSet {
+            gate: EXIT.to_owned(),
+            entry: Entry::Absent,
+            rules: vec![GateRule {
+                and: Vec::new(),
+                when: Trigger::EncounterSucceeded {
+                    encounter: BOSS.to_owned(),
+                },
+                then: GateAction::Spawn,
+            }],
+        });
+        let (mut gates, spawns) = LevelGates::new(&level, Some(&rules), NAMESPACE);
+        assert_eq!(spawns.len(), 3, "no exit before the boss is dead");
+        let changes = gates.step(&[ScriptEvent::EncounterSucceeded(BOSS.to_owned())], NOW);
+        assert!(
+            changes.iter().any(|change| matches!(change,
+                GateChange::Spawn { gate: 3, members } if offers(members))),
+            "{changes:?}"
+        );
+        let (_, unruled) = LevelGates::new(&level, None, NAMESPACE);
+        assert!(
+            unruled.iter().any(|change| matches!(change,
+                GateChange::Spawn { gate: 3, members } if offers(members))),
+            "without a rule nobody is locked in"
+        );
+    }
+
+    #[test]
     fn an_arena_blocker_spawns_at_the_fight_stage_and_its_slot_stops_at_success() {
         const BLOCKER: &str = "BossArenaBlockerInivs";
         const FIGHT_STAGE: &str = "Phase 1 - Wait";
@@ -1118,6 +1851,7 @@ pub(in crate::world) mod tests {
             entry: Entry::Absent,
             rules: vec![
                 GateRule {
+                    and: Vec::new(),
                     when: Trigger::StageStarted {
                         encounter: BOSS.to_owned(),
                         stage: FIGHT_STAGE.to_owned(),
@@ -1125,6 +1859,7 @@ pub(in crate::world) mod tests {
                     then: GateAction::Spawn,
                 },
                 GateRule {
+                    and: Vec::new(),
                     when: Trigger::EncounterSucceeded {
                         encounter: BOSS.to_owned(),
                     },
@@ -1169,6 +1904,7 @@ pub(in crate::world) mod tests {
                 state: Some(HEALTHY_GATHERABLE),
             },
             rules: vec![GateRule {
+                and: Vec::new(),
                 when: Trigger::SwitchUsed {
                     switch: SWITCH.to_owned(),
                 },
@@ -1203,6 +1939,7 @@ pub(in crate::world) mod tests {
             name: "Timeline_Lever".to_owned(),
             component: CLOSE_TIMELINE,
             length_s: LEVER_S,
+            plays_in: None,
         }];
         let level = GateLevel {
             gates: vec![lever],
@@ -1217,6 +1954,7 @@ pub(in crate::world) mod tests {
                     state: Some(HEALTHY_GATHERABLE),
                 },
                 rules: vec![GateRule {
+                    and: Vec::new(),
                     when: Trigger::SwitchUsed {
                         switch: LEVER.to_owned(),
                     },

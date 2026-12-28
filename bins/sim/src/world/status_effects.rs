@@ -16,13 +16,16 @@
 //! it has no base, and it reads one at any time; the retail writer sends one when the delta
 //! would be empty or too long).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{EffectRepeat, PlayerStatusEffect};
+use nw_content::attribute_bonuses::StandingStats;
 use nw_content::item_rules::Consumable;
 use nw_content::passive_abilities::EffectMatch;
-use nw_content::perk_effects::PerkEffects;
+use nw_content::perk_effects::{PerkEffects, TypeStats};
+use nw_content::status_effects::family_sum;
 use nw_content::status_effects::{
     Control, JumpModifier, RowKey, StatusEffectRule, StatusEffectRules,
 };
@@ -36,14 +39,17 @@ use nw_messages::{
 };
 use nw_sim_core::EquipLoad;
 
+use super::abilities::held_abilities;
 use super::attack::Vitals;
-use super::gear::{server_ms_of, unix_ns};
+use super::gear::{Gear, server_ms_of, unix_ns};
 use super::governance::claim_of;
+use super::passives::{equip_load_name, perk_potency};
 use super::tradeskill::ONE_FIRING;
 use super::{EQUIP_LOAD_SLOTS, Player, SimWorld, send_now};
 use crate::combat::AttackOutcome;
 use crate::mob_ai::HeldEffects;
 use crate::objectives::Event;
+use crate::player_content::PlayerContent;
 
 /// The effect of a hurt player out of combat (`BaseDuration` 180, `Health` 40 a second; retail
 /// removed it at the first hit taken). It starts out of combat below the max health (retail
@@ -151,6 +157,9 @@ struct Held {
     kept: Option<Kept>,
 }
 
+/// An effect on its way from one holder to another ([`StatusEffects::take_out`]).
+pub(super) struct MovedEffect(Held);
+
 /// What a save and a handoff keep of a used consumable's or a spent token's effect (world
 /// migration 0026; retail `target-lock-test`: `FoodRecoveryT2` held with 303.5 s left 1.5 s
 /// after the login; the `Token_*` boosts have `ReapplyAfterPersistenceReload`, and
@@ -175,6 +184,8 @@ pub(super) struct VitalsTick {
     pub(super) health: f64,
     /// The stamina it gives.
     pub(super) stamina: f64,
+    /// The mana it gives.
+    pub(super) mana: f64,
     /// The `IntID` of its damage type.
     pub(super) damage_type: Option<u8>,
 }
@@ -196,10 +207,31 @@ impl EffectClock {
     }
 }
 
+/// What a player's held abilities change of effect durations, as shares of the base duration
+/// ([`nw_content::passive_abilities::StandingDuration`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct DurationMods {
+    /// Of the effects it gets, with whether the same ability changes those it applies too.
+    pub(super) own: Vec<(EffectMatch, f64, bool)>,
+    /// Of the effects it applies.
+    pub(super) given: Vec<(EffectMatch, f64)>,
+}
+
 /// The status effects of one holder.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct StatusEffects {
     held: Vec<Held>,
+    /// What the holder's abilities change of effect durations, of this tick.
+    pub(super) duration_mods: Arc<DurationMods>,
+    /// Those of the player that applies effects now ([`Self::applied_by`]).
+    applier: Option<Arc<DurationMods>>,
+    /// The health of the holder's level without its Constitution (`HealthModifierBasePercent`);
+    /// 0: unknown.
+    pub(super) base_health: f64,
+    /// What the holder's abilities change all the time ([`StandingStats`]).
+    pub(super) standing: StandingStats,
+    /// When the holder was last exhausted, server time.
+    exhausted_ms: Option<u64>,
     /// The effects changed since the last state.
     changed: bool,
     /// The holder was dead at the last tick.
@@ -264,6 +296,24 @@ impl StatusEffects {
             .sum()
     }
 
+    /// The number of its effects that `matched` names, of those `source` applied when it names
+    /// one.
+    pub(super) fn count_of(
+        &self,
+        rules: &StatusEffectRules,
+        matched: &EffectMatch,
+        source: Option<u64>,
+    ) -> u32 {
+        let count = self
+            .held
+            .iter()
+            .filter(|held| source.is_none_or(|source| held.source == source))
+            .filter(|held| matched.matches(rules, held.crc))
+            .count();
+        // A few dozen effects.
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
     /// The equip load whose effects it holds.
     pub(super) const fn equip_load(&self) -> Option<EquipLoad> {
         self.equip_load
@@ -277,8 +327,38 @@ impl StatusEffects {
         self.held.iter().filter_map(move |held| rules.get(held.crc))
     }
 
+    /// The effects added from now on are applied by a player with the duration changes `mods`;
+    /// `None`: by no player.
+    pub(super) fn applied_by(&mut self, mods: Option<Arc<DurationMods>>) {
+        self.applier = mods;
+    }
+
+    /// The share of its base duration that the holder's and the applier's abilities add to
+    /// effect `crc`. A holder's own effect takes an ability that names both sides once.
+    fn duration_share(&self, rules: &StatusEffectRules, crc: u32) -> f64 {
+        let by_itself = self
+            .applier
+            .as_ref()
+            .is_some_and(|applier| Arc::ptr_eq(applier, &self.duration_mods));
+        let own = self
+            .duration_mods
+            .own
+            .iter()
+            .filter(|(_, _, both)| !(by_itself && *both))
+            .map(|(matched, share, _)| (matched, share));
+        let given = self
+            .applier
+            .iter()
+            .flat_map(|applier| &applier.given)
+            .map(|(matched, share)| (matched, share));
+        own.chain(given)
+            .filter(|(matched, _)| matched.matches(rules, crc))
+            .map(|(_, share)| share)
+            .sum()
+    }
+
     /// The duration `ms` of `rule` after the `EffectDurationMods` of the held effects for its
-    /// categories, at most its `DurationMax`.
+    /// categories and [`Self::duration_share`], at most its `DurationMax`.
     fn scaled_duration(&self, rules: &StatusEffectRules, rule: &StatusEffectRule, ms: u64) -> u64 {
         let factor: f64 = self
             .rules(rules)
@@ -286,6 +366,7 @@ impl StatusEffects {
             .filter(|(category, _)| rule.has_category(category))
             .map(|(_, value)| 1.0 + value)
             .product();
+        let factor = factor * (1.0 + self.duration_share(rules, rule.crc)).max(0.0);
         // A duration of hours at most.
         let scaled = (ms as f64 * factor.max(0.0)).round() as u64;
         rule.duration_max_ms.map_or(scaled, |max| scaled.min(max))
@@ -428,12 +509,66 @@ impl StatusEffects {
         std::mem::take(&mut self.applied)
     }
 
+    /// The share its held effects add to the base mana regeneration (`ManaRate`).
+    pub(super) fn mana_rate(&self, rules: &StatusEffectRules) -> f64 {
+        self.held
+            .iter()
+            .filter_map(|held| {
+                let rule = rules.get(held.crc)?;
+                (rule.mana_rate != 0.0).then(|| rule.mana_rate * self.potency(rules, held, rule))
+            })
+            .sum()
+    }
+
+    /// The mana that the effect `crc`, just applied, gives at once: `Mana` of an effect without
+    /// changes (`IceMagic_EmpoweredFrost`), unless a consumable added it, whose vitals changes
+    /// are [`super::item_calls`]'.
+    pub(super) fn mana_at_once(&self, rules: &StatusEffectRules, crc: u32) -> f64 {
+        let consumed = self
+            .held
+            .iter()
+            .any(|held| held.crc == crc && held.origin == Origin::Consumable);
+        rules
+            .get(crc)
+            .filter(|rule| rule.tick_ms.is_none() && !consumed)
+            .map_or(0.0, |rule| rule.mana)
+    }
+
+    /// [`Self::equip_abilities`] without those of the effects `left_out` names.
+    pub(super) fn equip_abilities_but<'a>(
+        &self,
+        rules: &'a StatusEffectRules,
+        left_out: impl Fn(u32) -> bool,
+    ) -> Vec<&'a str> {
+        self.held
+            .iter()
+            .filter(|held| !left_out(held.crc))
+            .filter_map(|held| rules.get(held.crc)?.equip_ability.as_deref())
+            .collect()
+    }
+
     /// The abilities its held effects equip (`EquipAbility`), one per held effect.
     pub(super) fn equip_abilities<'a>(&self, rules: &'a StatusEffectRules) -> Vec<&'a str> {
         self.held
             .iter()
             .filter_map(|held| rules.get(held.crc)?.equip_ability.as_deref())
             .collect()
+    }
+
+    /// The health its held effects keep a holder of max health `max` from going below
+    /// (`HealthMin`, `HealthMinPercent`); 0 without one.
+    pub(super) fn health_floor(&self, rules: &StatusEffectRules, max: u32) -> u32 {
+        self.held
+            .iter()
+            .filter_map(|held| rules.get(held.crc))
+            .map(|rule| {
+                // A share of a health of a few thousand.
+                let share = rule.health_min_share.unwrap_or(0.0) * f64::from(max);
+                rule.health_min.max(share.round() as u32)
+            })
+            .max()
+            .unwrap_or(0)
+            .min(max)
     }
 
     /// When the held effect `crc` ends (server ms); `None` when it is not held or has no end.
@@ -581,6 +716,50 @@ impl StatusEffects {
         }
     }
 
+    /// Shows the timed effect `id` (a `StatusID`) with `left_ms` to go from server time `now_ms`,
+    /// in place of the one it holds; `None` ends it.
+    pub(super) fn show_timer(
+        &mut self,
+        rules: &StatusEffectRules,
+        id: &str,
+        left_ms: Option<u64>,
+        holder: u64,
+        now_ms: u64,
+    ) {
+        let Some(rule) = rules.by_id(id) else {
+            return;
+        };
+        self.remove(rule.crc);
+        if left_ms.is_some() {
+            let application = Application {
+                duration_ms: left_ms,
+                ..Application::plain(holder)
+            };
+            self.add(rules, rule.crc, application, now_ms);
+        }
+    }
+
+    /// Holds the effect of the "lifesteal while no potion was used" perk while `on`, unless a
+    /// potion's timer runs ([`POTIONLESS_LIFESTEAL_TIMER`]).
+    fn hold_potionless_lifesteal(
+        &mut self,
+        rules: &StatusEffectRules,
+        on: bool,
+        holder: u64,
+        now_ms: u64,
+    ) {
+        let timer = rules
+            .by_id(POTIONLESS_LIFESTEAL_TIMER)
+            .is_some_and(|rule| self.holds(rule.crc));
+        self.hold_while(
+            rules,
+            POTIONLESS_LIFESTEAL_EFFECT,
+            on && !timer,
+            holder,
+            now_ms,
+        );
+    }
+
     /// Adds the effect named `id` (a `StatusID`) of potency `potency`, applied by `source`, at
     /// server time `now_ms` ([`Self::add`]); `false` for an id the data does not have.
     pub(super) fn add_by_id(
@@ -615,6 +794,101 @@ impl StatusEffects {
             ..Application::plain(source)
         };
         self.add_named(rules, id, application, now_ms)
+    }
+
+    /// Adds the effect named `id` that a passive of `source` applies with the potency `potency`:
+    /// an effect with `HealthModifierDamageBased` changes the health by its share of `hit_amount`
+    /// ([`Self::add`]).
+    pub(super) fn add_by_passive(
+        &mut self,
+        rules: &StatusEffectRules,
+        id: &str,
+        (source, hit_amount, potency): (u64, f64, f64),
+        now_ms: u64,
+    ) -> bool {
+        let application = Application {
+            hit_amount,
+            potency,
+            ..Application::plain(source)
+        };
+        self.add_named(rules, id, application, now_ms)
+    }
+
+    /// Ends the held effects named in `ids` at server time `now_ms`; one that takes health by the
+    /// hit that applied it takes `share` of what it had left at once, as its last change.
+    pub(super) fn consume(
+        &mut self,
+        rules: &StatusEffectRules,
+        ids: &[String],
+        share: f64,
+        now_ms: u64,
+    ) {
+        let crcs: Vec<u32> = ids.iter().map(|id| lowercase_crc32(id)).collect();
+        let before = self.held.len();
+        self.held.retain_mut(|held| {
+            if !crcs.contains(&held.crc) {
+                return true;
+            }
+            let Some((every_ms, ends_ms)) = rules
+                .get(held.crc)
+                .filter(|rule| share > 0.0 && rule.hit_share < 0.0)
+                .and_then(|rule| Some((rule.tick_ms?, held.ends_ms?)))
+            else {
+                return false;
+            };
+            let changes = ends_ms.saturating_sub(now_ms).div_ceil(every_ms.max(1));
+            // A few changes.
+            #[allow(clippy::cast_precision_loss)]
+            let changes = changes as f64;
+            held.hit_amount *= changes * share;
+            held.next_tick_ms = Some(now_ms);
+            held.ends_ms = Some(now_ms + 1);
+            true
+        });
+        self.changed |= self.held.len() != before;
+    }
+
+    /// Takes up to `count` held effects of any of `categories` (lowercase) out.
+    pub(super) fn take_out(
+        &mut self,
+        rules: &StatusEffectRules,
+        categories: &[String],
+        count: u32,
+    ) -> Vec<MovedEffect> {
+        let mut out = Vec::new();
+        self.held.retain(|held| {
+            let named = (out.len() as u64) < u64::from(count)
+                && held.ends_ms.is_some()
+                && rules.get(held.crc).is_some_and(|rule| {
+                    rule.categories
+                        .iter()
+                        .any(|category| categories.contains(category))
+                });
+            if named {
+                out.push(MovedEffect(held.clone()));
+            }
+            !named
+        });
+        self.changed |= !out.is_empty();
+        out
+    }
+
+    /// Puts an effect taken out of another holder on this one, now of `source`, for the time it
+    /// had left.
+    pub(super) fn take_in(
+        &mut self,
+        rules: &StatusEffectRules,
+        MovedEffect(held): MovedEffect,
+        source: u64,
+        now_ms: u64,
+    ) {
+        let application = Application {
+            potency: held.potency,
+            hit_amount: held.hit_amount,
+            duration_ms: held.ends_ms.map(|ends_ms| ends_ms.saturating_sub(now_ms)),
+            ..Application::plain(source)
+        };
+        self.add(rules, held.crc, application, now_ms);
     }
 
     /// Adds the effect named `id` of `source` that a hit of `hit_amount` set off at server time
@@ -710,6 +984,11 @@ impl StatusEffects {
         }
     }
 
+    /// When its effect `crc` ends (server ms); `None` without it or without an end.
+    pub(super) fn ends_ms_of(&self, crc: u32) -> Option<u64> {
+        self.held.iter().find(|held| held.crc == crc)?.ends_ms
+    }
+
     pub(super) fn remove(&mut self, crc: u32) {
         let before = self.held.len();
         self.held.retain(|held| held.crc != crc);
@@ -743,6 +1022,64 @@ impl StatusEffects {
             held.ends_ms = Some(capped.max(ends_ms));
             self.changed = true;
         }
+    }
+
+    /// Adds `share` of its own duration to each timed effect it holds that `matched` names, of
+    /// those `source` applied when it names one (a passive's
+    /// [`nw_content::passive_abilities::Effect::Lengthen`]): at most to its `DurationMax` after
+    /// `now_ms`; a share below 0 ends it sooner, at `now_ms` at the soonest.
+    pub(super) fn lengthen_share(
+        &mut self,
+        rules: &StatusEffectRules,
+        matched: &EffectMatch,
+        (share, source): (f64, Option<u64>),
+        now_ms: u64,
+    ) {
+        for held in &mut self.held {
+            let (Some(rule), Some(ends_ms)) = (rules.get(held.crc), held.ends_ms) else {
+                continue;
+            };
+            let Some(duration_ms) = rule.duration_ms else {
+                continue;
+            };
+            if source.is_some_and(|source| held.source != source)
+                || !matched.matches(rules, held.crc)
+            {
+                continue;
+            }
+            // A share of a duration of some seconds.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let change_ms = (duration_ms as f64 * share).round() as i64;
+            let changed = ends_ms.saturating_add_signed(change_ms);
+            held.ends_ms = Some(if change_ms < 0 {
+                changed.max(now_ms.min(ends_ms))
+            } else {
+                rule.duration_max_ms
+                    .map_or(changed, |max| changed.min(now_ms.saturating_add(max)))
+                    .max(ends_ms)
+            });
+            self.changed = true;
+        }
+    }
+
+    /// Ends up to `count` of the held effects of any of `categories` (lowercase), the oldest
+    /// first (Inferred: the rows give a number and no order).
+    pub(super) fn cleanse(&mut self, rules: &StatusEffectRules, categories: &[String], count: u32) {
+        let mut left = count;
+        let before = self.held.len();
+        self.held.retain(|held| {
+            let named = left > 0
+                && rules.get(held.crc).is_some_and(|rule| {
+                    rule.categories
+                        .iter()
+                        .any(|category| categories.contains(category))
+                });
+            if named {
+                left -= 1;
+            }
+            !named
+        });
+        self.changed |= self.held.len() != before;
     }
 
     /// Ends the held effects of any of `categories` (lowercase: a consumable's
@@ -841,6 +1178,7 @@ impl StatusEffects {
                 if origin == Origin::World && rule.changes_vitals() {
                     let health = (rule.health
                         + rule.health_share * max_health
+                        + rule.base_health_share * self.base_health
                         + rule.hit_share * hit_amount)
                         * potency;
                     let scale = match (health > 0.0, rule.id == OUT_OF_COMBAT_REGEN) {
@@ -852,6 +1190,7 @@ impl StatusEffects {
                         source,
                         health: health * scale,
                         stamina: rule.stamina * potency,
+                        mana: rule.mana * potency,
                         damage_type: rule.damage_type,
                     });
                 }
@@ -886,7 +1225,8 @@ impl StatusEffects {
     /// absorption (`Abs*`) plus their weakness (`WKN*`), at least 0 (Inferred: the two add, as
     /// the stance pair `Greatsword_Stance_Offense` 0.15 and `_Defense` -0.15 of one type does).
     pub(super) fn taken_share(&self, rules: &StatusEffectRules, tag: u8) -> f64 {
-        let absorbed = self.sum_by_type(rules, tag, |rule| &rule.absorption);
+        let absorbed = self.sum_by_type(rules, tag, |rule| &rule.absorption)
+            + TypeStats::sum(&self.standing.by_type.absorption, tag);
         let weakness = self.sum_by_type(rules, tag, |rule| &rule.weakness);
         (PLAIN_POTENCY - absorbed + weakness).max(0.0)
     }
@@ -899,7 +1239,7 @@ impl StatusEffects {
 
     /// The multiple of the holder's stamina regen (`StaminaRate`: the exhaust effects).
     pub(super) fn stamina_regen_scale(&self, rules: &StatusEffectRules) -> f64 {
-        self.scale_of(rules, |rule| rule.stamina_rate)
+        (self.scale_of(rules, |rule| rule.stamina_rate) + self.standing.stamina_rate).max(0.0)
     }
 
     /// The multiple of the stamina the holder's hits take from a blocker
@@ -933,14 +1273,26 @@ impl StatusEffects {
     /// healed 356.69 a second in its own Sacred Ground while it held `Upgrade2`'s 0.5 and the
     /// staff passive's 0.1, see [`nw_content::attribute_damage::AttributeDamage::heal_scaling`]).
     pub(super) fn heal_scale(&self, rules: &StatusEffectRules, consumable: bool) -> f64 {
-        self.scale_of(rules, |rule| {
-            rule.heal_mod
-                + if consumable {
-                    rule.consumable_heal_mod
-                } else {
-                    rule.non_consumable_heal_mod
-                }
-        })
+        let standing = if consumable {
+            self.standing.consumable_heal
+        } else {
+            0.0
+        };
+        standing
+            + self.scale_of(rules, |rule| {
+                rule.heal_mod
+                    + if consumable {
+                        rule.consumable_heal_mod
+                    } else {
+                        rule.non_consumable_heal_mod
+                    }
+            })
+    }
+
+    /// The multiple of what the holder's life steal heals (`DmgPctToHealthHealMod`).
+    pub(super) fn lifesteal_scale(&self, rules: &StatusEffectRules) -> f64 {
+        self.scale_of(rules, |rule| rule.lifesteal_heal_mod)
+            .max(0.0)
     }
 
     /// The multiple of the heals the holder gives whose effect scales with the healer
@@ -955,13 +1307,19 @@ impl StatusEffects {
     /// The multiple of the holder's armor against a hit of physical (`true`) or elemental damage
     /// (`PhysicalArmor`, `ElementalArmor`: the rend effects).
     pub(super) fn armor_scale(&self, rules: &StatusEffectRules, physical: bool) -> f64 {
-        self.scale_of(rules, |rule| {
-            if physical {
-                rule.physical_armor
-            } else {
-                rule.elemental_armor
-            }
-        })
+        let standing = if physical {
+            self.standing.physical_armor
+        } else {
+            self.standing.elemental_armor
+        };
+        standing
+            + self.scale_of(rules, |rule| {
+                if physical {
+                    rule.physical_armor
+                } else {
+                    rule.elemental_armor
+                }
+            })
     }
 
     /// The multiple of the holder's health regen (`HealthRate`; 0 under `NoHealthRegen`).
@@ -1031,7 +1389,27 @@ impl StatusEffects {
 
     /// The multiple the held effects give the holder's hits of damage type `tag` (`Dmg*`).
     pub(super) fn damage_scale(&self, rules: &StatusEffectRules, tag: u8) -> f64 {
-        (1.0 + self.sum_by_type(rules, tag, |rule| &rule.damage_mods)).max(0.0)
+        (1.0 + self.sum_by_type(rules, tag, |rule| &rule.damage_mods)
+            + TypeStats::sum(&self.standing.by_type.damage, tag))
+        .max(0.0)
+    }
+
+    /// What the held effects and worn perks add to the holder's hits on an enemy of vitals
+    /// categories `families` (`DMGVitalsCategory`: coatings, trophies, banes), and what they take
+    /// from its hits (`ABSVitalsCategory`: wards). Bug before: neither column was read, so none
+    /// of them did anything (user 2026-12-27).
+    pub(super) fn family_shares(
+        &self,
+        rules: &StatusEffectRules,
+        families: &[String],
+    ) -> (f64, f64) {
+        let worn = &self.standing.by_type;
+        (
+            self.sum_of(rules, |rule| family_sum(&rule.family_damage, families))
+                + family_sum(&worn.family_damage, families),
+            self.sum_of(rules, |rule| family_sum(&rule.family_absorption, families))
+                + family_sum(&worn.family_absorption, families),
+        )
     }
 
     /// The gathering efficiency the held effects add to gathers of tradeskill `tradeskill`
@@ -1592,26 +1970,57 @@ impl SimWorld {
 
     /// Player `attacker` hit mob `mob` for `amount` with the attack row `row`: the mob took a
     /// hit, and holds the effects the row puts on its target.
-    pub(super) fn player_hit_effects(&mut self, mob: u64, attacker: u64, row: RowKey, amount: u32) {
+    /// With `in_place`, those effects take the place of the row's
+    /// ([`SimWorld::hit_effects_override`]).
+    pub(super) fn player_hit_effects(
+        &mut self,
+        (mob, attacker): (u64, u64),
+        (row, in_place): (RowKey, Option<&[String]>),
+        amount: u32,
+    ) {
         let now_ms = self.server_ms;
         let rules = &self.content.status_effects;
+        let given = self.duration_mods_of(attacker);
         let effects = self.mob_effects.entry(mob).or_default();
         effects.hit_taken(rules);
+        effects.applied_by(given);
         let application = Application {
             hit_amount: f64::from(amount),
             ..Application::plain(attacker)
         };
-        for crc in rules.on_hit(row) {
-            effects.add(rules, *crc, application, now_ms);
+        if let Some(ids) = in_place {
+            for id in ids {
+                effects.add_named(rules, id, application, now_ms);
+            }
+        } else {
+            for crc in rules.on_hit(row) {
+                effects.add(rules, *crc, application, now_ms);
+            }
         }
+        effects.applied_by(None);
     }
 
-    /// The `amount` of a hit of damage type `tag` on player `entity` that its effects let
-    /// through.
-    pub(super) fn player_absorbs(&self, entity: Entity, tag: u8, amount: u32) -> u32 {
+    /// The vitals categories of mob `mob` (its enemy family among them); none for a player.
+    fn families_of(&self, mob: Option<u64>) -> &[String] {
+        mob.and_then(|mob| self.mobs.vitals_of(mob))
+            .and_then(|vitals| self.content.kill_types.of(vitals))
+            .map_or(&[], |(_, categories)| categories)
+    }
+
+    /// The `amount` of a hit of damage type `tag` by `attacker` on player `entity` that its
+    /// effects let through.
+    pub(super) fn player_absorbs(
+        &self,
+        entity: Entity,
+        attacker: Option<u64>,
+        tag: u8,
+        amount: u32,
+    ) -> u32 {
         let rules = &self.content.status_effects;
         self.world.get::<Player>(entity).map_or(amount, |player| {
-            let through = player.status_effects.taken_share(rules, tag);
+            let effects = &player.status_effects;
+            let warded = effects.family_shares(rules, self.families_of(attacker)).1;
+            let through = (effects.taken_share(rules, tag) - warded).max(0.0);
             // A hit of a few thousand points.
             (f64::from(amount) * through).round() as u32
         })
@@ -1625,7 +2034,9 @@ impl SimWorld {
             .world
             .get::<Player>(entity)
             .map_or(PLAIN_POTENCY, |player| {
-                player.status_effects.damage_scale(rules, tag)
+                let effects = &player.status_effects;
+                effects.damage_scale(rules, tag)
+                    + effects.family_shares(rules, self.families_of(Some(mob))).0
             });
         let through = self
             .mob_effects
@@ -1663,16 +2074,20 @@ impl SimWorld {
     /// `AI_Staggered_StaggerDamageResist` notes "for a period after being staggered").
     pub(super) fn add_tree_statuses(&mut self) {
         let changes = self.mobs.take_status_changes();
-        if changes.is_empty() {
-            return;
+        for (mob, effect, on) in changes {
+            self.put_mob_effect(mob, &effect, on);
         }
+    }
+
+    /// Puts status effect `effect` on mob `mob` (`on`), as its own, or ends it.
+    pub(super) fn put_mob_effect(&mut self, mob: u64, effect: &str, on: bool) {
         let now_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         let rules = &content.status_effects;
-        for (mob, effect, on) in changes {
-            let Some(rule) = rules.by_id(&effect) else {
+        {
+            let Some(rule) = rules.by_id(effect) else {
                 tracing::debug!(mob, effect, "tree status effect without a row");
-                continue;
+                return;
             };
             if on {
                 self.mob_effects.entry(mob).or_default().add(
@@ -1738,6 +2153,7 @@ impl SimWorld {
         let rules = &content.status_effects;
         let mut due: Vec<(Entity, u64, Vec<VitalsTick>)> = Vec::new();
         let projects = self.territories.dominion().projects();
+        let base_health = self.combat.data.player_base_health();
         let mut query = self.world.query::<(Entity, &mut Player, &Vitals)>();
         for (entity, mut player, vitals) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
@@ -1760,10 +2176,49 @@ impl SimWorld {
             player
                 .status_effects
                 .set_perk_effects(rules, perks, number, server_ms);
+            // The perk's row only says what takes the effect away (a potion, 13 s), not what
+            // gives it: without it the perk's lifesteal healed nothing (measured 2026-12-27).
+            let steals = player.gear.as_ref().is_some_and(|gear| {
+                gear.worn_perks()
+                    .iter()
+                    .any(|(perk, _)| content.perk_effects.turns_on(perk, POTIONLESS_LIFESTEAL))
+            });
+            player.status_effects.hold_potionless_lifesteal(
+                rules,
+                steals && !dead,
+                number,
+                server_ms,
+            );
+            let steady = player.gear.as_ref().is_some_and(|gear| {
+                gear.worn_perks()
+                    .iter()
+                    .any(|(perk, _)| content.perk_effects.turns_on(perk, SURE_FOOTED))
+            });
+            if player.stamina.is_exhausted() {
+                player.status_effects.exhausted_ms = Some(server_ms);
+            }
+            let rested = player
+                .status_effects
+                .exhausted_ms
+                .is_none_or(|at| server_ms.saturating_sub(at) >= SURE_FOOTED_REST_MS);
+            player.status_effects.hold_while(
+                rules,
+                SURE_FOOTED_EFFECT,
+                steady && rested && !dead,
+                number,
+                server_ms,
+            );
+            let standing = standing_stats(player, &content);
+            player.status_effects.standing = standing;
             let buffs = claim_of(&player.territories, &content.charting)
                 .map(|territory| projects.running_buffs(territory, unix_ns(server_ms)));
             player.status_effects.set_territory_effects(buffs);
             let max_health = f64::from(vitals.health.max());
+            player.status_effects.base_health = f64::from(nw_sim_core::player_max_health(
+                base_health,
+                content.progression.level_of(player.experience),
+                0,
+            ));
             let ticks = player.status_effects.tick(rules, server_ms, max_health);
             if !ticks.is_empty() {
                 due.push((entity, player.number, ticks));
@@ -1781,6 +2236,7 @@ impl SimWorld {
             }
         }
         self.run_applied_passives(now_ms);
+        self.tick_held_passives(now_ms);
         self.tick_mob_effects(now_ms);
         self.refresh_carry_bonuses();
     }
@@ -1802,13 +2258,40 @@ impl SimWorld {
         let Some(connection) = self.world.get_mut::<Player>(entity).map(|mut player| {
             // Stamina values of a few dozen.
             player.stamina.gain(tick.stamina as f32);
+            // Mana points of a few dozen.
+            player.abilities.mana.add(tick.mana as f32);
             player.connection.clone()
         }) else {
             return;
         };
         // Health values of a few thousand.
-        let amount = tick.health.abs().round() as u32;
+        let mut amount = tick.health.abs().round() as u32;
+        if tick.health < 0.0 {
+            amount = self.party_scaled(number, tick.source, amount);
+        }
+        if tick.health < 0.0 && amount > 0 {
+            amount = self.above_floor(entity, amount);
+        }
         let god = self.is_god(entity);
+        // A tick of the whole health (the pits of the expeditions, `Dungeon_FallToDeath`) kills
+        // for good, also a player at death's door: nobody can revive it down there.
+        let downed = |world: &SimWorld| {
+            world
+                .world
+                .get::<Vitals>(entity)
+                .filter(|vitals| vitals.downed())
+                .and_then(|vitals| vitals.deaths_door_since_ms)
+        };
+        let whole = !god
+            && tick.health < 0.0
+            && self
+                .world
+                .get::<Vitals>(entity)
+                .is_some_and(|vitals| -tick.health >= f64::from(vitals.health.max()));
+        if whole && let Some(since) = downed(self) {
+            self.end_deaths_door(entity, (number, tick.source), since, now_ms);
+            return;
+        }
         // The max health after a damage that does not kill; `None` for a kill.
         let survived = {
             let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
@@ -1821,6 +2304,7 @@ impl SimWorld {
                 let before = vitals.health.current();
                 let healed = vitals.health.heal(amount).saturating_sub(before);
                 self.outpost_rush_healed(tick.source, number, healed);
+                self.world_boss_heal(tick.source, number, healed);
                 self.healed_passives((tick.source, number), healed, now_ms);
                 return;
             }
@@ -1835,8 +2319,12 @@ impl SimWorld {
         };
         let Some(max_health) = survived else {
             self.apply_hit(number, tick.source, amount, 0, now_ms);
+            if whole && let Some(since) = downed(self) {
+                self.end_deaths_door(entity, (number, tick.source), since, now_ms);
+            }
             return;
         };
+        self.world_boss_hurt(number, tick.source, amount, max_health);
         // Health of a few thousand: f32 holds it.
         let max_health = max_health as f32;
         let item = DamageItem {
@@ -1890,6 +2378,7 @@ impl SimWorld {
                 }
                 continue;
             }
+            let amount = self.party_scaled(mob, tick.source, amount);
             let outcome = self.apply_hit(mob, tick.source, amount, 0, now_ms);
             let killed = matches!(outcome, Some(AttackOutcome::Killed { .. }));
             let Some(attacker) = self.player_by_number(tick.source) else {
@@ -1922,6 +2411,35 @@ impl SimWorld {
     }
 }
 
+/// What the abilities of `player` change all the time, each times the potency of its worn perk.
+fn standing_stats(player: &Player, content: &PlayerContent) -> StandingStats {
+    let gear = player.gear.as_ref();
+    let worn = gear.map_or_else(Vec::new, Gear::worn_perks);
+    let held = held_abilities(
+        (
+            &player.masteries,
+            gear,
+            &player.attributes,
+            &player.status_effects,
+        ),
+        content,
+    );
+    let mut standing = content.attribute_bonuses.standing_of(
+        held,
+        player.status_effects.equip_load().map(equip_load_name),
+        |ability| perk_potency(&content.perk_effects, &worn, ability),
+    );
+    standing.max_stamina = content
+        .perk_effects
+        .stamina_of(worn.iter().map(|(perk, _)| *perk));
+    standing.by_type = content.perk_effects.type_stats_of(worn.iter().copied());
+    let body = content.perk_effects.body_of(worn.iter().copied());
+    standing.max_health += body.max_health;
+    standing.stamina_rate = body.stamina_rate;
+    standing.mana_rate = body.mana_rate;
+    standing
+}
+
 /// The effects of the worn `perks` (perk id, its item's gear score) under `perk_effects`, by
 /// effect: one entry per effect, its potency the sum over the perks that hold it (Inferred: two
 /// worn items with one perk hold it once, twice as strong).
@@ -1931,25 +2449,139 @@ fn perk_effects(
     perks: &[(&str, u32)],
 ) -> Vec<(u32, f64)> {
     let mut held: Vec<(u32, f64)> = Vec::new();
+    let mut copies: HashMap<String, u32> = HashMap::new();
     for (perk, gear_score) in perks {
-        let Some(effect) = perk_effects.of(perk) else {
-            continue;
-        };
-        let Some(rule) = rules.by_id(&effect.status_effect) else {
-            continue;
-        };
-        let potency = effect.potency(*gear_score);
-        match held.iter_mut().find(|(crc, _)| *crc == rule.crc) {
-            Some((_, sum)) => *sum += potency,
-            None => held.push((rule.crc, potency)),
+        if let Some(limit) = perk_effects.copies_of(perk) {
+            let worn = copies.entry(perk.to_lowercase()).or_default();
+            *worn += 1;
+            if *worn > limit {
+                continue;
+            }
+        }
+        for effect in perk_effects.all_of(perk) {
+            let Some(rule) = rules.by_id(&effect.status_effect) else {
+                continue;
+            };
+            let potency = effect.potency(*gear_score);
+            match held.iter_mut().find(|(crc, _)| *crc == rule.crc) {
+                Some((_, sum)) => *sum += potency,
+                None => held.push((rule.crc, potency)),
+            }
         }
     }
     held.sort_by_key(|(crc, _)| *crc);
     held
 }
 
+/// The ability of `PerkID_Fixed_Amulet_SlowPotencyRed`, whose row is empty: its text promises
+/// "Potency of slows on you are reduced by 30% as long as you have not been exhausted within the
+/// last 10s".
+const SURE_FOOTED: &str = "Ability_Perk_Amulet_SlowPotencyRed";
+/// The game's own effect of it (`EffectPotencyMods` `Slow=-0.3`).
+const SURE_FOOTED_EFFECT: &str = "Status_ItemPerk_Raid_Perk_Amulet_SlowPotencyReduction";
+const SURE_FOOTED_REST_MS: u64 = 10_000;
+
+/// The ability of `PerkID_Fixed_Armor_LifestealNoConsumable` that heals by a share of a hit; it
+/// works only while its holder holds [`POTIONLESS_LIFESTEAL_EFFECT`].
+const POTIONLESS_LIFESTEAL: &str = "Ability_Perk_Armor_LifestealNoConsumable_DmgPctToHealth";
+/// Its effect ("Anointed").
+const POTIONLESS_LIFESTEAL_EFFECT: &str = "Status_ItemPerk_Armor_LifestealNoConsumable_HealMod";
+/// What a potion gives its holder for 13 s: it ends the effect.
+const POTIONLESS_LIFESTEAL_TIMER: &str = "Status_ItemPerk_Armor_LifestealNoConsumable_Timer";
+
 #[cfg(test)]
 mod tests {
+    /// The "Drain" charm's lifesteal costs 10 mana a use: its effect has `BaseDuration` 0 and
+    /// `TickRate` 1, and took 10 mana a second for ever (player video 2026-12-27).
+    #[test]
+    fn an_effect_of_duration_zero_changes_its_values_once_a_use() {
+        const COST: &str = "Status_Perk_Artifact_Set2_LightChest_ManaLoss";
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![EffectSourceRow {
+                base_duration_s: Some(0.0),
+                duration_max_s: Some(1.0),
+                tick_s: Some(1.0),
+                mana: Some(-10.0),
+                ..row(COST)
+            }],
+            ..StatusEffectSource::default()
+        });
+        let cost = rules.by_id(COST).expect("rule").crc;
+        let mut effects = StatusEffects::default();
+        let paid = |effects: &mut StatusEffects, now_ms: u64| {
+            let ticks = effects.tick(&rules, now_ms, 1_000.0);
+            ticks.iter().map(|tick| tick.mana).sum::<f64>()
+        };
+        for use_ms in [START_MS, START_MS + 500] {
+            assert!(effects.add(&rules, cost, Application::plain(PLAYER), use_ms));
+            assert!(
+                (paid(&mut effects, use_ms + 30) + 10.0).abs() < 1e-9,
+                "one use"
+            );
+            assert!(!effects.holds(cost));
+        }
+        assert!(
+            paid(&mut effects, START_MS + 60_000).abs() < 1e-9,
+            "nothing after it"
+        );
+    }
+
+    #[test]
+    fn a_shown_timer_ends_at_its_time_and_a_new_one_replaces_it() {
+        const TIMER: &str = "TSE_LowPrio_Timer";
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![row(TIMER)],
+            ..StatusEffectSource::default()
+        });
+        let timer = rules.by_id(TIMER).expect("rule").crc;
+        let mut effects = StatusEffects::default();
+        effects.show_timer(&rules, TIMER, Some(120_000), PLAYER, START_MS);
+        effects.show_timer(&rules, TIMER, Some(75_000), PLAYER, START_MS);
+        effects.tick(&rules, START_MS + 74_000, 1_000.0);
+        assert!(effects.holds(timer));
+        effects.tick(&rules, START_MS + 75_000, 1_000.0);
+        assert!(!effects.holds(timer));
+        effects.show_timer(&rules, TIMER, Some(75_000), PLAYER, START_MS);
+        effects.show_timer(&rules, TIMER, None, PLAYER, START_MS);
+        assert!(!effects.holds(timer));
+    }
+
+    #[test]
+    fn the_potionless_lifesteal_is_held_unless_a_potion_s_timer_runs() {
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                row(POTIONLESS_LIFESTEAL_EFFECT),
+                EffectSourceRow {
+                    base_duration_s: Some(13.0),
+                    remove_effects: Some(POTIONLESS_LIFESTEAL_EFFECT.to_owned()),
+                    ..row(POTIONLESS_LIFESTEAL_TIMER)
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let effect = rules.by_id(POTIONLESS_LIFESTEAL_EFFECT).expect("rule").crc;
+        let mut effects = StatusEffects::default();
+        let hold = |effects: &mut StatusEffects, on: bool, at: u64| {
+            effects.tick(&rules, at, 1_000.0);
+            effects.hold_potionless_lifesteal(&rules, on, PLAYER, at);
+            effects.holds(effect)
+        };
+        assert!(hold(&mut effects, true, START_MS));
+        assert!(effects.add_by_id(&rules, POTIONLESS_LIFESTEAL_TIMER, 1.0, PLAYER, START_MS));
+        assert!(
+            !hold(&mut effects, true, START_MS + 12_900),
+            "a potion was used"
+        );
+        assert!(
+            hold(&mut effects, true, START_MS + 13_100),
+            "back after 13 s"
+        );
+        assert!(
+            !hold(&mut effects, false, START_MS + 13_200),
+            "the perk is off"
+        );
+    }
+
     use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
 
     use super::*;
@@ -2084,6 +2716,7 @@ mod tests {
             source: SOURCE,
             health: BURN,
             stamina: 0.0,
+            mana: 0.0,
             damage_type: None,
         };
         let full = health(&world);
@@ -2183,6 +2816,7 @@ mod tests {
             source: SOURCE,
             health: BURN,
             stamina: 0.0,
+            mana: 0.0,
             damage_type: None,
         };
         world.player_vitals_tick(entity, TARGET, burn, NOW);
@@ -2451,6 +3085,47 @@ mod tests {
     /// A mob's stagger: its tracker holds the regen (`StaminaRate` -100); taken off by the
     /// stagger's end, it ends into the stagger resist, whose equip ability's
     /// `StaggerDamageReduction` (0.5) and `StaminaRate` (5) the tree reads. An effect it does
+    /// `Ability_Perk_Ring_DurBleed` (0.1257 longer bleeds on the target) and an armor perk
+    /// (-0.1178 on itself): the shares add to the base duration; a holder's own effect takes an
+    /// ability that names both sides once.
+    #[test]
+    fn the_abilities_of_both_sides_change_a_duration() {
+        const LONGER: f64 = 0.2;
+        const SHORTER: f64 = -0.1;
+        let rules = rules();
+        let bleed = || EffectMatch::Ids(vec![BLEED.to_owned()]);
+        let end = |held: &mut StatusEffects| {
+            assert!(held.add_by_id(&rules, BLEED, 1.0, PLAYER, START_MS));
+            held.ends_ms(crc(&rules, BLEED)).expect("end") - START_MS
+        };
+        let plain = end(&mut StatusEffects::default());
+        let share = |share: f64| (plain as f64 * (1.0 + share)).round() as u64;
+        let applier = Arc::new(DurationMods {
+            own: Vec::new(),
+            given: vec![(bleed(), LONGER)],
+        });
+        let mut target = StatusEffects {
+            duration_mods: Arc::new(DurationMods {
+                own: vec![(bleed(), SHORTER, false)],
+                given: Vec::new(),
+            }),
+            ..StatusEffects::default()
+        };
+        assert_eq!(end(&mut target.clone()), share(SHORTER), "by no player");
+        target.applied_by(Some(applier));
+        assert_eq!(end(&mut target), share(LONGER + SHORTER));
+        let both = Arc::new(DurationMods {
+            own: vec![(bleed(), LONGER, true)],
+            given: vec![(bleed(), LONGER)],
+        });
+        let mut itself = StatusEffects {
+            duration_mods: Arc::clone(&both),
+            ..StatusEffects::default()
+        };
+        itself.applied_by(Some(both));
+        assert_eq!(end(&mut itself), share(LONGER), "once");
+    }
+
     /// not hold ends into nothing.
     #[test]
     fn a_staggered_mobs_tracker_ends_into_the_stagger_resist() {
@@ -2492,6 +3167,38 @@ mod tests {
         assert_eq!(after.effects, [RESIST]);
         assert!((after.stamina_rate - 5.0).abs() < f32::EPSILON);
         assert!((after.stagger_reduction - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn coatings_and_wards_count_against_their_family_only() {
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    family_damage: Some("Ancient=.13".to_owned()),
+                    ..row("CoatingAncientT4")
+                },
+                EffectSourceRow {
+                    family_absorption: Some("Beast=.10, Lost=.05".to_owned()),
+                    ..row("PotionFamilyWardBeastT4")
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let mut effects = StatusEffects::default();
+        effects.add_by_id(&rules, "CoatingAncientT4", 1.0, 1, 0);
+        effects.add_by_id(&rules, "PotionFamilyWardBeastT4", 1.0, 1, 0);
+        let against = |families: &[&str]| {
+            let families: Vec<String> = families.iter().map(|name| (*name).to_owned()).collect();
+            effects.family_shares(&rules, &families)
+        };
+        let close = |(a, b): (f64, f64), (c, d): (f64, f64)| {
+            assert!((a - c).abs() < 1e-9 && (b - d).abs() < 1e-9, "{a} {b}");
+        };
+        close(against(&["Hostile", "ancient"]), (0.13, 0.0));
+        close(against(&["Beast", "Predator"]), (0.0, 0.10));
+        close(against(&["Lost"]), (0.0, 0.05));
+        close(against(&["Corrupted"]), (0.0, 0.0));
+        close(against(&[]), (0.0, 0.0));
     }
 
     #[test]
@@ -2926,6 +3633,7 @@ mod tests {
                 source: MOB,
                 health: expected,
                 stamina: 0.0,
+                mana: 0.0,
                 damage_type: Some(1),
             }],
             "no DelayInitialTick: the first change at the application"
@@ -3300,5 +4008,60 @@ mod tests {
                 .any(|message| matches!(message, ServerMessage::OnHealed(_))),
             "no heal number"
         );
+    }
+
+    /// `FoodManaT5` (`ManaRate` 0.3), `Status_Passive_Foc_300` (`Mana` 8 each second),
+    /// `IceMagic_EmpoweredFrost` (`Mana` 6, no `TickRate`) and `Hatchet_Ult_GainHP`
+    /// (`HealthModifierBasePercent` 0.5).
+    #[test]
+    fn effects_give_mana_and_a_share_of_the_base_health() {
+        const RATE: &str = "Test_Rate";
+        const POINTS: &str = "Test_Points";
+        const ONCE: &str = "Test_Once";
+        const GAIN: &str = "Test_Gain";
+        const BASE_HEALTH: f64 = 1_000.0;
+        let row = |id: &str| EffectSourceRow {
+            status_id: id.to_owned(),
+            base_duration_s: Some(10.0),
+            ..EffectSourceRow::default()
+        };
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    mana_rate: Some(0.3),
+                    ..row(RATE)
+                },
+                EffectSourceRow {
+                    mana: Some(8.0),
+                    tick_s: Some(1.0),
+                    ..row(POINTS)
+                },
+                EffectSourceRow {
+                    mana: Some(6.0),
+                    ..row(ONCE)
+                },
+                EffectSourceRow {
+                    base_health_share: Some(0.5),
+                    tick_s: Some(20.0),
+                    ..row(GAIN)
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let mut held = StatusEffects {
+            base_health: BASE_HEALTH,
+            ..StatusEffects::default()
+        };
+        for id in [RATE, POINTS, ONCE, GAIN] {
+            assert!(held.add_by_id(&rules, id, 1.0, PLAYER, START_MS), "{id}");
+        }
+        assert!((held.mana_rate(&rules) - 0.3).abs() < 1e-9);
+        let given = |held: &StatusEffects, id: &str| held.mana_at_once(&rules, lowercase_crc32(id));
+        assert!((given(&held, ONCE) - 6.0).abs() < 1e-9);
+        assert!(given(&held, POINTS).abs() < 1e-9, "at its changes");
+        let ticks = held.tick(&rules, START_MS + 1_000, MAX_HEALTH);
+        let sum = |of: fn(&VitalsTick) -> f64| ticks.iter().map(of).sum::<f64>();
+        assert!((sum(|tick| tick.mana) - 16.0).abs() < 1e-9, "at 0 and 1 s");
+        assert!((sum(|tick| tick.health) - BASE_HEALTH * 0.5).abs() < 1e-9);
     }
 }

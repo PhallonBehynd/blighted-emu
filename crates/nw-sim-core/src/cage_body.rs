@@ -55,6 +55,13 @@ const MOUNT_STAMINA_TEST: &str = "IfMountStamina";
 /// same id as the mount data's `MountType` (compared here by the CRC of the lowercase name).
 const MOUNT_TYPE_TEST: &str = "IfMountType";
 const MOUNT_TYPE_ATTRIBUTE: &str = "MountTypeId";
+/// `CanUseItemInSlot SlotToCheck CheckLootLimits` and `IfConsumableCooldownTimer
+/// SlotToCheckAlias` (always `Equal` 0): the item of a quick slot may be used, and its cooldown
+/// is over (`Mount_Use_QuickSlot_1` to 4). Both names end with the slot's number.
+const CAN_USE_ITEM_TEST: &str = "CanUseItemInSlot";
+const CONSUMABLE_COOLDOWN_TEST: &str = "IfConsumableCooldownTimer";
+const SLOT_ATTRIBUTE: &str = "SlotToCheck";
+const SLOT_ALIAS_ATTRIBUTE: &str = "SlotToCheckAlias";
 /// `IfInGroup` (`FUN_142c29980`): the group component of the character entity.
 const IN_GROUP_TEST: &str = "IfInGroup";
 /// `IfInWar CheckPvpWar CheckInvasion` (`FUN_142c299b0`): the character takes part in the war
@@ -331,13 +338,22 @@ const VELOCITY_DIRECTION_TEST: &str = "IfVelocityDirection";
 const COMPARE_TO_FACING_ATTRIBUTE: &str = "CompareToCharacterFacing";
 const ANGLE_ATTRIBUTE: &str = "Angle";
 const ANGLE_TOLERANCE_ATTRIBUTE: &str = "AngleTolerance";
-/// `IfMusicalPerformanceState StateToCheck`: musical performance state (`Unknown` when idle).
+/// `IfMusicalPerformanceState StateToCheck`: the state of the musical performance the player
+/// plays in ([`MusicFacts::state`]).
 const MUSICAL_STATE_TEST: &str = "IfMusicalPerformanceState";
 const STATE_TO_CHECK_ATTRIBUTE: &str = "StateToCheck";
 const MUSICAL_UNKNOWN_STATE: &str = "Unknown";
+/// `IfCurrentInstrument TestInstrument`: the instrument of the picked part.
+const CURRENT_INSTRUMENT_TEST: &str = "IfCurrentInstrument";
+const TEST_INSTRUMENT_ATTRIBUTE: &str = "TestInstrument";
+/// The `TestInstrument` value that holds with no part picked.
+const NO_INSTRUMENT: &str = "NUM_SLOTS";
+/// `IfMusicalPerformanceResult TestRank`: the grade of the song just played.
+const MUSICAL_RESULT_TEST: &str = "IfMusicalPerformanceResult";
+const TEST_RANK_ATTRIBUTE: &str = "TestRank";
 /// `IfFishingIsInState StateToCheck`: the newest state of the fishing machine
 /// ([`FishingFacts::state`]).
-const FISHING_STATE_TEST: &str = "IfFishingIsInState";
+pub(crate) const FISHING_STATE_TEST: &str = "IfFishingIsInState";
 /// `HasTool GatheringType`: a tool of the gathering type is in its paperdoll slot. Observed: the
 /// fishing list's `Fishing_SubState` is the only player action list test of it, always with
 /// `GatheringType="Fishing"`; another type holds for none. Inferred from the test's name and its
@@ -445,6 +461,32 @@ pub struct BodyFacts {
     pub interaction_request: Option<u8>,
     /// Its fishing.
     pub fishing: FishingFacts,
+    /// Its musical performance.
+    pub music: MusicFacts,
+}
+
+/// The facts of a player's musical performance for its music tests. Bug before: the state was
+/// always `Unknown`, which ends the game's `MusicalPerformance` action, so the client left each
+/// performance it made and nothing could be picked (player report 2026-12-26, the flute of
+/// `04A_Side05_02_PlayForTown`; the same fault as the fishing states of 2026-12-24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MusicFacts {
+    /// The state's name in the client enum `MusicalPerformanceState`; `Unknown` in none.
+    pub state: &'static str,
+    /// The instrument slot row of the picked part (`instrument-flute-slot`); `NUM_SLOTS` without.
+    pub instrument: &'static str,
+    /// The grade's name of the song just played; empty without one.
+    pub rank: &'static str,
+}
+
+impl Default for MusicFacts {
+    fn default() -> Self {
+        Self {
+            state: MUSICAL_UNKNOWN_STATE,
+            instrument: NO_INSTRUMENT,
+            rank: "",
+        }
+    }
 }
 
 /// The fishing facts of a player for its fishing tests.
@@ -454,6 +496,27 @@ pub struct FishingFacts {
     pub state: FishingState,
     /// A fishing pole is in its fishing slot (`HasTool GatheringType="Fishing"`).
     pub pole: bool,
+}
+
+impl FishingFacts {
+    /// Whether `IfFishingIsInState` holds for the state named `state`: the newest one, and
+    /// `CastHitWater` as long as the bobber lies in the water. The server enters `CastHitWater`
+    /// and `FishingStarted` together (Observed: retail's landing list held both, sequences 4 and
+    /// 5), no list names `FishingStarted`, and `Fishing_Cast_Release` asks for `CastHitWater`
+    /// only from 1,667 ms on, when most bobbers have landed (Inferred: the test holds through
+    /// the wait). Live 2026-12-24 18:44:31 UTC: with the newest state alone the cast's release
+    /// played on through the bite, the reel and the catch, the client lost its fishing action,
+    /// and each click of the reel swung the player's sword.
+    fn is_in(self, state: &str) -> bool {
+        let landed = matches!(
+            self.state,
+            FishingState::FishingStarted
+                | FishingState::FishNibbleWindowOpen
+                | FishingState::FishBiteWindowOpen
+        );
+        state.eq_ignore_ascii_case(self.state.name())
+            || (landed && state.eq_ignore_ascii_case(FishingState::CastHitWater.name()))
+    }
 }
 
 impl Default for FishingFacts {
@@ -492,6 +555,23 @@ impl ControllerFits {
             crouch,
             prone,
             mount,
+        }
+    }
+
+    /// These fits for a body that has the size `now`: that size and every lower one fit, for the
+    /// body stands there with it. Player report 2026-12-24 (one herb asked for 7 times in 8 s,
+    /// two tries at a tree): a solid of the level reached 0.22 to 0.29 m into the standing body,
+    /// the server found room for no size, not even prone, started no `Gather`, and the client
+    /// ended it. The client's own controller stood there, so the level's solid was wrong, not
+    /// its place.
+    #[must_use]
+    pub fn with_body(self, now: CapsuleShape) -> Self {
+        let has = |shape: CapsuleShape| shape.height_m() <= now.height_m();
+        Self {
+            default: self.default || has(CapsuleShape::Default),
+            crouch: self.crouch || has(CapsuleShape::Crouch),
+            prone: self.prone || has(CapsuleShape::Prone),
+            mount: self.mount || has(CapsuleShape::Mount),
         }
     }
 
@@ -569,6 +649,10 @@ pub struct MountFacts {
     pub stamina: f64,
     /// The CRC of the lowercase type name of the ridden mount (`MountType`).
     pub type_crc: Option<u32>,
+    /// Which quick slots (1 to 4) hold a mount food the rider may use now: under its daily
+    /// limit, with its cooldown over. All false on foot, where the server plays an item's use by
+    /// its stance.
+    pub food_ready: [bool; 4],
 }
 
 /// What a player belongs to for the group, war, arena and game mode tests.
@@ -691,10 +775,16 @@ impl BodyFacts {
             SPELL_SPAWN_STATE_TEST => self.spell_spawn.holds(test),
             MUSICAL_STATE_TEST => test
                 .attribute(STATE_TO_CHECK_ATTRIBUTE)
-                .is_some_and(|state| state.eq_ignore_ascii_case(MUSICAL_UNKNOWN_STATE)),
+                .is_some_and(|state| state.eq_ignore_ascii_case(self.music.state)),
+            CURRENT_INSTRUMENT_TEST => test
+                .attribute(TEST_INSTRUMENT_ATTRIBUTE)
+                .is_some_and(|row| row.eq_ignore_ascii_case(self.music.instrument)),
+            MUSICAL_RESULT_TEST => test
+                .attribute(TEST_RANK_ATTRIBUTE)
+                .is_some_and(|rank| rank.eq_ignore_ascii_case(self.music.rank)),
             FISHING_STATE_TEST => test
                 .attribute(STATE_TO_CHECK_ATTRIBUTE)
-                .is_some_and(|state| state.eq_ignore_ascii_case(self.fishing.state.name())),
+                .is_some_and(|state| self.fishing.is_in(state)),
             HAS_TOOL_TEST => {
                 self.fishing.pole
                     && test
@@ -782,8 +872,26 @@ impl MountFacts {
                 test.attribute(MOUNT_TYPE_ATTRIBUTE)
                     .is_some_and(|name| lowercase_crc32(name) == own)
             }),
+            CAN_USE_ITEM_TEST => self.food_ready_in(test, SLOT_ATTRIBUTE),
+            CONSUMABLE_COOLDOWN_TEST => self.food_ready_in(test, SLOT_ALIAS_ATTRIBUTE),
             _ => return None,
         })
+    }
+
+    /// Whether the quick slot that the test's attribute `key` names holds a mount food to use.
+    fn food_ready_in(&self, test: &EngineTest, key: &str) -> bool {
+        test.attribute(key).is_some_and(|slot| self.food_in(slot))
+    }
+
+    /// Whether quick slot `slot` (`QUICK_SLOT_1` or `quickslot-1`, any case) holds a mount food
+    /// the rider may use now; false for another slot (`MAIN_HAND_OPTION_1`).
+    #[must_use]
+    pub fn food_in(&self, slot: &str) -> bool {
+        let name = slot.trim().to_ascii_lowercase().replace(['_', '-'], "");
+        name.strip_prefix("quickslot")
+            .and_then(|number| number.parse::<usize>().ok())
+            .and_then(|number| self.food_ready.get(number.checked_sub(1)?))
+            .is_some_and(|ready| *ready)
     }
 }
 
@@ -1556,6 +1664,20 @@ mod tests {
         assert_eq!(value("ExitDungeon"), Some(EXIT_DUNGEON_KIND));
         assert_eq!(value("PlayCinematicVideo"), Some(PLAY_CINEMATIC_VIDEO_KIND));
         assert_eq!(value("INVALID"), None, "0 is no request");
+    }
+
+    /// The herb of 2026-12-24 17:06:46 UTC: no size fitted by the level's solids.
+    #[test]
+    fn a_body_has_room_for_its_own_size_and_every_lower_one() {
+        let none = ControllerFits::default();
+        let standing = none.with_body(CapsuleShape::Default);
+        assert!(standing.default && standing.crouch && standing.prone && !standing.mount);
+        let crouched = none.with_body(CapsuleShape::Crouch);
+        assert!(!crouched.default && crouched.crouch && crouched.prone && !crouched.mount);
+        let prone = none.with_body(CapsuleShape::Prone);
+        assert!(!prone.default && !prone.crouch && prone.prone && !prone.mount);
+        let riding = none.with_body(CapsuleShape::Mount);
+        assert!(riding.default && riding.crouch && riding.prone && riding.mount);
     }
 
     /// Open ground with no solid over it holds every capsule size.

@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_ShieldWall"
+base = "PerkCharm_EnergizedPotencyInc"
+socket_type = "Defense"
+perk_bucket = "ACB_ShieldWall"

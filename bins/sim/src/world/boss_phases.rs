@@ -48,7 +48,8 @@ use crate::mobs::Invulnerable;
 
 /// The phase key of a boss's intro phases (`m_blackboardPhaseKey`).
 const INTRO_PHASE_KEY: &str = "Intro_Phase";
-/// The phase keys a boss's tree reads.
+/// The phase keys every boss's tree may read; a boss's own entries name the others
+/// ([`keys_of`]).
 const PHASE_KEYS: [&str; 2] = [INTRO_PHASE_KEY, BOSS_PHASE_KEY];
 /// A health share in percent.
 const PERCENT: f64 = 100.0;
@@ -83,6 +84,17 @@ fn phase_of(phases: &[BossPhaseConfig], share: f64, waves_ended: &[bool]) -> u32
             .count()
     };
     u32::try_from(ended).unwrap_or(u32::MAX)
+}
+
+/// The phase keys of a boss of entries `phases`: the two common ones and those its entries name.
+/// Bug before: the common ones alone were set. Isabella of the Dynasty Shipyard changes her stage
+/// by `Stage2Transition_Phase` and `Stage3Transition_Phase`: she fought to her death in her first
+/// stage, her tigers never came and the way on stayed shut (live 2026-12-27 17:08-17:22 UTC).
+fn keys_of(phases: &[BossPhaseConfig]) -> BTreeSet<&str> {
+    PHASE_KEYS
+        .into_iter()
+        .chain(phases.iter().map(|entry| entry.key.as_str()))
+        .collect()
 }
 
 /// How many phases of key `key` ended before phase `phase` of entries `phases` (module text).
@@ -170,7 +182,7 @@ impl SimWorld {
     /// Sets the phase keys of boss `mob`'s tree ([`PHASE_KEYS`]) for phase `phase` of entries
     /// `phases`, each when it changed: a changed fact runs the tree at once.
     fn set_phase_facts(&mut self, mob: u64, phases: &[BossPhaseConfig], phase: u32) {
-        for name in PHASE_KEYS {
+        for name in keys_of(phases) {
             let Some(key) = self.mobs.ai().data().key(name) else {
                 continue;
             };
@@ -257,6 +269,31 @@ mod tests {
             entry(BOSS_PHASE_KEY, BossPhaseEnd::WaveEnded(wave_6)),
             entry(BOSS_PHASE_KEY, BossPhaseEnd::HealthBelow(DEATH_PERCENT)),
         ]
+    }
+
+    /// Isabella of the Dynasty Shipyard: her tree reads each stage's own key, as a count.
+    #[test]
+    fn a_boss_s_own_phase_keys_count_too() {
+        const STAGE_2: &str = "Stage2Transition_Phase";
+        const STAGE_3: &str = "Stage3Transition_Phase";
+        let keys = [
+            INTRO_PHASE_KEY,
+            INTRO_PHASE_KEY,
+            STAGE_2,
+            STAGE_2,
+            STAGE_3,
+            STAGE_3,
+        ];
+        let phases: Vec<BossPhaseConfig> = (0..)
+            .zip(keys)
+            .map(|(wave, key)| entry(key, BossPhaseEnd::WaveEnded(wave)))
+            .collect();
+        let known: Vec<&str> = keys_of(&phases).into_iter().collect();
+        assert_eq!(known, [BOSS_PHASE_KEY, INTRO_PHASE_KEY, STAGE_2, STAGE_3]);
+        let phase = phase_of(&phases, 0.6, &[true, true, true]);
+        assert_eq!(phase, 3);
+        assert_eq!(ended_of_key(&phases, phase, STAGE_2), 1);
+        assert_eq!(ended_of_key(&phases, phase, STAGE_3), 0);
     }
 
     fn target(vitals_id: &str) -> Target {

@@ -756,6 +756,11 @@ impl TrackedBody {
         self.character.dismount();
     }
 
+    /// The traversal action that moves its body now (a vault, a mantle or a step-up).
+    pub const fn traversal_now(&self) -> Option<nw_formats::mannequin_motion::Traversal> {
+        self.character.traversal_now()
+    }
+
     /// Whether it rides a mount.
     pub const fn is_mounted(&self) -> bool {
         self.character.is_mounted()

@@ -269,6 +269,10 @@ enum Command {
         /// The first bot invites the second to a duel and both fight it, in place of the arena.
         #[arg(long)]
         duel: bool,
+
+        /// As `--duel`, on a server that takes an accepted duel into the arena.
+        #[arg(long, conflicts_with = "duel")]
+        duel_arena: bool,
         /// Play with game master help after the setup (god mode, heals, teleports, items,
         /// spawned mobs): the old mode. Without it the bots play as players after their setup
         /// (`old_client_bot::gm_help`).
@@ -479,6 +483,7 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             report,
             minutes,
             duel,
+            duel_arena,
             game_master,
         } => {
             let first = own(&config)?;
@@ -499,7 +504,16 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                     game_master,
                 })
                 .collect::<Vec<_>>();
-            arena(&config, &http, &trusted, &bots, duel, &report, &ledger).await
+            arena(
+                &config,
+                &http,
+                &trusted,
+                &bots,
+                (duel, duel_arena),
+                &report,
+                &ledger,
+            )
+            .await
         }
         Command::Systems {
             check,
@@ -1207,7 +1221,7 @@ async fn expedition(
     let mode = catalog
         .by_id(game_mode)
         .ok_or_else(|| format!("no game mode {game_mode}"))?;
-    let fewest = usize::try_from(mode.min_group.max(1))?;
+    let fewest = 1; // local: the small-party scaling lets a lone player in
     let most = usize::try_from(mode.capacity)?;
     if !(fewest..=most).contains(&bots.len()) {
         return Err(format!(
@@ -1283,7 +1297,7 @@ async fn arena(
     http: &reqwest::Client,
     trusted: &DtlsClientConfig,
     bots: &[PlaySettings],
-    duel: bool,
+    (duel, duel_arena): (bool, bool),
     report_path: &std::path::Path,
     ledger: &LedgerSlot,
 ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -1325,10 +1339,10 @@ async fn arena(
     };
     let seats = ArenaBoard::seats(bots.len(), mode);
     let runs = bots.iter().zip(&seats).map(|(settings, seat)| {
-        let activity = if duel {
+        let activity = if duel || duel_arena {
             Activity {
                 kind: ActivityKind::Duel,
-                steps: Ok(duel_steps(seat)),
+                steps: Ok(duel_steps(seat, duel_arena.then_some(mode))),
             }
         } else {
             Activity::of(ActivityKind::Arena, &activity_data)
@@ -1395,7 +1409,8 @@ async fn systems(
         .into());
     }
     let content = PlayContent::load(config)?;
-    let wave_vitals = InvasionForts::load(&content.layout)?
+    let wave_vitals = InvasionForts::load(&content.layout)
+        .unwrap_or_default()
         .fort(INVASION_FIGHT_TERRITORY)
         .map(|fort| {
             let mut vitals: Vec<u32> = fort

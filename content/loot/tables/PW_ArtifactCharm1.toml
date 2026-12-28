@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_ArtifactCharm1"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "ACharm_Abyss", 2 = "ACharm_Ambush", 3 = "ACharm_BlightedEnchantment", 4 = "ACharm_Bolt", 5 = "ACharm_Charged", 6 = "ACharm_ChillingEnd", 7 = "ACharm_Combustion", 8 = "ACharm_Consume", 9 = "ACharm_Corruption", 10 = "ACharm_Curse", 11 = "ACharm_DarkenBlade", 12 = "ACharm_Defile", 13 = "ACharm_DesperateEnergy", 14 = "ACharm_Drain", 15 = "ACharm_Electrified", 16 = "ACharm_ElementalAffinity", 17 = "ACharm_Expert", 18 = "ACharm_FinisherHarmony", 19 = "ACharm_GhostlyEmbrace", 20 = "ACharm_GhoulsHarmony", 21 = "ACharm_GhoulsTouch", 22 = "ACharm_HeavyBurden", 23 = "ACharm_HellfiresFury", 24 = "ACharm_Hemorrhage", 25 = "ACharm_InnerPower", 26 = "ACharm_LavaTip", 27 = "ACharm_MagiciansBoon", 28 = "ACharm_Magnetic", 29 = "ACharm_MjolnirBlessing", 30 = "ACharm_Momentum" }

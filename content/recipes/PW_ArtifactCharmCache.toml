@@ -1,0 +1,7 @@
+schema = 1
+kind = "recipe"
+action = "add"
+id = "PW_ArtifactCharmCache"
+base = "ReekwaterUplevelReekwaterRandPerkItemCache"
+item_id = "PW_ArtifactCharmCache"
+qty1 = 10000

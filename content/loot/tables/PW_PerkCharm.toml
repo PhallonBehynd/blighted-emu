@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_PerkCharm"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "[LTID]PW_PerkCharm1", 2 = "[LTID]PW_PerkCharm2", 3 = "[LTID]PW_PerkCharm3", 4 = "[LTID]PW_PerkCharm4", 5 = "[LTID]PW_PerkCharm5" }

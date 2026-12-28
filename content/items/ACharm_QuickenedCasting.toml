@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_QuickenedCasting"
+base = "PerkCharm_CritChance"
+notes = "@place-of:FactionChisel5"
+name = "@AC_QuickenedCasting"
+description = "@AD_QuickenedCasting"
+icon_path = "lyshineui/images/icons/items/weapon/2hbowdropt2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hbowdropt2.png"
+weight = 0.0

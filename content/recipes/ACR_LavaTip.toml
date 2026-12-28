@@ -1,0 +1,12 @@
+schema = 1
+kind = "recipe"
+action = "add"
+id = "ACR_LavaTip"
+base = "OffensiveCharmRefinement_PerkCharm_HealPerDmg_High"
+first_craft_achievement_id = ""
+item_id = "ACharm_LavaTip"
+ingredient5 = "Matrix_Weapon"
+tradeskill = "Arcana"
+game_event_id = "Craft_ArcanaT5"
+recipe_level = 250
+b_known_by_default = true

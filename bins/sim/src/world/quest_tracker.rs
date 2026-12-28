@@ -65,6 +65,9 @@ pub(super) struct JournalRecord {
     pub take: Option<MissionTake>,
     /// The objective is main story (`Type` `MainStoryQuest`, the client's type 13).
     pub main_story: bool,
+    /// The objective is a town board mission (`Type` `CommunityGoal`): the client's town board
+    /// lists only the running objectives with this mark. Local fix.
+    pub community_goal: bool,
 }
 
 impl JournalRecord {
@@ -103,6 +106,11 @@ pub(super) struct QuestTracker {
     entries: Vec<Entry>,
     /// The instances of the objectives the player finished.
     completed: Vec<u64>,
+    /// The client told its pins (1458) since this journal began: a clear counts from then on.
+    pins_known: bool,
+    /// The client cleared its pins and named none since. It clears before each new list, so this
+    /// counts only at the next accept or save ([`Self::settle_pins`]).
+    pins_cleared: bool,
     /// A new accept pins its objective (2709). Off when every client flag is 0.
     auto_pin: bool,
     /// States to send, one per bundle.
@@ -117,6 +125,8 @@ impl QuestTracker {
             version: FIRST_VERSION,
             entries: Vec::new(),
             completed: Vec::new(),
+            pins_known: false,
+            pins_cleared: false,
             auto_pin: true,
             pending: VecDeque::new(),
         }
@@ -202,6 +212,7 @@ impl QuestTracker {
                         destination: take.board,
                         accept_time: take.accepted_ns,
                         origin_territory: take.territory,
+                        community_goal: entry.record.community_goal,
                         ..record
                     },
                     None => record,
@@ -274,6 +285,65 @@ impl QuestTracker {
         }
     }
 
+    /// Takes the client's pins (1458): the player's own choice of the list on the screen. The
+    /// next lists name just these as tracked, so an accept does not pin again what the player
+    /// unpinned (live 2026-12-25 23:50: from 2 pins back to 6 with one accept).
+    pub(super) fn take_pins(&mut self, pins: &[u64]) {
+        if pins.is_empty() {
+            self.pins_cleared = self.pins_known;
+            return;
+        }
+        self.pins_known = true;
+        self.pins_cleared = false;
+        for entry in &mut self.entries {
+            entry.tracked = pins.contains(&entry.instance);
+        }
+    }
+
+    /// A clear with no list after it: the player unpinned the last one.
+    fn settle_pins(&mut self) {
+        if std::mem::take(&mut self.pins_cleared) {
+            for entry in &mut self.entries {
+                entry.tracked = false;
+            }
+        }
+    }
+
+    /// Whether the player's list shows objective `objective` (its id), for a save; `None` for
+    /// one not in the journal.
+    pub(super) fn shows(&self, objective: &str) -> Option<bool> {
+        let crc = lowercase_crc32(objective);
+        let entry = self.entries.iter().find(|entry| entry.key == crc)?;
+        Some(entry.tracked && !self.pins_cleared)
+    }
+
+    /// The missions `objectives` (their ids) name the board `board` of territory `territory`:
+    /// the client offers their turn-in there. Whether a record changed.
+    pub(super) fn turn_in_at(
+        &mut self,
+        objectives: &[String],
+        board: [u8; nw_bus::MISSION_BOARD_ID_LEN],
+        territory: u16,
+    ) -> bool {
+        let keys: Vec<u32> = objectives.iter().map(|id| lowercase_crc32(id)).collect();
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if let Some(take) = &mut entry.record.take
+                && keys.contains(&entry.key)
+                && (take.board, take.territory) != (board, territory)
+            {
+                (take.board, take.territory) = (board, territory);
+                changed = true;
+            }
+        }
+        if changed {
+            self.version += 1;
+            let state = self.running_state();
+            self.pending.push_back(state);
+        }
+        changed
+    }
+
     /// Keeps the client's auto-pin choice (2709) for the next accept.
     pub(super) fn set_auto_pin(&mut self, on: bool) {
         self.auto_pin = on;
@@ -286,13 +356,14 @@ impl QuestTracker {
     }
 
     /// Objective `objective` (its id), with record `record`, goes on from another sim or a save
-    /// with the task list `tasks`, tracked when the client's pin rule lets it ([`Self::pin`]);
-    /// the first own card sends it.
+    /// with the task list `tasks`, tracked as the player left it (`pinned`), else when the
+    /// client's pin rule lets it ([`Self::pin`]); the first own card sends it.
     pub(super) fn resume(
         &mut self,
         objective: &str,
         record: JournalRecord,
         tasks: Vec<TaskProgress>,
+        pinned: Option<bool>,
     ) {
         if self.has(objective) {
             return;
@@ -304,7 +375,9 @@ impl QuestTracker {
             tasks,
             tracked: false,
         });
-        self.pin(self.entries.len() - 1);
+        if pinned != Some(false) {
+            self.pin(self.entries.len() - 1);
+        }
     }
 
     /// The player accepted objective `objective` (its id), whose task list is `tasks`: the client
@@ -319,6 +392,7 @@ impl QuestTracker {
         record: JournalRecord,
         tasks: Vec<TaskProgress>,
     ) {
+        self.settle_pins();
         let crc = lowercase_crc32(objective);
         let instance = instance_of(objective, self.player);
         self.completed.retain(|done| *done != instance);
@@ -477,17 +551,35 @@ mod tests {
     }
 
     #[test]
+    fn a_town_board_mission_is_marked_as_a_community_goal() {
+        for community_goal in [true, false] {
+            let mut tracker = QuestTracker::new(PLAYER);
+            let record = JournalRecord {
+                take: Some(MissionTake {
+                    board: [1; nw_bus::MISSION_BOARD_ID_LEN],
+                    accepted_ns: 1,
+                    territory: 14,
+                }),
+                community_goal,
+                ..JournalRecord::of("town_mission")
+            };
+            tracker.resume("town_mission", record, vec![task(0, 0, false)], None);
+            assert_eq!(tracker.records()[0].community_goal, community_goal);
+        }
+    }
+
+    #[test]
     fn nine_and_more_resumed_quests_track_at_most_eight_and_keep_the_main_story() {
         const SIDE_QUESTS: usize = 7;
         const MAIN_STORY: usize = 3;
         let mut tracker = QuestTracker::new(PLAYER);
         for number in 0..SIDE_QUESTS {
             let id = side_quest(number);
-            tracker.resume(&id, JournalRecord::of(&id), vec![task(0, 0, false)]);
+            tracker.resume(&id, JournalRecord::of(&id), vec![task(0, 0, false)], None);
         }
         for number in 0..MAIN_STORY {
             let id = main_story(number);
-            tracker.resume(&id, story_record(&id), vec![task(0, 0, false)]);
+            tracker.resume(&id, story_record(&id), vec![task(0, 0, false)], None);
         }
         let tracked = tracker.first_state().tracked.expect("tracked").elements;
         assert_eq!(tracked.len(), MAX_TRACKED);
@@ -513,6 +605,66 @@ mod tests {
     }
 
     #[test]
+    fn an_accept_and_a_new_login_keep_what_the_player_unpinned() {
+        let quests: Vec<String> = (0..4).map(side_quest).collect();
+        let tracked = |tracker: &QuestTracker| match tracker.first_state().tracked {
+            Some(list) => list.elements,
+            None => Vec::new(),
+        };
+        let mut tracker = QuestTracker::new(PLAYER);
+        for id in &quests[..3] {
+            tracker.accept(id, JournalRecord::of(id), vec![task(0, 0, false)]);
+        }
+        // The client's burst at the spawn: a clear before any list changes nothing.
+        tracker.take_pins(&[]);
+        assert_eq!(tracked(&tracker).len(), 3);
+        // The player unpins two: a clear, then the new list.
+        tracker.take_pins(&[instance(&quests[1])]);
+        tracker.take_pins(&[]);
+        tracker.take_pins(&[instance(&quests[1])]);
+        tracker.accept(&quests[3], JournalRecord::of(&quests[3]), Vec::new());
+        assert_eq!(
+            tracked(&tracker),
+            [instance(&quests[1]), instance(&quests[3])]
+        );
+        let mut later = QuestTracker::new(PLAYER);
+        for id in &quests {
+            later.resume(id, JournalRecord::of(id), Vec::new(), tracker.shows(id));
+        }
+        assert_eq!(tracked(&later), tracked(&tracker));
+        // The last one unpinned: only the clear comes.
+        tracker.take_pins(&[]);
+        assert_eq!(tracker.shows(&quests[1]), Some(false));
+        tracker.accept(&quests[0], JournalRecord::of(&quests[0]), Vec::new());
+        assert_eq!(tracked(&tracker), [instance(&quests[0])]);
+    }
+
+    #[test]
+    fn finished_missions_name_the_board_the_player_opened() {
+        const HERE: [u8; nw_bus::MISSION_BOARD_ID_LEN] = [7; nw_bus::MISSION_BOARD_ID_LEN];
+        let mut tracker = QuestTracker::new(PLAYER);
+        let missions = [side_quest(0), side_quest(1)];
+        for id in &missions {
+            let record = JournalRecord {
+                take: Some(MissionTake::default()),
+                ..JournalRecord::of(id)
+            };
+            tracker.accept(id, record, vec![task(0, 0, false)]);
+        }
+        while tracker.take_change().is_some() {}
+        assert!(tracker.turn_in_at(&missions[..1], HERE, 4));
+        let state = tracker.take_change().expect("a state");
+        let records = state.active.expect("active").elements;
+        assert_eq!(
+            (records[0].destination, records[0].origin_territory),
+            (HERE, 4)
+        );
+        assert_eq!(records[1].origin_territory, 0);
+        assert!(!tracker.turn_in_at(&missions[..1], HERE, 4));
+        assert!(tracker.take_change().is_none());
+    }
+
+    #[test]
     fn an_accept_past_six_side_pins_unpins_the_oldest_side_quest() {
         const ACCEPTS: usize = MAX_SIDE_TRACKED + 1;
         let mut tracker = QuestTracker::new(PLAYER);
@@ -534,7 +686,7 @@ mod tests {
         let mut tracker = QuestTracker::new(PLAYER);
         for number in 0..=MAX_TRACKED {
             let id = main_story(number);
-            tracker.resume(&id, story_record(&id), vec![task(0, 0, false)]);
+            tracker.resume(&id, story_record(&id), vec![task(0, 0, false)], None);
         }
         let id = side_quest(0);
         tracker.accept(&id, JournalRecord::of(&id), vec![task(0, 0, false)]);
@@ -869,11 +1021,13 @@ mod tests {
             TRUFFLES,
             JournalRecord::of(TRUFFLES),
             vec![task(0, 1, false)],
+            None,
         );
         tracker.resume(
             TRUFFLES,
             JournalRecord::of(TRUFFLES),
             vec![task(0, 1, false)],
+            None,
         );
         assert_eq!(tracker.take_change(), None, "nothing queued");
         let card = tracker.take_first_state();

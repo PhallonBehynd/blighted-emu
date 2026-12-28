@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Parallax"
+base = "PerkCharm_DmgSlash"
+notes = "@place-of:SewingNeedlesT2"
+name = "@AC_Parallax"
+description = "@AD_Parallax"
+icon_path = "lyshineui/images/icons/items/resource/intbonust3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/intbonust3.png"
+weight = 0.0

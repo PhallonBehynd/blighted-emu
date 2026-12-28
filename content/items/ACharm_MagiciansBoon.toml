@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_MagiciansBoon"
+base = "PerkCharm_BleedOnCrit"
+notes = "@place-of:DoubloonAntique01"
+name = "@AC_MagiciansBoon"
+description = "@AD_MagiciansBoon"
+icon_path = "lyshineui/images/icons/items/resource/conbonust3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/conbonust3.png"
+weight = 0.0

@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_PoisonedArrows"
+base = "PerkCharm_DmgCrit"
+socket_type = "Offense"
+perk_bucket = "ACB_PoisonedArrows"

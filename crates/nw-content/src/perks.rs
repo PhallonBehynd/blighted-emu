@@ -637,6 +637,18 @@ impl PerkTable {
         self.buckets.get(&bucket_id.to_lowercase())
     }
 
+    /// The perks bucket `bucket_id` (any case) names itself, without those of the buckets in it.
+    pub fn bucket_perks(&self, bucket_id: &str) -> Vec<&str> {
+        self.bucket(bucket_id)
+            .into_iter()
+            .flat_map(|bucket| &bucket.entries)
+            .filter_map(|(entry, _)| match entry {
+                BucketEntry::Perk(perk) => Some(perk.as_str()),
+                BucketEntry::Nested(_) => None,
+            })
+            .collect()
+    }
+
     /// The perk an item `item_id` of `classes` carries for `perk_id`: the swaps applied until
     /// none applies (a chain stops after as many steps as there are swaps).
     pub fn swapped(&self, item_id: &str, classes: &[String], perk_id: &str) -> String {
@@ -699,7 +711,7 @@ impl PerkTable {
 
     /// Picks one perk of bucket `bucket_id` for an item `item_id` of `classes` that holds
     /// `held`: by the entry weights, among the perks (after swaps) that fit the item, that it
-    /// does not hold and that share no exclusive label with a held perk; nested buckets weigh
+    /// does not hold (an empty charm socket may come again) and that share no exclusive label with a held perk; nested buckets weigh
     /// their perks by their entry's weight. `below(n)` is a random number below `n`. `None`
     /// when no perk qualifies.
     pub fn pick(
@@ -768,7 +780,7 @@ impl PerkTable {
         };
         perk.fits(classes)
             && held.iter().all(|other| {
-                !other.eq_ignore_ascii_case(perk_id)
+                (!other.eq_ignore_ascii_case(perk_id) || crate::charms::repeats(perk_id))
                     && self.perk(other).is_none_or(|other| !perk.clashes(other))
             })
     }
@@ -928,6 +940,37 @@ mod tests {
         let ordered = PerkTable::ordered(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]);
         let crcs: Vec<u32> = ordered.iter().map(|id| lowercase_crc32(id)).collect();
         assert!(crcs.windows(2).all(|pair| pair[0] >= pair[1]));
+    }
+
+    #[test]
+    fn an_empty_charm_socket_comes_again_and_an_empty_gem_socket_does_not() {
+        const EMPTY: [(&str, &str); 4] = [
+            ("PerkID_Charm_EmptyOffense", ""),
+            ("PerkID_Charm_EmptyDefense", ""),
+            ("PerkID_Charm_EmptySkillPerk", ""),
+            ("PerkID_Gem_EmptyGemSlot", "EmptyGem"),
+        ];
+        let table = PerkTable::build(PerkSource {
+            sheets: vec![PerkSheet {
+                unique_id: "ItemPerks".to_owned(),
+                perks: EMPTY.map(|(id, labels)| perk(id, "Bow", labels)).to_vec(),
+            }],
+            buckets: vec![PerkBucketRow {
+                id: "Empty".to_owned(),
+                chance: Some(1.0),
+                entries: EMPTY.map(|(id, _)| id.to_owned()).to_vec(),
+                ..PerkBucketRow::default()
+            }],
+            ..PerkSource::default()
+        });
+        let held = EMPTY.map(|(id, _)| id.to_owned());
+        let first = |below: u32| {
+            table.pick("Empty", "Bow", &["Bow".to_owned()], &held, &mut |n| {
+                below.min(n - 1)
+            })
+        };
+        assert_eq!(first(0).as_deref(), Some(EMPTY[0].0));
+        assert_eq!(first(u32::MAX).as_deref(), Some(EMPTY[2].0), "no second gem socket");
     }
 
     #[test]

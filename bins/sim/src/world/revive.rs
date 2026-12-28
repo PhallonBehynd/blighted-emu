@@ -153,22 +153,46 @@ impl Vitals {
 }
 
 impl SimWorld {
+    /// Player `entity` (`number`), at death's door since `since`, dies of `killer` at once.
+    pub(super) fn end_deaths_door(
+        &mut self,
+        entity: Entity,
+        (number, killer): (u64, u64),
+        since: u64,
+        now_ms: u64,
+    ) {
+        if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
+            vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
+        }
+        let connection = self
+            .world
+            .get::<Player>(entity)
+            .map(|player| player.connection.clone());
+        if let Some(connection) = connection {
+            self.player_died(entity, number, killer, connection);
+        }
+    }
+
     /// Kills each downed player whose death's door time ended at `now_ms` (retail: `b` about
-    /// 120,033 ms in the dead block after the full time).
+    /// 120,033 ms in the dead block after the full time) or that gave up (`GiveUpGhost`).
     pub(super) fn tick_deaths_door(&mut self, now_ms: u64) {
         let time_ms = self.content.deaths_door.time_ms;
         let mut ended = Vec::new();
-        let mut query = self.world.query::<(Entity, &Player, &mut Vitals)>();
-        for (entity, player, mut vitals) in query.iter_mut(&mut self.world) {
+        let mut query = self.world.query::<(Entity, &mut Player, &mut Vitals)>();
+        for (entity, mut player, mut vitals) in query.iter_mut(&mut self.world) {
+            let gave_up = player.gave_up;
+            if gave_up {
+                player.gave_up = false;
+            }
             if let Some(since) = vitals.deaths_door_since_ms
-                && now_ms.saturating_sub(since) >= time_ms
+                && (gave_up || now_ms.saturating_sub(since) >= time_ms)
             {
                 vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
-                ended.push((entity, player.number, player.connection.clone()));
+                ended.push((entity, player.number, player.connection.clone(), gave_up));
             }
         }
-        for (entity, number, connection) in ended {
-            tracing::debug!(player = number, "death's door ended");
+        for (entity, number, connection, gave_up) in ended {
+            tracing::info!(player = number, gave_up, "death's door ended");
             self.player_died(entity, number, number, connection);
         }
     }
@@ -305,6 +329,26 @@ mod tests {
             Err(ReviveRefusal::Foe)
         );
         assert!(vitals_of(&mut world, DEAD).downed(), "still down");
+    }
+
+    /// Player report 2026-12-28: downed with no foe left, the give-up key did nothing.
+    #[test]
+    fn the_give_up_key_ends_the_door_at_once() {
+        let mut world = door_world();
+        let entity = world.player_by_number(DEAD).expect("player");
+        // A press while it lives counts for nothing later.
+        world.world.get_mut::<Player>(entity).expect("player").gave_up = true;
+        world.tick_deaths_door(NOW);
+        world.apply_hit(DEAD, REVIVER, LETHAL, 0, NOW);
+        world.tick_deaths_door(NOW + 500);
+        assert!(vitals_of(&mut world, DEAD).downed(), "still down");
+        world.world.get_mut::<Player>(entity).expect("player").gave_up = true;
+        world.tick_deaths_door(NOW + 700);
+        let dead = vitals_of(&mut world, DEAD);
+        assert_eq!(
+            (dead.downed(), dead.dead_since_ms, dead.deaths_door_ms),
+            (false, Some(NOW + 700), Some(700))
+        );
     }
 
     #[test]

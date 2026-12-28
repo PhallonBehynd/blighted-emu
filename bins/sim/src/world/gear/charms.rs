@@ -7,8 +7,8 @@
 //! (no new sort), one gem left the bag stack, and nothing else changed: no coins, no counter,
 //! gear score or durability.
 
-use nw_content::charms::{GEM_PERK_TYPE, empty_perk};
-use nw_content::item_rolls::{ItemRolls, SOCKET_GEM};
+use nw_content::charms::{GEM_PERK_TYPE, empty_perk, is_gem_socket};
+use nw_content::item_rolls::ItemRolls;
 use nw_content::starter::StarterKits;
 use nw_messages::item_calls::{LOCATION_BAG, LOCATION_PAPERDOLL_SLOT};
 use nw_messages::wire::RAW_ID_LEN;
@@ -127,7 +127,7 @@ impl Gear {
         let index = usize::try_from(perk_index).map_err(|_| CharmRefusal::WrongSlot)?;
         let mut perks = stack.perks.clone();
         let current = perks.get(index).ok_or(CharmRefusal::WrongSlot)?;
-        let replaces_gem = socket.eq_ignore_ascii_case(SOCKET_GEM)
+        let replaces_gem = is_gem_socket(socket)
             && row.can_replace_gem
             && rolls
                 .perks
@@ -162,7 +162,7 @@ impl Gear {
 
 #[cfg(test)]
 mod tests {
-    use nw_content::item_rolls::ItemRollRow;
+    use nw_content::item_rolls::{ItemRollRow, SOCKET_GEM};
     use nw_content::perks::{Perk, PerkBucketRow, PerkSheet, PerkSource, PerkTable, parts};
     use nw_messages::paperdoll::slot;
 
@@ -327,5 +327,151 @@ mod tests {
             try_slot(&mut gear, &kits, &replaceable, staff, gem_slot, 1),
             Err(CharmRefusal::NoSuchItem)
         );
+    }
+
+    /// Every runeglass gem (socket type `Runeglass`) fits the gem socket of the soulmark gear: a
+    /// weapon's or an armor piece's. Skipped without the game's tables.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_runeglass_gem_goes_into_a_gem_socket() {
+        /// The runeglass gems of build 25810808.
+        const RUNEGLASS_GEMS: usize = 154;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let rolls = ItemRolls::from_tables(&bundle.tables);
+        let gear = [
+            "2hBow_Slots4_DropT5",
+            "1hDagger_Slot4_DropT5",
+            "LightChest_Slots4_DropT5",
+            "Ring_Slots4_DropT5",
+            "Amulet_Slots4_DropT5",
+            "Earring_Slots4_DropT5",
+        ]
+        .map(|id| rolls.item(id).expect("soulmark gear"));
+        let mut gems = 0;
+        for gem in rolls
+            .rows()
+            .filter(|row| row.item_id.starts_with("Runeglass_Gem_"))
+        {
+            gems += 1;
+            let socket = gem.socket_type.as_deref().expect("a socket type");
+            assert_eq!(empty_perk(socket), Some(EMPTY_GEM), "{}", gem.item_id);
+            let bucket = gem.resource_bucket.as_deref().expect("a bucket");
+            let held = [EMPTY_GEM.to_owned()];
+            assert!(
+                gear.iter().any(|item| rolls
+                    .perks
+                    .pick(bucket, &item.item_id, &item.classes, &held, &mut |_| 0)
+                    .is_some()),
+                "{} fits nothing",
+                gem.item_id
+            );
+        }
+        assert_eq!(gems, RUNEGLASS_GEMS);
+    }
+
+    /// Every charm made from an artifact's effect (design files `ACharm_*`) goes from its bucket
+    /// into the gear its perk names, and into no other. Skipped without those design files.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_artifact_charm_fits_the_gear_it_names() {
+        const CHARM_PREFIX: &str = "ACharm_";
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let rolls = ItemRolls::from_tables(&bundle.tables);
+        let gear = [
+            "Sword",
+            "Rapier",
+            "GreatSword",
+            "2hAxe",
+            "2HHammer",
+            "Spear",
+            "Hatchet",
+            "Flail",
+            "Bow",
+            "Musket",
+            "Blunderbuss",
+            "FireStaff",
+            "LifeStaff",
+            "IceMagic",
+            "VoidGauntlet",
+            "RoundShield",
+            "KiteShield",
+            "TowerShield",
+            "EquippableHead+Armor",
+            "EquippableChest+Armor",
+            "EquippableHands+Armor",
+            "EquippableLegs+Armor",
+            "EquippableFeet+Armor",
+            "EquippableAmulet",
+            "EquippableRing",
+            "EquippableToken",
+        ];
+        let samples: Vec<_> = gear
+            .iter()
+            .map(|class| {
+                // A store skin holds the slot's class but not `Armor`.
+                let classes: Vec<&str> = class.split('+').collect();
+                (*class, rolls.first_of_classes(&classes).expect("an item"))
+            })
+            .collect();
+        let mut charms = 0;
+        for charm in rolls
+            .rows()
+            .filter(|row| row.item_id.starts_with(CHARM_PREFIX))
+        {
+            charms += 1;
+            assert!(!charm.bind_on_pickup, "{} is not bound", charm.item_id);
+            assert!(charm.socket_type.as_deref().and_then(empty_perk).is_some());
+            let bucket = charm.resource_bucket.clone().expect("a bucket");
+            let fitting: Vec<&str> = samples
+                .iter()
+                .filter(|(_, item)| {
+                    let id =
+                        rolls
+                            .perks
+                            .pick(&bucket, &item.item_id, &item.classes, &[], &mut |_| 0);
+                    // A second one of the same charm does not go into the same item.
+                    if let Some(id) = &id {
+                        let twice = rolls.perks.pick(
+                            &bucket,
+                            &item.item_id,
+                            &item.classes,
+                            std::slice::from_ref(id),
+                            &mut |_| 0,
+                        );
+                        assert_eq!(twice, None, "{} twice in {}", charm.item_id, item.item_id);
+                    }
+                    id.is_some()
+                })
+                .map(|(class, _)| *class)
+                .collect();
+            println!(
+                "{} [{}]: {}",
+                charm.item_id,
+                charm.socket_type.as_deref().unwrap_or(""),
+                if fitting.len() == samples.len() {
+                    "all gear".to_owned()
+                } else {
+                    fitting.join(" ")
+                }
+            );
+            assert!(!fitting.is_empty(), "{} fits nothing", charm.item_id);
+        }
+        println!("{charms} artifact charms");
+        if charms > 0 {
+            let swap = rolls.artifact_charms();
+            let artifacts = rolls
+                .rows()
+                .filter(|row| row.classes.iter().any(|class| class == "Artifact"))
+                .count();
+            assert_eq!(swap.len(), artifacts, "every artifact has a charm");
+            assert_eq!(swap["artifact_set1_mediumlegs"], ["ACharm_WellRounded"]);
+            assert_eq!(
+                swap["artifact_set1_2hstafffire"],
+                ["ACharm_HellfiresFury", "ACharm_InnerPower"],
+                "two effects, two charms"
+            );
+        }
     }
 }

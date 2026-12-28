@@ -59,7 +59,7 @@ use nw_messages::projectile_state::ProjectileState;
 use nw_messages::{
     BundleMember, DelayedEventState, MemberState, PositionInTheWorldReplicatedState, WorldPosition,
 };
-use nw_sim_core::Position;
+use nw_sim_core::{Position, clear_between};
 
 use super::Body;
 use super::Player;
@@ -79,6 +79,14 @@ use crate::mobs::{MobAttackIntent, MobReach};
 const MS_PER_SECOND: f32 = 1_000.0;
 /// The 2 of a throw's rise, `v² = 2 g h`.
 const TWICE: f32 = 2.0;
+/// The ½ of a fall, `½ g t²`, and of a body's height.
+const HALF: f32 = 0.5;
+/// How far before a wall a stopped shot lands, m: its place is on its own side of the wall.
+const WALL_GAP_M: f32 = 0.2;
+/// The straight parts a lobbed shot's arc is looked along in ([`SimWorld::shot_wall`]).
+const ARC_STEPS: u8 = 12;
+/// The last parts of the arc, which come down on the floor and look for no wall.
+const ARC_END_STEPS: u8 = 2;
 /// An area hit reaches by its radius, not by a swing.
 const AREA_REACH: MobReach = MobReach {
     lunge_max_m: 0.0,
@@ -98,6 +106,8 @@ pub(super) struct MobShot {
     aim: Position,
     /// `m_projectileRadius`.
     radius_m: f32,
+    /// Whether a wall stopped it before where it aimed ([`SimWorld::shot_wall`]).
+    walled: bool,
     /// When it lands.
     land_ms: u64,
     /// The slot key of its projectile entity, when it has one.
@@ -366,12 +376,15 @@ impl SimWorld {
             return;
         };
         let way = Self::shot_way(from, aim, flight, stream.as_ref(), flight_s);
-        let flight_ms = whole_ms(way.flight_s);
+        let stop = self.shot_wall(intent.mob, (from, aim), way);
+        let (aim, flight_s) = stop.unwrap_or((aim, way.flight_s));
+        let flight_ms = whole_ms(flight_s);
         tracing::debug!(
             mob = intent.mob,
             attack = clip.attack,
             distance = distance_m,
             flight_ms,
+            wall = stop.is_some(),
             "mob shot"
         );
         // A hit scan flies no projectile.
@@ -388,6 +401,7 @@ impl SimWorld {
             style: style.fired(),
             aim,
             radius_m: attack.radius_m,
+            walled: stop.is_some(),
             land_ms: now_ms.saturating_add(flight_ms),
             entity: spawned,
             impact: entity
@@ -439,6 +453,56 @@ impl SimWorld {
             flight_s,
             lifetime_s: flight.map_or(flight_s, |flight| flight.lifetime_s),
         }
+    }
+
+    /// Where a wall stops the shot of mob `mob` that stands at `from` and aims at `aim` along
+    /// `way` (feet level under the shot, just before the wall), and after how many seconds;
+    /// `None` when it gets where it aims. A straight shot stops when a wall stands between
+    /// ([`SimWorld::no_wall_before`]); a lobbed one only when its arc meets a solid before its
+    /// last [`ARC_END_STEPS`] steps, which come down on the floor at its aim.
+    fn shot_wall(
+        &self,
+        mob: u64,
+        (from, aim): (Position, Position),
+        way: ShotWay,
+    ) -> Option<(Position, f32)> {
+        if self.no_wall_before(mob, from, aim) {
+            return None;
+        }
+        let before = |start: Position, at: Position| {
+            let along_m = start.horizontal_distance(at);
+            let share = if along_m > f32::EPSILON {
+                (WALL_GAP_M / along_m).min(1.0)
+            } else {
+                0.0
+            };
+            Position {
+                x: at.x + (start.x - at.x) * share,
+                y: at.y + (start.y - at.y) * share,
+                z: at.z - PLAYER_CAPSULE.height_m * HALF,
+            }
+        };
+        let Some(gravity_mps2) = way.gravity_mps2 else {
+            let stop = self.level_stop(way.muzzle, muzzle_of(aim))?;
+            let whole_m = from.horizontal_distance(aim).max(f32::EPSILON);
+            let share = (stop.along_m / whole_m).clamp(0.0, 1.0);
+            return Some((before(way.muzzle, stop.at), way.flight_s * share));
+        };
+        let place = |step: u8| {
+            let at_s = way.flight_s * f32::from(step) / f32::from(ARC_STEPS);
+            let [east, north, up] = way.velocity;
+            let at = Position {
+                x: way.muzzle.x + east * at_s,
+                y: way.muzzle.y + north * at_s,
+                z: way.muzzle.z + up * at_s - gravity_mps2 * at_s * at_s * HALF,
+            };
+            (at, at_s)
+        };
+        (0..ARC_STEPS - ARC_END_STEPS).find_map(|step| {
+            let ((start, _), (end, end_s)) = (place(step), place(step + 1));
+            let stop = self.level_stop(start, end)?;
+            Some((before(start, stop.at), end_s))
+        })
     }
 
     /// Spawns the projectile entity of `entity`'s slice that the mob of `intent` fires along
@@ -526,6 +590,11 @@ impl SimWorld {
     /// landed and level with it; `None` when the shot missed it.
     fn shot_meets(&mut self, shot: &MobShot) -> Option<Position> {
         let (body, _) = self.shot_target(shot.target)?;
+        // A shot that a wall stopped hits nobody behind it, however near.
+        if shot.walled && !clear_between(&*self.ground, shot.aim, 0.0, body) {
+            tracing::debug!(mob = shot.mob, "mob shot stopped by a wall");
+            return None;
+        }
         let wide_m = shot.radius_m + PLAYER_CAPSULE.radius_m;
         let level =
             (shot.aim.z - shot.radius_m..=shot.aim.z + PLAYER_CAPSULE.height_m).contains(&body.z);
@@ -579,6 +648,11 @@ impl SimWorld {
         let inside: Vec<u64> = self
             .players_within(at, impact.radius_m)
             .into_iter()
+            .filter(|entity| {
+                self.world.get::<Body>(*entity).is_none_or(|body| {
+                    clear_between(&*self.ground, at, 0.0, body.motion.position())
+                })
+            })
             .filter_map(|entity| self.world.get::<Player>(entity).map(|player| player.number))
             .filter(|number| Some(*number) != spared)
             .collect();
@@ -635,6 +709,16 @@ impl SimWorld {
         };
         let defender = self.player_by_number(target);
         let (amount, style, _) = self.mob_intent_hit(&intent, None, defender)?;
+        tracing::debug!(
+            mob,
+            target,
+            row,
+            x = at.x,
+            y = at.y,
+            z = at.z,
+            amount,
+            "mob area hit"
+        );
         self.land_mob_hit(target, mob, amount, style, now_ms)
     }
 
@@ -755,6 +839,84 @@ mod tests {
             .expect("vitals")
             .health
             .current()
+    }
+
+    /// A flat floor with a wall between the mob and the player, 3 m east of the mob, up to
+    /// `top_m` over the floor.
+    struct WallBetween {
+        top_m: f32,
+    }
+
+    const WALL_X: f32 = MOB_X + 3.0;
+
+    impl nw_sim_core::Ground for WallBetween {
+        fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+            Some(50.0)
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let run = to.x - from.x;
+            if run.abs() <= f32::EPSILON || (from.x - WALL_X) * (to.x - WALL_X) > 0.0 {
+                return None;
+            }
+            let share = (WALL_X - from.x) / run;
+            let at = Position {
+                x: WALL_X,
+                y: from.y + (to.y - from.y) * share,
+                z: from.z + (to.z - from.z) * share,
+            };
+            (at.z < 50.0 + self.top_m).then_some((at, None))
+        }
+    }
+
+    /// Player report of 2026-12-24: a mob in a house hit it through the wall. A shot at a player
+    /// behind a wall ends on the mob's side of it and hits nobody, also one who stands at the
+    /// wall; a fence lower than a head stops nothing.
+    #[test]
+    fn a_mob_shot_stops_at_a_wall_but_not_at_a_fence() {
+        for (top_m, player_x, hits) in [
+            (4.0, MOB_X + SHOT_M, 0),
+            (4.0, WALL_X + 0.4, 0),
+            (1.2, MOB_X + SHOT_M, 1),
+        ] {
+            let mut world = range();
+            world.ground = std::sync::Arc::new(WallBetween { top_m });
+            move_player(&mut world, player_x, 10.0);
+            let before = health_of(&mut world);
+            world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+            let shot = world.mob_shots.first().expect("it still fires").clone();
+            assert_eq!(shot.walled, hits == 0, "wall {top_m} m high");
+            if shot.walled {
+                assert!(shot.aim.x < WALL_X, "it lands on the mob's side: {shot:?}");
+            }
+            assert_eq!(world.mob_shots_due(shot.land_ms).len(), hits);
+            assert_eq!(health_of(&mut world) < before, hits == 1);
+        }
+    }
+
+    /// A mob's swing does not reach a player behind a wall, though it stands near enough.
+    #[test]
+    fn a_mob_swing_does_not_go_through_a_wall() {
+        let mut world = range();
+        move_player(&mut world, WALL_X + 0.4, 10.0);
+        let mob = mob_entity(0);
+        let at = |x| Position {
+            x,
+            y: 10.0,
+            z: 50.0,
+        };
+        for (top_m, clear) in [(4.0, false), (1.2, true)] {
+            world.ground = std::sync::Arc::new(WallBetween { top_m });
+            assert_eq!(
+                world.no_wall_before(mob, at(WALL_X - 0.5), at(WALL_X + 0.4)),
+                clear,
+                "wall {top_m} m high"
+            );
+        }
+        assert!(
+            world.no_wall_before(mob, at(MOB_X), at(MOB_X + 2.0)),
+            "one side"
+        );
     }
 
     /// Puts player 1 at `x` on the mob's line.

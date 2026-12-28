@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Spark"
+base = "PerkCharm_Musket_PowerShot"
+notes = "@place-of:RewardPostCapRidingT2_B"
+name = "@AC_Spark"
+description = "@AD_Spark"
+icon_path = "lyshineui/images/icons/items/consumable/fooddexfoct3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/fooddexfoct3.png"
+weight = 0.0

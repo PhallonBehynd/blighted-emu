@@ -43,6 +43,50 @@ const EXPANSION_UNLOCK: &str = "Expansion_2023_Unlock";
 /// after login and leaves `IsHudScreenActive` false until another screen opens and closes, which
 /// suppresses `attack_primary_hold` every tick (live 2026-12-04, `FUN_14696a640`, `FUN_14248a190`).
 const CUTLASS_KEYS_RETRACTION_UNLOCK: &str = "10_CutlassKeysUnlock_Modal";
+/// The achievement that unlocks the towns' trading posts: the inn and market quests of the main
+/// story give it (`06A_MSQ_02_VisitInn_unlock_tradingpost`, and the same step of the other
+/// starting towns). Without it the client shows no trading post prompt (live 2026-12-23: a
+/// player opened the Windsward post 2 minutes after the quest gave it; one that had skipped
+/// the quests stood on the same spot without a prompt). Every player has it here, so nobody
+/// needs the story to trade.
+const TRADING_POST_UNLOCK: &str = "S_hearthhome";
+/// The achievements that opened the later parts of the two Nighthaven side stories
+/// (`Quest_16009` to `16018` and `16025` to `16032`). No quest, step or item gives them: retail
+/// opened one part a week. Every player has them here, so both stories run to their end.
+const STORY_PART_UNLOCKS: [&str; 8] = [
+    "17_ZQB_RU2PushReqTmp",
+    "17_ZQB_RU3PushReqTmp",
+    "17_ZQB_RU4PushReqTmp",
+    "17_ZQB_RU5PushReqTmp",
+    "17_ZQU_RU2PushReqTmp",
+    "17_ZQU_RU3PushReqTmp",
+    "17_ZQU_RU4PushReqTmp",
+    "17_ZQU_RU5PushReqTmp",
+];
+/// Achievements nothing gives, each with the one that brings it here: the races with the dire wolf
+/// and the lion (`9403_Races`, `9405_Races`) wait for the end of the quest that frees the animal,
+/// and that quest gives only the mount's own unlock.
+///
+/// The end of `95_s04_02_GetDaichi` opens the ice castle of the same story: the game's tables no
+/// longer hold the quests after it (`95_s04_03_EnterCastle` to `95_s04_07_WrapFrost`: names and
+/// talks, no steps), whose steps gave the castle's doors and its two trials. Each of these is what
+/// one door, boat or trial entrance of the castle asks for in its slice or variation row.
+const FOLLOWING_UNLOCKS: [(&str, &str); 12] = [
+    ("MountType_Unlock_DireWolf", "9403_FreeWolves_complete"),
+    ("MountType_Unlock_Sabretooth", "9405_RescueLion_complete"),
+    (DAICHI_END, "DA_95_s04_Unlock_Boat"),
+    (DAICHI_END, "95_s04_03_TD_IceCastleGate_Unlock"),
+    (DAICHI_END, "95_s04_03_TD_ChessRoom_Unlock"),
+    (DAICHI_END, "95_s04_03_TD_IceGarden_Unlock"),
+    (DAICHI_END, "95_s04_03_TD_ThroneRoom_Unlock"),
+    (DAICHI_END, "95_s04_03_TD_AncientCaves_Unlock"),
+    (DAICHI_END, "95_s04_03_TD_MordredTrial_Unlock"),
+    (DAICHI_END, "95_s04_04_TD_Porticullis_Unlock"),
+    (DAICHI_END, "95_s04_04_TD_ToInnerLab_Unlock"),
+    (DAICHI_END, "DA_95_s04_05_DiscussedRune"),
+];
+/// The achievement of the end of `95_s04_02_GetDaichi`.
+const DAICHI_END: &str = "95_s04_02";
 /// The version of the first full achievement state (retail value).
 const FIRST_ACHIEVEMENT_VERSION: u64 = 3;
 
@@ -54,6 +98,12 @@ pub struct AchievementRules {
     /// The bit of [`CUTLASS_KEYS_RETRACTION_UNLOCK`], set on spawn so the client never opens the
     /// retracted modal screen (`0x8d922292`).
     cutlass_keys_retraction: Option<u32>,
+    /// The bit of [`TRADING_POST_UNLOCK`].
+    trading_post: Option<u32>,
+    /// The bits of [`STORY_PART_UNLOCKS`].
+    story_parts: Vec<u32>,
+    /// The bits of [`FOLLOWING_UNLOCKS`]: a set first one sets the second.
+    following: Vec<(u32, u32)>,
     /// The bit of each archetype pick, by backstory id.
     archetypes: HashMap<String, u32>,
 }
@@ -80,6 +130,15 @@ impl AchievementRules {
         Self {
             expansion: indexes.index(EXPANSION_UNLOCK),
             cutlass_keys_retraction: indexes.index(CUTLASS_KEYS_RETRACTION_UNLOCK),
+            trading_post: indexes.index(TRADING_POST_UNLOCK),
+            story_parts: STORY_PART_UNLOCKS
+                .iter()
+                .filter_map(|id| indexes.index(id))
+                .collect(),
+            following: FOLLOWING_UNLOCKS
+                .iter()
+                .filter_map(|(first, then)| Some((indexes.index(first)?, indexes.index(then)?)))
+                .collect(),
             archetypes: archetype_unlocks
                 .iter()
                 .filter_map(|(backstory, achievement)| {
@@ -240,11 +299,23 @@ impl LevelFlow {
             changes: Vec::new(),
         };
         let archetype = backstory.and_then(|backstory| rules.archetypes.get(backstory).copied());
-        for bit in [rules.expansion, rules.cutlass_keys_retraction, archetype]
-            .into_iter()
-            .flatten()
-            .chain(carried.iter().copied())
-        {
+        for bit in [
+            rules.expansion,
+            rules.cutlass_keys_retraction,
+            rules.trading_post,
+            archetype,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(rules.story_parts.iter().copied())
+        .chain(carried.iter().copied())
+        .chain(
+            rules
+                .following
+                .iter()
+                .filter(|(first, _)| carried.contains(first))
+                .map(|(_, then)| *then),
+        ) {
             achievements.set(bit);
         }
         // The first state sends the whole bitset.
@@ -508,6 +579,9 @@ impl LevelFlow {
     pub(super) fn set_achievement(&mut self, rules: &AchievementRules, id: &str) {
         if let Some(bit) = rules.indexes.index(id) {
             self.achievements.set(bit);
+            for (_, then) in rules.following.iter().filter(|(first, _)| *first == bit) {
+                self.achievements.set(*then);
+            }
         }
     }
 
@@ -639,6 +713,120 @@ mod tests {
         assert!(bit(&first, EXPANSION_BIT));
         assert!(bit(&first, RETRACTION_BIT));
         assert_eq!(flow.take_achievement_changes(), None);
+    }
+
+    /// Nothing else opens the later parts of the two side stories, and the races open with the
+    /// quest that frees the animal, also for a player that ended it before.
+    #[test]
+    fn the_story_parts_are_open_and_the_races_follow_the_freed_animal() {
+        const PART: u32 = 15_100;
+        const WOLF: u32 = 15_200;
+        const LION: u32 = 15_202;
+        let indexes = AchievementIndexes::build(
+            (PART..)
+                .zip(STORY_PART_UNLOCKS)
+                .map(|(bit, id)| (id.to_owned(), bit))
+                .chain([
+                    (FOLLOWING_UNLOCKS[0].0.to_owned(), WOLF),
+                    (FOLLOWING_UNLOCKS[0].1.to_owned(), WOLF + 1),
+                    (FOLLOWING_UNLOCKS[1].0.to_owned(), LION),
+                    (FOLLOWING_UNLOCKS[1].1.to_owned(), LION + 1),
+                ]),
+        );
+        let rules = AchievementRules::of(&indexes, &[]);
+        let mut flow = LevelFlow::after_level_info(
+            ENTITY,
+            LevelInfoChangedMsg::of_level(OPEN_WORLD_LEVEL, LOGIN_CLIENT_CONTEXT, NOW, PHASE),
+            NOW,
+            0,
+            &rules,
+            false,
+            None,
+            &[WOLF],
+            0,
+        );
+        for id in STORY_PART_UNLOCKS {
+            assert!(flow.has_achievement(&rules, id), "{id}");
+        }
+        assert!(
+            flow.has_achievement(&rules, FOLLOWING_UNLOCKS[0].1),
+            "freed before"
+        );
+        assert!(!flow.has_achievement(&rules, FOLLOWING_UNLOCKS[1].1));
+        flow.set_achievement(&rules, FOLLOWING_UNLOCKS[1].0);
+        assert!(
+            flow.has_achievement(&rules, FOLLOWING_UNLOCKS[1].1),
+            "freed now"
+        );
+    }
+
+    /// The end of Daichi's quest opens every door and trial of the ice castle, for a player who
+    /// ended it before too; nobody else has them.
+    #[test]
+    fn the_end_of_daichis_quest_opens_the_ice_castle() {
+        let doors: Vec<&str> = FOLLOWING_UNLOCKS
+            .iter()
+            .filter(|(first, _)| *first == DAICHI_END)
+            .map(|(_, then)| *then)
+            .collect();
+        assert_eq!(doors.len(), 10);
+        const DAICHI: u32 = 9_000;
+        let indexes = AchievementIndexes::build(
+            doors
+                .iter()
+                .zip(DAICHI + 1..)
+                .map(|(id, bit)| ((*id).to_owned(), bit))
+                .chain([
+                    (EXPANSION_UNLOCK.to_owned(), EXPANSION_BIT),
+                    (DAICHI_END.to_owned(), DAICHI),
+                ]),
+        );
+        let rules = AchievementRules::of(&indexes, &[]);
+        let flow = |carried: &[u32]| {
+            LevelFlow::after_level_info(
+                ENTITY,
+                LevelInfoChangedMsg::of_level(OPEN_WORLD_LEVEL, LOGIN_CLIENT_CONTEXT, NOW, PHASE),
+                NOW,
+                0,
+                &rules,
+                false,
+                None,
+                carried,
+                0,
+            )
+        };
+        let before = flow(&[DAICHI]);
+        let mut now = flow(&[]);
+        for door in &doors {
+            assert!(before.has_achievement(&rules, door), "{door}");
+            assert!(!now.has_achievement(&rules, door), "{door}");
+        }
+        now.set_achievement(&rules, DAICHI_END);
+        for door in &doors {
+            assert!(now.has_achievement(&rules, door), "{door}");
+        }
+    }
+
+    /// Every player can use the trading posts without the main story's inn quest.
+    #[test]
+    fn a_player_starts_with_the_trading_post_unlocked() {
+        const TRADING_POST_BIT: u32 = 15_002;
+        let indexes = AchievementIndexes::build([
+            (EXPANSION_UNLOCK.to_owned(), EXPANSION_BIT),
+            (TRADING_POST_UNLOCK.to_owned(), TRADING_POST_BIT),
+        ]);
+        let mut flow = LevelFlow::after_level_info(
+            ENTITY,
+            LevelInfoChangedMsg::of_level(OPEN_WORLD_LEVEL, LOGIN_CLIENT_CONTEXT, NOW, PHASE),
+            NOW,
+            0,
+            &AchievementRules::of(&indexes, &[]),
+            false,
+            None,
+            &[],
+            0,
+        );
+        assert!(bit(&flow.first_achievements(), TRADING_POST_BIT));
     }
 
     #[test]

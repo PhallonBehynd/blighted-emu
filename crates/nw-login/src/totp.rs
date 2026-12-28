@@ -138,6 +138,15 @@ pub fn otpauth_uri(issuer: &str, account: &str, secret: &[u8]) -> String {
     uri.into()
 }
 
+/// One new recovery code, as `XXXX-XXXX-XXXX-XXXX` (80 random bits).
+///
+/// # Errors
+///
+/// Returns [`RandomError`] when the random source fails.
+pub fn new_recovery_code() -> Result<String, RandomError> {
+    new_recovery_codes()?.pop().ok_or(RandomError)
+}
+
 /// [`RECOVERY_CODE_COUNT`] new recovery codes, each as `XXXX-XXXX-XXXX-XXXX`.
 ///
 /// # Errors

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Ambush"
+base = "PerkCharm_DmgIce"
+notes = "@place-of:NagaScalesCorruptedT1"
+name = "@AC_Ambush"
+description = "@AD_Ambush"
+icon_path = "lyshineui/images/icons/items/resource/sandt1.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/sandt1.png"
+weight = 0.0

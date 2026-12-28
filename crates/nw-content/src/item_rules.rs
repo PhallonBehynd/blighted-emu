@@ -48,6 +48,8 @@ pub struct VitalsEffect {
     pub health_share: f64,
     /// The stamina it gives (`Stamina`, times the potency).
     pub stamina: f64,
+    /// The mana points it gives (`Mana`, times the potency).
+    pub mana: f64,
     /// How the change repeats; `None`: once, at the use.
     pub ticks: Option<Ticks>,
     /// `RemoveOnDeath`: a death ends it.
@@ -117,6 +119,8 @@ pub struct EffectRow {
     pub health_share: Option<f64>,
     /// `Stamina`.
     pub stamina: Option<f64>,
+    /// `Mana`.
+    pub mana: Option<f64>,
     /// `RemoveOnDeath` is set.
     pub remove_on_death: bool,
     /// `FxScriptOn` names a script.
@@ -230,6 +234,7 @@ impl ItemRuleSource {
                     health: row.health.map(|health| health as f64),
                     health_share: row.health_modifier_percent,
                     stamina: row.stamina,
+                    mana: row.mana,
                     remove_on_death: set(row.remove_on_death),
                     has_fx: row.fx_script_on.as_deref().is_some_and(|fx| !fx.is_empty()),
                 })
@@ -363,7 +368,8 @@ fn vitals_effect(
     let health = row.health.unwrap_or(0.0) * potency;
     let health_share = row.health_share.unwrap_or(0.0) * potency;
     let stamina = row.stamina.unwrap_or(0.0) * potency;
-    if health == 0.0 && health_share == 0.0 && stamina == 0.0 {
+    let mana = row.mana.unwrap_or(0.0) * potency;
+    if health == 0.0 && health_share == 0.0 && stamina == 0.0 && mana == 0.0 {
         return None;
     }
     let duration_s = duration_override
@@ -384,6 +390,7 @@ fn vitals_effect(
         health,
         health_share,
         stamina,
+        mana,
         ticks,
         remove_on_death: row.remove_on_death,
         has_fx: row.has_fx,
@@ -422,6 +429,7 @@ mod tests {
             health: None,
             health_share: None,
             stamina: None,
+            mana: None,
             remove_on_death: true,
             has_fx: false,
         }

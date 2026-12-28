@@ -63,7 +63,9 @@ use nw_formats::mannequin_motion::{AnalogStick, BodyMotion, KeyMotion};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::client_input::GAMEPAD_FLAG_BIT;
 
-use crate::cage_body::{CAN_SPRINT_TEST, Damage, REQUESTING_INTERACTION_TEST, SpellSpawnState};
+use crate::cage_body::{
+    CAN_SPRINT_TEST, Damage, FISHING_STATE_TEST, REQUESTING_INTERACTION_TEST, SpellSpawnState,
+};
 use crate::cage_sources::{
     ACTIVE_MAIN_HAND, MAIN_HAND_OPTIONS, OFF_HAND, PAPERDOLL_SOURCE, slot_key,
 };
@@ -259,6 +261,11 @@ const JUMP_FALL_HOLD_MS: u64 = 1_533;
 /// after the heavy. Every step that waits ([`BUFFERED_EXIT_RECORDS`]) is from a full-body
 /// fragment; the client code that tells the two apart is Unknown.
 const BUFFERED_EXIT_RECORDS: u8 = 2;
+
+/// The one action that goes on with a fragment on none of its scopes: the daggers' second throw
+/// (`FullBody`) steps to the third (`UpperBody`, `Weapon`), and only that step plays it, so an
+/// end there would lose throws three and four and start the cooldown early (Inferred).
+const REQUEUED_ON_NEW_SCOPES: &str = "Ability_Dagger_Throw";
 
 /// Which running actions [`CageRunner::go_on`] moves on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -581,6 +588,18 @@ const RECORD_FLAG_TESTS: [(&str, u32); 10] = [
     ("IfHomingOverrideTargetSet", 19),
     ("IsSummoningMount", 21),
     ("IfGamepad", GAMEPAD_FLAG_BIT),
+];
+/// The engine tests of the structure the player places, and the input that says so in the
+/// client's record. The tests read the client's own builder component (`IfIsPlacingBuilding`,
+/// `FUN_142c30760`: its byte `+0x9c`), and no message tells the server that the placing began.
+/// Each test is the condition of a virtual input (`Placing_Building` 130,
+/// `Placing_Valid_Location` 98), and the record holds the bits of the virtual inputs. Inferred:
+/// these bits are the client's answer. Live 2026-12-25: with the tests false here, the client
+/// took the camp's ghost up and gave it up at once, 11 of 11, and another player's shield went
+/// from her back to her arm and back: the pose sheathes it, the server's state drew it.
+const PLACING_TESTS: [(&str, &str); 2] = [
+    ("IfIsPlacingBuilding", "Placing_Building"),
+    ("IfStructureIsInValidLocation", "Placing_Valid_Location"),
 ];
 /// The record flag of a camera lock (`IfCameraLockActive`, `FUN_142bf58d0`).
 const CAMERA_LOCK_FLAG_BIT: u32 = 8;
@@ -1142,6 +1161,10 @@ struct Running {
     /// The step of its fragment that waits for its buffered clip's exit
     /// ([`BUFFERED_EXIT_RECORDS`]).
     buffered_exit: Option<BufferedExit>,
+    /// The fishing state and the fragment case that changed its fragment last
+    /// ([`CageRunner::change_to_fishing_case`]).
+    #[serde(default)]
+    fishing_case: Option<(u32, usize)>,
 }
 
 /// A step that waits for its buffered clip's exit ([`BUFFERED_EXIT_RECORDS`]).
@@ -2136,9 +2159,34 @@ impl CageRunner {
 
     /// The grid rule from running entry `from` to entry `to`; `None` when an alias is missing.
     fn cell(&self, from: usize, to: usize) -> Option<&GridRule> {
+        self.cell_from(self.alias_of[from]?, to)
+    }
+
+    /// The grid rule from the running action `running`, by the alias it has now, to entry `to`.
+    fn cell_now(&self, running: &Running, to: usize) -> Option<&GridRule> {
+        self.cell_from(self.alias_now(running)?, to)
+    }
+
+    fn cell_from(&self, alias: usize, to: usize) -> Option<&GridRule> {
         let count = self.cage.aliases.len();
-        let (from, to) = (self.alias_of[from]?, self.alias_of[to]?);
-        self.cells[from * count + to].map(|rule| &self.rules[rule])
+        self.cells[alias * count + self.alias_of[to]?].map(|rule| &self.rules[rule])
+    }
+
+    /// The alias of `running`: [`REQUEUED_ON_NEW_SCOPES`] is an upper body attack once it left
+    /// the full body, as every other weapon's skill on the upper body is, so the legs may stand
+    /// and walk below it (`Attack` to `Idle` is `Never`).
+    fn alias_now(&self, running: &Running) -> Option<usize> {
+        let left_the_body = !running.scopes.is_empty()
+            && !Self::takes_full_body(&running.scopes)
+            && self.action(running.entry).name == REQUEUED_ON_NEW_SCOPES;
+        if left_the_body {
+            self.cage
+                .aliases
+                .iter()
+                .position(|alias| alias.eq_ignore_ascii_case(UPPER_BODY_ATTACK_ALIAS))
+        } else {
+            self.alias_of[running.entry]
+        }
     }
 
     fn ignored_by_grid(&self, entry: usize) -> bool {
@@ -2679,6 +2727,34 @@ impl CageRunner {
             .any(|running| self.action(running.entry).name.eq_ignore_ascii_case(action))
     }
 
+    /// The names of the actions that run in `state` and of the fragments they play, each with
+    /// how long its action ran, ms (`InAction`, `InSequence` and `InActionTime` of the passive
+    /// abilities).
+    #[must_use]
+    pub fn acting(&self, state: &RunnerState) -> Vec<(String, u64)> {
+        state
+            .running
+            .iter()
+            .flat_map(|running| {
+                let ran_ms = span_ms(running.installed_us, state.clock_us);
+                [
+                    (self.action(running.entry).name.clone(), ran_ms),
+                    (running.fragment.clone(), ran_ms),
+                ]
+            })
+            .collect()
+    }
+
+    /// The names of the actions that run in `state` (for logs).
+    #[must_use]
+    pub fn running_names<'a>(&'a self, state: &RunnerState) -> Vec<&'a str> {
+        state
+            .running
+            .iter()
+            .map(|running| self.action(running.entry).name.as_str())
+            .collect()
+    }
+
     /// The parts of the activation of the action named `action` (any case) that do not hold in
     /// `state` and `frame`, as text (for logs and checks); `None` when no action has that name.
     #[must_use]
@@ -2996,12 +3072,35 @@ impl CageRunner {
             .map(str::to_owned);
         let (played, tags) = from_source
             .or_else(|| from_jump.map(|fragment| (fragment, Vec::new())))
-            .unwrap_or_else(|| (own.clone(), Vec::new()));
+            .unwrap_or_else(|| (own.clone(), self.used_item_tags(action, world)));
         StartFragment {
             played,
             state: own,
             tags,
         }
+    }
+
+    /// The tag of the quick slot item that `action` puts on as it starts ([`QUICK_SLOT_SOURCE`]).
+    /// Player report 2026-12-26: a player who fed the mount was seen drinking a potion. Without
+    /// the food's `MountItem` tag `MountUse` starts on its row without one.
+    fn used_item_tags(&self, action: &ListAction, world: &RunnerWorld<'_>) -> Vec<String> {
+        action
+            .state_activities
+            .iter()
+            .filter(|activity| activity.condition.holds_in(world))
+            .filter_map(|activity| activity.case_in(world))
+            .find_map(|case| match case {
+                StateCase::SourceTags {
+                    source,
+                    slot,
+                    on_enter: TagChange::Set,
+                    ..
+                } if source.eq_ignore_ascii_case(nw_content::player_cage::QUICK_SLOT_SOURCE) => {
+                    Some(world.source_tags(source, slot))
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     /// Installs `entry` with `fragment` on `scopes` at the runner time: it waits no more, it
@@ -3106,6 +3205,7 @@ impl CageRunner {
             charge_taken: false,
             buffered: Vec::new(),
             buffered_exit: None,
+            fishing_case: None,
         });
         let index = state.running.len() - 1;
         self.change_to_fragment_case(state, frame, index);
@@ -3253,6 +3353,54 @@ impl CageRunner {
         self.apply_fragment_case(state, index, fragment);
     }
 
+    /// The fishing action at `index` goes on with the first of its fragment cases that holds
+    /// while it runs: the bait, the hook, a miss and the pole put away come in the middle of the
+    /// action (`playeractions_fishing`, `Fishing_SubState`: the cases for `ApplyingBait`,
+    /// `HookHit`, the failed hooks and `fishing_deactivate`, and no transition of a fragment
+    /// leads to `Fishing_Reel_Start`, `Fishing_ApplyBait` or `Fishing_Exit`). A case plays once
+    /// each time a fishing state is entered (Inferred): `HookHit` lasts longer than `Fishing_Reel_Start` (585 and
+    /// 533 ms), and a failed hook than `Fishing_Catch_Fail` (1,386 and 1,333 ms).
+    /// [`CageRunner::change_to_fragment_case`] tests the cases of the other actions as they
+    /// start only.
+    fn change_to_fishing_case(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) {
+        let entry = state.running[index].entry;
+        let cases = &self.action(entry).fragment_cases;
+        if cases.is_empty() {
+            return;
+        }
+        let Some(fishing) = frame.engine.fishing_state() else {
+            return;
+        };
+        // The next cast comes to the same state again: its case plays again. Live 2026-12-24
+        // 22:45:58 UTC: the first cast taken in played `Fishing_Catch_Fail`, each later one
+        // stayed in `Fishing_Cast_Idle`.
+        if state.running[index]
+            .fishing_case
+            .is_some_and(|(played_in, _)| played_in != fishing)
+        {
+            state.running[index].fishing_case = None;
+        }
+        let world = RunnerWorld::of(self, state, frame).of_running(index);
+        let Some((at, case)) = cases
+            .iter()
+            .enumerate()
+            .find(|(_, case)| reads_fishing(&case.condition) && case.condition.holds_in(&world))
+        else {
+            return;
+        };
+        let fragment = case.fragment.clone();
+        if state.running[index].fishing_case == Some((fishing, at)) {
+            return;
+        }
+        let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let scopes = self.row(entry, &fragment, &tags, None).map_or_else(
+            || state.running[index].scopes.clone(),
+            |row| row.scopes.clone(),
+        );
+        self.switch_fragment(state, index, fragment, scopes);
+        state.running[index].fishing_case = Some((fishing, at));
+    }
+
     /// The running action at `index` plays its fragment case `fragment`, in the slayer state
     /// it plays in when retail played `fragment` there too, else in that fragment's own state;
     /// a tag source's fragment plays on ([`CageRunner::start_fragment`]). Observed (live
@@ -3391,6 +3539,16 @@ impl CageRunner {
         (0..self.cage.lists.len())
             .filter(move |list| self.list_on(*list, weapon_classes))
             .map(|list| &self.cage.lists[list].list)
+    }
+
+    /// Whether the cooldown of ability `id` (any case) is one of a weapon's: a list that names a
+    /// weapon class holds it (a list that names none is on for every weapon: the heart rune's).
+    #[must_use]
+    pub fn weapon_cooldown(&self, id: &str) -> bool {
+        self.cage
+            .lists
+            .iter()
+            .any(|cage| !cage.list.weapon_classes.is_empty() && cage.list.cooldown_ms(id).is_some())
     }
 
     /// The ability a press of a key whose mapped abilities are `mapped` (CRC-32 of lowercase
@@ -4103,7 +4261,8 @@ impl CageRunner {
     /// `Block_UpperBody_Lower`, whose transition goes on to `Idle` (`FullBody`) on the press; the
     /// client does the same (play-20261204 records 4896, 5090, 5148). Inferred: the client
     /// requeues the action on the new fragment (`FUN_142a68ad0`, controller `Requeue`); how
-    /// that reaches the start fragment is Unknown.
+    /// that reaches the start fragment is Unknown. [`REQUEUED_ON_NEW_SCOPES`] goes on with the
+    /// new fragment instead.
     fn go_on(
         &self,
         state: &mut RunnerState,
@@ -4126,6 +4285,9 @@ impl CageRunner {
                     && !ends_at_install)
             {
                 continue;
+            }
+            if which == GoOn::Every {
+                self.change_to_fishing_case(state, frame, index);
             }
             // An action installed in this record does not ask to start again in it.
             let reinstall = match which {
@@ -4310,7 +4472,15 @@ impl CageRunner {
                 let leaves_its_scopes = !running.scopes.is_empty()
                     && !scopes.is_empty()
                     && !scopes.iter().any(|scope| running.scopes.contains(scope));
-                if leaves_its_scopes {
+                if leaves_its_scopes && self.action(running.entry).name == REQUEUED_ON_NEW_SCOPES {
+                    for (other, holder) in state.running.iter().enumerate() {
+                        let shares = holder.scopes.iter().any(|scope| scopes.contains(scope));
+                        if other != index && shares && !finished.contains(&other) {
+                            finished.push(other);
+                        }
+                    }
+                    self.switch_fragment(state, index, fragment, scopes);
+                } else if leaves_its_scopes {
                     finished.push(index);
                 } else {
                     self.switch_fragment(state, index, fragment, scopes);
@@ -4480,7 +4650,7 @@ impl CageRunner {
             .iter()
             .filter(|running| !running.scopes.is_empty() && !self.ignored_by_grid(running.entry))
             .all(|running| {
-                let rule = self.cell(running.entry, entry);
+                let rule = self.cell_now(running, entry);
                 cell_lets(rule, &world) || cell_buffers(rule, &world)
             })
     }
@@ -4734,7 +4904,7 @@ impl CageRunner {
                     && !running.scopes.is_empty()
                     && !self.ignored_by_grid(running.entry)
                 {
-                    let rule = self.cell(running.entry, entry);
+                    let rule = self.cell_now(running, entry);
                     if !cell_lets(rule, &world) {
                         if cell_buffers(rule, &world) && !state.wishes.contains(&entry) {
                             state.wishes.push(entry);
@@ -5706,7 +5876,7 @@ impl CageRunner {
     /// in 65 of 65 retail starts, where this rule keeps `1108`.
     fn body_row_tags<'t>(&self, running: &[Running], tags: &[&'t str]) -> Vec<&'t str> {
         let upper_attack = |running: &&Running| {
-            self.alias_of[running.entry].is_some_and(|alias| {
+            self.alias_now(running).is_some_and(|alias| {
                 self.cage.aliases[alias].eq_ignore_ascii_case(UPPER_BODY_ATTACK_ALIAS)
             })
         };
@@ -6248,6 +6418,16 @@ impl<'r> RunnerWorld<'r> {
     }
 }
 
+/// Whether a part of `condition` reads the state of the fishing machine.
+fn reads_fishing(condition: &Condition) -> bool {
+    match condition {
+        Condition::All(parts) | Condition::Any(parts) => parts.iter().any(reads_fishing),
+        Condition::Not(part) => reads_fishing(part),
+        Condition::Other(test) => test.name == FISHING_STATE_TEST,
+        _ => false,
+    }
+}
+
 impl CageWorld for RunnerWorld<'_> {
     fn tag(&self, tag: &str) -> bool {
         self.runner
@@ -6399,7 +6579,7 @@ impl CageWorld for RunnerWorld<'_> {
             .find(|(ability, _)| ability.eq_ignore_ascii_case(&test.ability))
             .map(|&(_, length)| length);
         match started {
-            Some(length) => !test.infinite || length == CooldownLength::Endless,
+            Some(length) => !test.infinite || length == crate::cage_runner::CooldownLength::Endless,
             None => self.frame.engine.cooldown(test),
         }
     }
@@ -6466,6 +6646,9 @@ impl CageWorld for RunnerWorld<'_> {
             .find(|(name, _)| test.name == *name)
         {
             return self.record_flag(*bit);
+        }
+        if let Some((_, input)) = PLACING_TESTS.iter().find(|(name, _)| test.name == *name) {
+            return self.state.input_in(0, input, false);
         }
         if test.name == FREE_COOLDOWNS_USED_TEST {
             return self.free_cooldowns_used(test);
@@ -7022,6 +7205,7 @@ mod tests {
             motion: None,
             grit: Vec::new(),
             hit_cases: Vec::new(),
+            later_shots: Vec::new(),
             ranged_attack: None,
             spell: None,
         }
@@ -12526,6 +12710,246 @@ mod tests {
             all(side_way(true, TURNED_CLOCKWISE_DEG), PLAIN_WAY),
             "pad, body turned 1 degree clockwise: the plain case"
         );
+    }
+
+    /// The dagger skills with the real tables ([`nw_content::dagger_skills`]): a press plays the
+    /// skill's fragments; Throw goes on to four throws and DashSlice to another dash while the
+    /// combo points last (3 each, 2 with the upgrade), and their cooldown starts with the last.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_dagger_skills_play_and_repeat_for_combo_points() {
+        use std::cell::{Cell, RefCell};
+
+        use crate::cage_body::{BodyFacts, ControllerFits};
+        use nw_formats::mannequin::{EngineTest, SlotTest, StatusTest};
+
+        const POINT: &str = "Status_Dagger_Combo_Point";
+        const DASH_HIT: &str = "Status_Dagger_DashSlice_Hit";
+        const KEYS: [&str; 3] = ["ability1", "ability2", "ability3"];
+        const TAGS: [&str; 2] = ["1H_Melee", "Dagger"];
+
+        /// A player with drawn daggers on open ground.
+        #[derive(Default)]
+        struct Daggers {
+            points: Cell<u32>,
+            dash_hit: Cell<bool>,
+            upgraded: bool,
+            cooldowns: RefCell<Vec<String>>,
+        }
+        impl CageWorld for Daggers {
+            fn tag(&self, _tag: &str) -> bool {
+                false
+            }
+            fn marker(&self, _marker: &str) -> bool {
+                false
+            }
+            fn input(&self, _input: &str) -> bool {
+                false
+            }
+            fn cooldown(&self, test: &CooldownTest) -> bool {
+                !test.infinite && self.cooldowns.borrow().contains(&test.ability)
+            }
+            fn status_effect(&self, test: &StatusTest) -> bool {
+                match test.effect.as_deref() {
+                    Some(POINT) => test.holds_stacks(self.points.get()),
+                    Some(DASH_HIT) => self.dash_hit.get(),
+                    _ => false,
+                }
+            }
+            fn ability_active(&self, ability: &str) -> bool {
+                self.upgraded && ability.starts_with("Upgrade_Dagger_")
+            }
+            fn item_in_slot(&self, test: &SlotTest) -> bool {
+                test.slot == "ACTIVE_MAIN_HAND_WEAPON" || test.slot == "MAIN_HAND_OPTION_1"
+            }
+            fn slot_holds_item(&self, slot: &str) -> bool {
+                slot == "ACTIVE_MAIN_HAND_WEAPON" || slot == "MAIN_HAND_OPTION_1"
+            }
+            fn tag_in_slot(&self, tag: &str, slot: &str) -> bool {
+                TAGS.contains(&tag) && slot == "ACTIVE_MAIN_HAND_WEAPON"
+            }
+            fn other(&self, test: &EngineTest) -> bool {
+                BodyFacts {
+                    stamina: 100.0,
+                    stamina_share: 1.0,
+                    controller_fits: ControllerFits {
+                        default: true,
+                        crouch: true,
+                        prone: true,
+                        mount: true,
+                    },
+                    ..BodyFacts::default()
+                }
+                .answer(test)
+                .unwrap_or(false)
+            }
+        }
+
+        let layout = nw_content::layout::repo_layout();
+        let runner = CageRunner::new(
+            Arc::new(PlayerCage::load(&layout).expect("player cage")),
+            Arc::new(PlayerSlayer::load(&layout).expect("player slayer")),
+            Arc::new(FragmentStates::load(&layout).expect("fragment states")),
+        );
+        // Presses the skill's key again and again for six seconds: the fragments it played, the
+        // points left and the fragment that played as each cooldown started.
+        let walked = Cell::new(false);
+        let stealth_records = Cell::new(0);
+        let play = |ability: &str, points: u32, upgraded: bool, hits: bool| {
+            let daggers = Daggers {
+                points: Cell::new(points),
+                upgraded,
+                ..Daggers::default()
+            };
+            let mut state = RunnerState::default();
+            let mut played: Vec<String> = Vec::new();
+            let mut cooldowns = Vec::new();
+            for record in 0_u32..180 {
+                let mut inputs = vec!["Test_AlwaysTrue".to_owned()];
+                if record >= 10 && record % 4 == 0 {
+                    inputs.push(KEYS[0].to_owned());
+                }
+                if upgraded {
+                    inputs.push("ForwardNav".to_owned());
+                }
+                let frame = CageFrame {
+                    frame_us: FRAME_MS * US_PER_MS,
+                    inputs,
+                    weapon_classes: vec!["Dagger".to_owned()],
+                    tags: TAGS.iter().map(|tag| (*tag).to_owned()).collect(),
+                    drawn: true,
+                    active_slot: 0,
+                    stick: None,
+                    body_turn_deg: 0.0,
+                    settings: UNCHANGED_CLIENT_SETTINGS,
+                    record_flags: 0,
+                    key_abilities: vec![vec![lowercase_crc32(ability)]],
+                    engine: &daggers,
+                };
+                runner.step(&mut state, &frame);
+                // Throws three and four are the upper body's: the legs stand or walk on.
+                let throws_on = state.running.iter().any(|running| {
+                    ["Ability_Dagger_Throw_3", "Ability_Dagger_Throw_4"]
+                        .contains(&running.fragment.as_str())
+                        && running.fragment_us + 2 * FRAME_MS * US_PER_MS < state.clock_us
+                });
+                let on_legs = state
+                    .running
+                    .iter()
+                    .filter(|running| running.scopes.iter().any(|scope| scope == FULL_BODY_SCOPE))
+                    .count();
+                assert!(on_legs <= 1, "{ability}: two actions on the full body");
+                assert!(!throws_on || on_legs == 1, "{ability}: nothing on the legs");
+                walked.set(
+                    walked.get()
+                        || throws_on
+                            && running_names(&runner, &state)
+                                .iter()
+                                .any(|name| name.starts_with("Nav")),
+                );
+                for change in state.take_effects() {
+                    match change {
+                        EffectChange::Remove { effect, .. } if effect == POINT => {
+                            let left = daggers.points.get();
+                            assert!(left > 0, "{ability}: a point that is not there");
+                            daggers.points.set(left - 1);
+                        }
+                        EffectChange::Remove { effect, .. } if effect == DASH_HIT => {
+                            daggers.dash_hit.set(false);
+                        }
+                        _ => {}
+                    }
+                }
+                let now = state
+                    .running
+                    .iter()
+                    .map(|running| running.fragment.clone())
+                    .find(|fragment| fragment.starts_with("Ability_Dagger_"));
+                if now.as_deref() == Some("Ability_Dagger_Stealth") {
+                    stealth_records.set(stealth_records.get() + 1);
+                }
+                if let Some(now) = &now
+                    && played.last() != Some(now)
+                {
+                    daggers
+                        .dash_hit
+                        .set(hits && now == "Ability_Dagger_DashSlice");
+                    played.push(now.clone());
+                }
+                for effect in state.take_ability_effects() {
+                    if let AbilityEffect::Cooldown {
+                        ability, length, ..
+                    } = effect
+                    {
+                        // Stealth's is endless until the state ends.
+                        assert_eq!(
+                            length == crate::cage_runner::CooldownLength::Endless,
+                            ability == "Ability_Dagger_Stealth",
+                            "{ability}"
+                        );
+                        cooldowns.push((ability.clone(), played.len()));
+                        daggers.cooldowns.borrow_mut().push(ability);
+                    }
+                }
+            }
+            (played, daggers.points.get(), cooldowns)
+        };
+        for ability in [
+            "Ability_Dagger_Flurry",
+            "Ability_Dagger_DoubleStab",
+            "Ability_Dagger_Ambush",
+            "Ability_Dagger_Stealth",
+        ] {
+            let (played, _, cooldowns) = play(ability, 6, false, true);
+            assert_eq!(played, [ability]);
+            assert_eq!(cooldowns, [(ability.to_owned(), 1)], "{ability}");
+        }
+        assert!(
+            stealth_records.get() <= 6,
+            "Stealth holds {} records",
+            stealth_records.get()
+        );
+        let throws = [
+            "Ability_Dagger_Throw",
+            "Ability_Dagger_Throw_Alt",
+            "Ability_Dagger_Throw_3",
+            "Ability_Dagger_Throw_4",
+        ];
+        for (points, upgraded, count, left) in [
+            (0, false, 1, 0),
+            (2, false, 1, 2),
+            (3, false, 2, 0),
+            (6, false, 3, 0),
+            (2, true, 2, 0),
+            (6, true, 4, 0),
+        ] {
+            let (played, rest, cooldowns) = play(throws[0], points, upgraded, true);
+            assert_eq!(played, throws[..count], "{points} points, {upgraded}");
+            assert_eq!(rest, left, "{points} points, {upgraded}");
+            assert_eq!(
+                cooldowns,
+                [(throws[0].to_owned(), count)],
+                "{points}, {upgraded}"
+            );
+        }
+        assert!(
+            walked.get(),
+            "throws three and four go on while the player walks"
+        );
+        let dash = "Ability_Dagger_DashSlice";
+        for (points, upgraded, hits, count, left) in [
+            (6, false, true, 3, 0),
+            (6, false, false, 1, 6),
+            (6, true, true, 4, 0),
+            (1, true, true, 1, 1),
+        ] {
+            let (played, rest, cooldowns) = play(dash, points, upgraded, hits);
+            let slices = played.iter().filter(|fragment| *fragment == dash).count();
+            assert_eq!(slices, count, "{points}, {upgraded}, {hits}: {played:?}");
+            assert_eq!(rest, left, "{points}, {upgraded}, {hits}");
+            assert_eq!(cooldowns.len(), 1, "{cooldowns:?}");
+            assert_eq!(cooldowns[0].1, played.len());
+        }
     }
 
     /// With the auto traversal option on (4272), the client vaults a fence ahead with no jump

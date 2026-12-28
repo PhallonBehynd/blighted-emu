@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_MendingRupture"
+base = "PerkCharm_Hammer_PathOfDestiny"
+notes = "@place-of:HarvestersDream_AmuletT5"
+name = "@AC_MendingRupture"
+description = "@AD_MendingRupture"
+icon_path = "lyshineui/images/icons/items/consumable/fooddexcont5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/fooddexcont5.png"
+weight = 0.0

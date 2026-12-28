@@ -538,8 +538,46 @@ impl SimWorld {
         );
     }
 
+    /// Player `entity` goes to its duel's arena match at `place`, to appear at `spot`: the match
+    /// was accepted with the duel, so it needs no matchmaking login.
+    pub(super) fn enter_duel_match(
+        &mut self,
+        entity: Entity,
+        place: &nw_bus::MatchPlace,
+        crc: u32,
+        spot: Position,
+        now_ms: u64,
+    ) {
+        let seat = ArenaSeat {
+            team: place.team,
+            place: place.place,
+        };
+        self.enter_match(
+            entity,
+            (place.instance, place.sim.clone(), place.phase),
+            crc,
+            Some((seat, spot)),
+            now_ms,
+        );
+    }
+
     /// The director's news `news` of a queued player of this sim.
     pub fn queue_news(&mut self, news: QueueNews) {
+        match news.kind {
+            QueueNewsKind::DuelReady { opponent, places } => {
+                self.arena_duel_ready([news.character, opponent], &news.game_mode, &places);
+                return;
+            }
+            QueueNewsKind::DuelNotOpened { opponent } => {
+                self.arena_duel_failed([news.character, opponent]);
+                return;
+            }
+            QueueNewsKind::DuelWon { loser } => {
+                self.region_arena_duel_won(news.character, loser);
+                return;
+            }
+            _ => {}
+        }
         let Some(entity) = self.player_of(news.character) else {
             return;
         };
@@ -664,6 +702,9 @@ impl SimWorld {
                     ..GameModeParticipantState::default()
                 }
             }
+            QueueNewsKind::DuelReady { .. }
+            | QueueNewsKind::DuelNotOpened { .. }
+            | QueueNewsKind::DuelWon { .. } => return,
             QueueNewsKind::Ready(place) => {
                 let crc = if news.game_mode == RANDOM_DUNGEON_GAME_MODE {
                     self.content

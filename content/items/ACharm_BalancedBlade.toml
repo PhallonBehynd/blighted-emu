@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_BalancedBlade"
+base = "PerkCharm_Hatchet_FeralRush"
+notes = "@place-of:HingesT4"
+name = "@AC_BalancedBlade"
+description = "@AD_BalancedBlade"
+icon_path = "lyshineui/images/icons/items/consumable/foodconintt2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodconintt2.png"
+weight = 0.0

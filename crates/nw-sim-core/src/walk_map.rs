@@ -346,6 +346,10 @@ impl<G: Ground> Ground for WalkMapGround<G> {
         self.ground.height_at(x, y)
     }
 
+    fn set_plant(&self, x: f32, y: f32, standing: bool) -> usize {
+        self.ground.set_plant(x, y, standing)
+    }
+
     fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
         self.ground.floor_at(x, y, z)
     }

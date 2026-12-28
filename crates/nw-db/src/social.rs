@@ -14,6 +14,8 @@ pub struct AccountTitle {
     pub title: u32,
     /// The client still marks it new.
     pub is_new: bool,
+    /// This very call gave it to the account.
+    pub just_earned: bool,
 }
 
 /// The stored data of one character, for other players.
@@ -57,13 +59,13 @@ pub async fn earn_account_titles(
             .await?
             .ok_or(DbError::NoSuchCharacter)?;
     let ids: Vec<i64> = earned.iter().map(|title| i64::from(*title)).collect();
-    sqlx::query(
+    let just_earned: Vec<i64> = sqlx::query_scalar(
         "INSERT INTO account_title (account_id, title_id) SELECT $1, UNNEST($2::BIGINT[]) \
-         ON CONFLICT (account_id, title_id) DO NOTHING",
+         ON CONFLICT (account_id, title_id) DO NOTHING RETURNING title_id",
     )
     .bind(account)
     .bind(&ids)
-    .execute(&mut *transaction)
+    .fetch_all(&mut *transaction)
     .await?;
     let rows: Vec<TitleRow> = sqlx::query_as(
         "SELECT title_id, is_new FROM account_title WHERE account_id = $1 ORDER BY title_id",
@@ -78,6 +80,7 @@ pub async fn earn_account_titles(
                 title: u32::try_from(title)
                     .map_err(|_| DbError::OutOfRange { field: TITLE_FIELD })?,
                 is_new,
+                just_earned: just_earned.contains(&title),
             })
         })
         .collect()
@@ -172,18 +175,23 @@ mod infra_tests {
             (first, other, cleared, missing)
         })
         .await;
-        let new = |title| AccountTitle {
+        let earned = |title| AccountTitle {
             title,
             is_new: true,
+            just_earned: true,
+        };
+        let new = |title| AccountTitle {
+            just_earned: false,
+            ..earned(title)
         };
         let seen = |title| AccountTitle {
-            title,
             is_new: false,
+            ..new(title)
         };
-        assert_eq!(first, [new(STOIC)]);
+        assert_eq!(first, [earned(STOIC)]);
         assert_eq!(
             other,
-            [new(STOIC), new(FRESH_START)],
+            [new(STOIC), earned(FRESH_START)],
             "the account's, by id"
         );
         assert_eq!(cleared, [seen(STOIC), seen(FRESH_START)]);

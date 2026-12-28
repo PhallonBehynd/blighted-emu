@@ -870,6 +870,11 @@ impl CopyRule {
 /// water) 33 ms later (xp-potion-exit note, section 5).
 const DODGE_SLOT_VALUE: usize = 1;
 const DODGE_SLOT_BIT: u32 = 3;
+/// The input numbers of the mount's dash key: `mount_dash` (its press) and
+/// `mount_dash_depressed` (while it is held), by the rule of [`nw_formats::input_profile`] over
+/// the client's `defaultprofile.xml`.
+const MOUNT_DASH_INPUT: u32 = 547;
+const MOUNT_DASH_HELD_INPUT: u32 = 504;
 /// The input numbers of the quick slot keys 1 to 4 (`Use_Quickslot_1` to `Use_Quickslot_4`,
 /// [`nw_formats::input_profile`]), each set in one record per press. Observed: the retail potion
 /// press of `newchar-linux-2026-09-12` (516.87 s) set `Use_Quickslot_1` and the server used the
@@ -1006,6 +1011,14 @@ impl InputRecord {
     /// Whether the player holds the dodge key in this record.
     pub fn dodging(&self) -> bool {
         self.slot_bit(DODGE_SLOT_VALUE, DODGE_SLOT_BIT)
+    }
+
+    /// Whether the mount's dash key is down in this record: its press `mount_dash` or its hold
+    /// `mount_dash_depressed`, the two inputs `playeractions_mount.actionlist` `MountDashToggle`
+    /// and `MountDash` read. The default keyboard puts them on the dodge key; a pad and a
+    /// player's own key bindings do not.
+    pub fn mount_dash_held(&self) -> bool {
+        self.input_on(MOUNT_DASH_INPUT) || self.input_on(MOUNT_DASH_HELD_INPUT)
     }
 
     /// The quick slot key (0 to 3) whose press this record holds ([`QUICK_SLOT_KEYS`]).

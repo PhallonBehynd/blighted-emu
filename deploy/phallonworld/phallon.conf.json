@@ -1,0 +1,7 @@
+{
+  "productName": "PhallonWorld Launcher",
+  "mainBinaryName": "PhallonWorldLauncher",
+  "identifier": "example.phallonworld.launcher",
+  "app": { "windows": [ { "label": "main", "title": "PhallonWorld launcher", "width": 1080, "height": 720, "minWidth": 420, "minHeight": 520, "center": true } ] },
+  "bundle": { "createUpdaterArtifacts": false, "publisher": "PhallonWorld (community build of Blighted Emu)", "shortDescription": "PhallonWorld launcher", "homepage": "https://phallonworld.example:8443/" }
+}

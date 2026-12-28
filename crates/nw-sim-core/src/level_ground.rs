@@ -132,9 +132,51 @@ impl<T: Ground> LevelGround<T> {
     }
 }
 
+/// The lines across the round bottom on which a gap's two sides are looked for.
+const GAP_LINES: u8 = 4;
+/// How far from the centre a gap's sides are looked for, as a share of the round bottom's radius:
+/// over a gap of this width a bottom of 0.41 m sinks 8 cm in, and a wider one may hold a body.
+const GAP_HALF_SHARE: f32 = 0.6;
+
+impl<T: Ground> LevelGround<T> {
+    /// The floor that holds a round bottom of radius `radius_m` with its feet at `x`, `y`, `z`
+    /// over a gap it is too wide for: `centre` is the floor in the gap, and two opposite points
+    /// at [`GAP_HALF_SHARE`] of its radius both have a floor more than `rise_m` over that, at the feet or below. The
+    /// lower of the two sides; `None` over any wider drop.
+    ///
+    /// Live 2026-12-28 00:50:43 UTC, the bridge at 11365.5 5548.2: two pieces of its floor leave
+    /// a crack about 0.2 m wide. A vault ended over it, the rests on the crack's edges were
+    /// refused as too high over the floor 4 m down in it, and the body went through the bridge.
+    fn over_gap(
+        &self,
+        [x, y, z]: [f32; 3],
+        centre: Option<f32>,
+        radius_m: f32,
+        rise_m: f32,
+    ) -> Option<f32> {
+        let side = |dx: f32, dy: f32| {
+            self.floor_at(x + dx, y + dy, z).filter(|floor| {
+                *floor <= z + rise_m && centre.is_none_or(|centre| *floor > centre + rise_m)
+            })
+        };
+        (0..GAP_LINES)
+            .filter_map(|line| {
+                let angle = std::f32::consts::PI * f32::from(line) / f32::from(GAP_LINES);
+                let half_m = radius_m * GAP_HALF_SHARE;
+                let (dx, dy) = (half_m * angle.cos(), half_m * angle.sin());
+                Some(side(dx, dy)?.min(side(-dx, -dy)?))
+            })
+            .reduce(f32::max)
+    }
+}
+
 impl<T: Ground> Ground for LevelGround<T> {
     fn height_at(&self, x: f32, y: f32) -> Option<f32> {
         self.terrain.height_at(x, y)
+    }
+
+    fn set_plant(&self, x: f32, y: f32, standing: bool) -> usize {
+        self.terrain.set_plant(x, y, standing) + self.collision.set_plant(x, y, standing)
     }
 
     /// The structure's floor under the feet ([`CollisionIndex::floor_at`]) when it is above the
@@ -155,9 +197,16 @@ impl<T: Ground> Ground for LevelGround<T> {
     /// ([`CollisionIndex::round_floor_at`]) when it is above the terrain's, else the terrain's,
     /// the structures' rest on an edge or a corner with its feet at most `rise_m` over the floor
     /// under the centre and that rim at most a radius over the feet `z` (the centre of the bottom
-    /// sphere there); never under the floor under the centre.
+    /// sphere there); never under the floor under the centre. A gap that is narrower than the
+    /// round bottom counts as closed ([`Self::over_gap`]).
     fn round_floor_at(&self, x: f32, y: f32, z: f32, radius_m: f32, rise_m: f32) -> Option<f32> {
         let under_centre = self.floor_at(x, y, z);
+        let under_centre = match under_centre {
+            Some(floor) if z - floor <= rise_m => under_centre,
+            _ => self
+                .over_gap([x, y, z], under_centre, radius_m, rise_m)
+                .or(under_centre),
+        };
         let tops = RestTops {
             rim_feet: under_centre.map_or(z + FLOOR_SEARCH_ABOVE_M, |floor| floor + rise_m),
             rim: z + radius_m,
@@ -321,6 +370,53 @@ mod tests {
             ..LevelCollision::default()
         });
         LevelGround::new(FlatGround(TERRAIN_Z), Arc::new(collision))
+    }
+
+    /// Two decks with a crack of `width_m` between them, over flat terrain.
+    fn cracked(width_m: f32) -> LevelGround<FlatGround> {
+        let body = |side: f32| {
+            let mut place = IDENTITY_AFFINE;
+            place[0][3] = side * (5.0 + width_m / 2.0);
+            place[2][3] = DECK_Z - 0.5;
+            Body { geometry: 0, place }
+        };
+        let collision = CollisionIndex::new(LevelCollision {
+            level: "ftue_v2".to_owned(),
+            geometries: vec![Geometry::Box {
+                half_extents: [5.0, 5.0, 0.5],
+            }],
+            bodies: vec![body(-1.0), body(1.0)],
+            ..LevelCollision::default()
+        });
+        LevelGround::new(FlatGround(TERRAIN_Z), Arc::new(collision))
+    }
+
+    #[test]
+    fn a_body_does_not_fall_into_a_crack_narrower_than_itself() {
+        const RADIUS_M: f32 = 0.41;
+        const RISE_M: f32 = 0.376;
+        let floor = |width_m: f32, x: f32, z: f32| {
+            cracked(width_m)
+                .round_floor_at(x, 0.0, z, RADIUS_M, RISE_M)
+                .expect("a floor")
+        };
+        for feet in [DECK_Z, DECK_Z + 0.2, DECK_Z + 3.0] {
+            let held = floor(0.2, 0.0, feet);
+            assert!((held - DECK_Z).abs() < 0.06, "{feet}: {held}");
+        }
+        for width_m in [0.86, 1.2] {
+            let wide = floor(width_m, 0.0, DECK_Z);
+            assert!(
+                (wide - TERRAIN_Z).abs() < TOLERANCE,
+                "a gap of {width_m} is open: {wide}"
+            );
+        }
+        // Over the outer edge of a deck, nothing on its other side holds.
+        let past_edge = floor(0.2, 10.4, DECK_Z);
+        assert!(past_edge < DECK_Z - 1.0, "{past_edge}");
+        // Below the decks the crack is no floor.
+        let below = floor(0.2, 0.0, DECK_Z - 5.0);
+        assert!((below - TERRAIN_Z).abs() < TOLERANCE, "{below}");
     }
 
     /// A mob may not stand in the deck box, nor on a deck marked as no floor, nor in a gate

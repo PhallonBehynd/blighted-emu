@@ -1675,6 +1675,18 @@ impl CombatData {
             .get(&(table.to_lowercase(), damage_id.to_lowercase()))
     }
 
+    /// The attack row of the table of `row` whose `DamageID` has the CRC-32 `damage_id` (of the
+    /// lowercase id): the row a passive deals in place of `row` (`DamageTableRowOverride`).
+    pub fn attack_in_place(&self, row: &AttackRow, damage_id: u32) -> Option<&AttackRow> {
+        let table = row.table.to_lowercase();
+        self.table_attacks
+            .iter()
+            .find(|((own, _), other)| {
+                *own == table && RowKey::of(&other.table, &other.damage_id).row == damage_id
+            })
+            .map(|(_, other)| other)
+    }
+
     /// The attack row of a mob's strike: the row `damage_id` of its damage table `table`, else,
     /// for a row named `<base>_Slash` that the table does not hold, the table's own row `<base>`.
     ///

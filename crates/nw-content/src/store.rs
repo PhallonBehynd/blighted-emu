@@ -16,15 +16,18 @@
 //!
 //! The store also sells the consumables of [`SOLD_TOKENS`], those this server can honour: the
 //! barbershop token, which the barber spends (6420), and the boost tokens whose status effects
-//! the sim applies (the 5818 debit starts the effect, [`EffectTokens`]): gathering experience,
-//! weapon experience, territory standing and gathering yield. Not sold: the season experience
-//! boost (the sim has no season pass), the emote entitlements (the sim plays a free emote, or
-//! one that an account holds: [`crate::emotes`]), the dyes and the season pass tiers (Observed,
-//! catalog of `buy_barbertoken_and_change_style`).
+//! the sim applies (the 5818 debit starts the effect, [`EffectTokens`]).
+//!
+//! Since 2026-12-28 (the user: "make sure players can purchase the augments and fireworks and
+//! emotes and dyes for free") it sells every gear and mount dye ([`sold_dyes`]) and every emote
+//! ([`sold_emotes`]) that has a product too. Not sold: camp and house goods, crests, mount gear,
+//! bundles and the season pass (Observed, catalog of `buy_barbertoken_and_change_style`).
 
 use std::collections::{BTreeMap, HashMap};
 
-use nw_protocol::store_api::{StoreEntitlement, StoreMount, StoreTable, StoreToken};
+use nw_protocol::store_api::{
+    RENAME_TOKEN, StoreEntitlement, StoreMount, StoreTable, StoreToken, StoreUnlock,
+};
 
 use crate::bundle::english;
 use crate::generated::{EntitlementData, StoreProductData, Tables};
@@ -55,8 +58,20 @@ struct SoldToken {
     list_price: u32,
 }
 
+/// The name of the name change (the client's own text `character_rename`, which no product uses).
+const RENAME_NAME: &str = "Name Change";
 /// The `RewardType` of an entitlement that starts a status effect (its `Reward(s)`).
 const STATUS_EFFECT_REWARD: &str = "StatusEffect";
+/// The emote products whose id and name share nothing with their entitlement's.
+const RENAMED_EMOTES: [(&str, &str); 2] = [
+    ("Emote_FireSpin", "Ent_Emote_FireSpinDance"),
+    (
+        "Emote_Premium_SnowballThrow",
+        "Ent_PremiumEmote_SnowballThrow",
+    ),
+];
+/// How the name text of a pack of ten of a dye ends.
+const DYE_PACK_SUFFIX: &str = "_x10_name";
 /// Boost tokens per retail purchase (Observed: each boost offer of the catalog holds 5).
 const BOOST_TOKENS: u32 = 5;
 /// The listed price of a boost token offer (Observed: `originalPrice` 5000 on each).
@@ -69,7 +84,16 @@ const BOOST_PRICE: u32 = 5_000;
 /// `Token_GatheringXP_Boost`, `Token_WeaponXP_Boost`, `Token_TerritoryStanding_Boost` and
 /// `Token_Proficiency_Boost`, each 5 of its `Ent_StatusEffect_Token_*` named as here, listed at
 /// 5000.
-const SOLD_TOKENS: [SoldToken; 5] = [
+const SOLD_TOKENS: [SoldToken; 13] = [
+    // This server's own: a name change, for nothing ([`RENAME_TOKEN`]).
+    SoldToken {
+        entitlement: RENAME_TOKEN,
+        reward_type: "TransmogToken",
+        name: RENAME_NAME,
+        product: "Token_Transmog_X1",
+        amount: 1,
+        list_price: 0,
+    },
     SoldToken {
         entitlement: "Ent_Barbershop_Token",
         reward_type: "BarbershopToken",
@@ -107,6 +131,62 @@ const SOLD_TOKENS: [SoldToken; 5] = [
         reward_type: STATUS_EFFECT_REWARD,
         name: "Proficiency Boost Token",
         product: "Token_Proficiency_Boost",
+        amount: BOOST_TOKENS,
+        list_price: BOOST_PRICE,
+    },
+    SoldToken {
+        entitlement: "Ent_StatusEffect_Token_Season_1",
+        reward_type: STATUS_EFFECT_REWARD,
+        name: "Season XP Boost Token",
+        product: "Token_SeasonXP_Boost",
+        amount: BOOST_TOKENS,
+        list_price: BOOST_PRICE,
+    },
+    SoldToken {
+        entitlement: "PremiumEmote_Firework1",
+        reward_type: STATUS_EFFECT_REWARD,
+        name: "Firework Permit 1",
+        product: "Emote_Premium_Firework1",
+        amount: BOOST_TOKENS,
+        list_price: BOOST_PRICE,
+    },
+    SoldToken {
+        entitlement: "PremiumEmote_Firework2",
+        reward_type: STATUS_EFFECT_REWARD,
+        name: "Firework Permit 2",
+        product: "Emote_Premium_Firework2",
+        amount: BOOST_TOKENS,
+        list_price: BOOST_PRICE,
+    },
+    SoldToken {
+        entitlement: "PremiumEmote_Firework3",
+        reward_type: STATUS_EFFECT_REWARD,
+        name: "Firework Permit 3",
+        product: "Emote_Premium_Firework3",
+        amount: BOOST_TOKENS,
+        list_price: BOOST_PRICE,
+    },
+    SoldToken {
+        entitlement: "PremiumEmote_Firework4",
+        reward_type: STATUS_EFFECT_REWARD,
+        name: "Firework Permit 4",
+        product: "Emote_Premium_Firework4",
+        amount: BOOST_TOKENS,
+        list_price: BOOST_PRICE,
+    },
+    SoldToken {
+        entitlement: "PremiumEmote_Firework5",
+        reward_type: STATUS_EFFECT_REWARD,
+        name: "Firework Permit 5",
+        product: "Emote_Premium_Firework5",
+        amount: BOOST_TOKENS,
+        list_price: BOOST_PRICE,
+    },
+    SoldToken {
+        entitlement: "Ent_PremiumEmote_WitchBroom",
+        reward_type: STATUS_EFFECT_REWARD,
+        name: "Witch Broom Permit",
+        product: "Emote_Premium_WitchBroom",
         amount: BOOST_TOKENS,
         list_price: BOOST_PRICE,
     },
@@ -269,10 +349,184 @@ pub fn store_table(tables: &Tables, text: &BTreeMap<String, String>) -> StoreTab
         .iter()
         .flat_map(|table| &table.rows)
         .collect();
+    let mut tokens = sold_tokens(&rows, &product_rows, text);
+    tokens.extend(sold_dyes(&rows, &product_rows, text));
     StoreTable {
-        tokens: sold_tokens(&rows, &product_rows, text),
+        tokens,
+        emotes: sold_emotes(tables, &rows, &product_rows, text),
         ..store_table_of(&rows, text, &mount_names, &products)
     }
+}
+
+/// The `RewardType` of a gear dye, a mount dye and an emote, and the `StoreProductType` of the
+/// products of each.
+const DYES: [(&str, &str); 2] = [("ItemDye", "ItemDyePack"), ("ItemMountDye", "MountDye")];
+const EMOTE: (&str, &str) = ("Emote", "Emote");
+/// Dyes per purchase (our choice: enough for two whole sets of one color).
+const DYES_PER_PURCHASE: u32 = 10;
+/// The listed price of a dye offer (our choice: no retail dye offer was recorded).
+const DYE_PRICE: u32 = 1_000;
+/// After the item id in the name key of a mount dye (`@DyeA032_Mounts_MasterName`).
+const DYE_NAME_SUFFIX: &str = "_MasterName";
+/// Between the emotes of one entitlement (`thumbs`).
+const REWARDS_SEPARATOR: char = '+';
+
+/// `id` without what differs between the names of one thing in two tables: case, `_`, and the
+/// `Ent`, `StoreItem`, `Emote`, `Dye` and `MountDye` before it (and the misspelt `MoundDye`).
+fn bare(id: &str) -> String {
+    let mut bare = id.to_lowercase().replace(['_', ' ', '-'], "");
+    for before in ["ent", "storeitem", "emote", "mountdye", "mounddye", "dye"] {
+        if let Some(rest) = bare.strip_prefix(before).filter(|rest| !rest.is_empty()) {
+            bare = rest.to_owned();
+        }
+    }
+    bare
+}
+
+/// The enabled products of `products` of type `kind`.
+fn products_of<'p>(products: &[&'p StoreProductData], kind: &str) -> Vec<&'p StoreProductData> {
+    products
+        .iter()
+        .copied()
+        .filter(|row| row.is_enabled != 0 && row.store_product_type == kind)
+        .collect()
+}
+
+/// Whether two table cells name the same text.
+fn same_text(one: &str, other: &str) -> bool {
+    let key = |cell: &str| cell.trim_start_matches('@').to_lowercase();
+    key(one) == key(other)
+}
+
+/// The dyes the store sells: each enabled consumable dye entitlement whose product is found by
+/// its name. A gear dye `gold_dye` has the product `gold_dye` or `Dye_Gold`; a mount dye of the
+/// item `DyeA032_Mounts` the one with the item's display name.
+fn sold_dyes(
+    rows: &[&EntitlementData],
+    products: &[&StoreProductData],
+    text: &BTreeMap<String, String>,
+) -> Vec<StoreToken> {
+    let mut sold = Vec::new();
+    for (reward, kind) in DYES {
+        let products = products_of(products, kind);
+        for row in rows {
+            if !row.is_enabled
+                || row.is_consumable != Some(true)
+                || row.reward_type.as_deref() != Some(reward)
+            {
+                continue;
+            }
+            let id = row.unique_tag_id.to_lowercase();
+            let color = bare(id.trim_end_matches("_mounts").trim_end_matches("_dye"));
+            let dye_name = row
+                .reward_s
+                .as_deref()
+                .map(|item| format!("{}{DYE_NAME_SUFFIX}", item.trim()));
+            let named = products.iter().find(|product| {
+                bare(product.unique_tag_id.trim_end_matches("_dye")) == color
+                    || dye_name
+                        .as_deref()
+                        .is_some_and(|name| same_text(name, &product.display_name))
+            });
+            // Some dyes have a pack of ten only (`Dye_Gold_X10`, named `@gold_dye_x10_name`).
+            let pack = format!("@{id}{DYE_PACK_SUFFIX}");
+            let Some(product) = named.or_else(|| {
+                products
+                    .iter()
+                    .find(|product| product.display_name.eq_ignore_ascii_case(&pack))
+            }) else {
+                continue;
+            };
+            let name = english(text, &product.display_name).unwrap_or(&product.unique_tag_id);
+            sold.push(StoreToken {
+                token: StoreEntitlement {
+                    entitlement: row.unique_tag_id.clone(),
+                    name: name.to_owned(),
+                },
+                product: product.unique_tag_id.clone(),
+                product_name: name.to_owned(),
+                amount: DYES_PER_PURCHASE,
+                list_price: DYE_PRICE,
+            });
+        }
+    }
+    sold
+}
+
+/// The emotes the store sells: each emote product with the enabled entitlement whose id, or
+/// whose emote's id or display name, is the product's.
+fn sold_emotes(
+    tables: &Tables,
+    rows: &[&EntitlementData],
+    products: &[&StoreProductData],
+    text: &BTreeMap<String, String>,
+) -> Vec<StoreUnlock> {
+    let names: HashMap<String, &str> = tables
+        .emote_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter(|row| row.is_enabled != 0)
+        .map(|row| (row.unique_tag_id.to_lowercase(), row.display_name.as_str()))
+        .collect();
+    let emotes: Vec<(&EntitlementData, Vec<&str>)> = rows
+        .iter()
+        .filter(|row| row.is_enabled && row.reward_type.as_deref() == Some(EMOTE.0))
+        .filter_map(|row| {
+            let rewards: Vec<&str> = row
+                .reward_s
+                .as_deref()?
+                .split(REWARDS_SEPARATOR)
+                .map(str::trim)
+                .filter(|emote| names.contains_key(&emote.to_lowercase()))
+                .collect();
+            (!rewards.is_empty()).then_some((*row, rewards))
+        })
+        .collect();
+    let mut sold: Vec<StoreUnlock> = Vec::new();
+    for product in products_of(products, EMOTE.1) {
+        let id = bare(&product.unique_tag_id);
+        let found = emotes
+            .iter()
+            .find(|(row, rewards)| {
+                bare(&row.unique_tag_id) == id || rewards.iter().any(|emote| bare(emote) == id)
+            })
+            .or_else(|| {
+                emotes.iter().find(|(_, rewards)| {
+                    rewards.iter().any(|emote| {
+                        names
+                            .get(&emote.to_lowercase())
+                            .is_some_and(|name| same_text(name, &product.display_name))
+                    })
+                })
+            });
+        let found = found.or_else(|| {
+            let (_, entitlement) = RENAMED_EMOTES
+                .iter()
+                .find(|(renamed, _)| *renamed == product.unique_tag_id)?;
+            emotes
+                .iter()
+                .find(|(row, _)| row.unique_tag_id == *entitlement)
+        });
+        let Some((row, _)) = found else {
+            continue;
+        };
+        if sold
+            .iter()
+            .any(|emote| emote.unlock.entitlement == row.unique_tag_id)
+        {
+            continue;
+        }
+        sold.push(StoreUnlock {
+            unlock: StoreEntitlement {
+                entitlement: row.unique_tag_id.clone(),
+                name: english(text, &product.display_name)
+                    .unwrap_or(&product.unique_tag_id)
+                    .to_owned(),
+            },
+            product: product.unique_tag_id.clone(),
+        });
+    }
+    sold
 }
 
 /// The tokens of [`SOLD_TOKENS`] that the game data has: an enabled consumable entitlement of
@@ -302,9 +556,13 @@ fn sold_tokens(
                     name: sold.name.to_owned(),
                 },
                 product: sold.product.to_owned(),
-                product_name: english(text, &product.display_name)
-                    .unwrap_or(sold.product)
-                    .to_owned(),
+                product_name: if sold.entitlement == RENAME_TOKEN {
+                    sold.name.to_owned()
+                } else {
+                    english(text, &product.display_name)
+                        .unwrap_or(sold.product)
+                        .to_owned()
+                },
                 amount: sold.amount,
                 list_price: sold.list_price,
             })
@@ -349,6 +607,7 @@ pub fn store_table_of(
     required.dedup();
     StoreTable {
         tokens: Vec::new(),
+        emotes: Vec::new(),
         mounts: sold
             .iter()
             .filter_map(|row| {
@@ -588,8 +847,10 @@ mod tests {
             "Weapon XP Boost Token".to_owned(),
         )]);
         let sold = sold_tokens(&[&weapon, &season], &[&products[0], &products[1]], &text);
+        assert_eq!(sold.len(), 2);
+        assert_eq!(sold[1].token.entitlement, SEASON);
         assert_eq!(
-            sold,
+            sold[..1],
             [StoreToken {
                 token: StoreEntitlement {
                     entitlement: WEAPON.to_owned(),
@@ -599,8 +860,7 @@ mod tests {
                 product_name: "Weapon XP Boost Token".to_owned(),
                 amount: BOOST_TOKENS,
                 list_price: BOOST_PRICE,
-            }],
-            "the season boost is not sold: the sim has no season pass"
+            }]
         );
         let tokens = EffectTokens::build([(WEAPON, "Token_Weapon_1"), (SEASON, "Token_Season_1")]);
         assert_eq!(
@@ -632,5 +892,79 @@ mod tests {
         );
         assert_eq!(products.of("Mount_MTX_8_lion_Plain", LION_NAME), None);
         assert_eq!(products.of("Mount_MTX_1_wolf", "@nothing"), None);
+    }
+
+    /// The dyes the game has no store product for (gifts of Amazon and the consoles): the client's
+    /// store cannot show them.
+    fn without_product(reward: &str) -> &'static [&'static str] {
+        if reward == "ItemDye" {
+            &[
+                "shipgray_dye",
+                "twitchpurple_dye",
+                "primeblue_dye",
+                "amazonorange_dye",
+                "Ent_Dye_XboxGreen",
+                "Ent_Dye_PlaystationBlue",
+                "Ent_Dye_PCRed",
+            ]
+        } else {
+            &[]
+        }
+    }
+
+    /// The user, 2026-12-28: every dye, firework, augment and emote of the store can be got.
+    #[test]
+    fn the_store_sells_every_dye_and_emote_of_the_game() {
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let table = store_table(&bundle.tables, &bundle.text);
+        let rows: Vec<&EntitlementData> = bundle
+            .tables
+            .entitlement_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .collect();
+        for (reward, _) in DYES {
+            let missing: Vec<&str> = rows
+                .iter()
+                .filter(|row| row.is_enabled && row.reward_type.as_deref() == Some(reward))
+                .map(|row| row.unique_tag_id.as_str())
+                .filter(|id| table.token_of(id).is_none())
+                .collect();
+            assert_eq!(missing, without_product(reward), "{reward}");
+        }
+        for sold in &SOLD_TOKENS {
+            assert!(
+                table.token_of(sold.entitlement).is_some(),
+                "{}",
+                sold.entitlement
+            );
+        }
+        let products: Vec<&StoreProductData> = bundle
+            .tables
+            .store_product_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .collect();
+        let unsold: Vec<&str> = products_of(&products, EMOTE.1)
+            .iter()
+            .map(|product| product.unique_tag_id.as_str())
+            .filter(|id| !table.emotes.iter().any(|emote| emote.product == *id))
+            .collect();
+        // One is three emotes in one, the other's entitlement is switched off in the game data.
+        assert_eq!(
+            unsold,
+            ["Emote_HearSeeSpeakNoEvil", "Ent_Emote_Viking_Walk"]
+        );
+        // One product is one offer: the client finds an offer by its product.
+        let mut offered: Vec<&str> = table
+            .tokens
+            .iter()
+            .map(|token| token.product.as_str())
+            .collect();
+        offered.extend(table.emotes.iter().map(|emote| emote.product.as_str()));
+        let count = offered.len();
+        offered.sort_unstable();
+        offered.dedup();
+        assert_eq!(offered.len(), count);
     }
 }

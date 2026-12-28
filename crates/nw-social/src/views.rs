@@ -399,12 +399,18 @@ impl SocialWorld {
     }
 
     /// The members whose group entity holds the place of `character`: its raid group's in a
-    /// raid, none outside one. Retail (Observed): open-world raids send every member's place
+    /// raid, else its group's. Retail (Observed): open-world raids send every member's place
     /// (`raid_group_influence_race`, 17,070 group bodies), plain open-world groups none (73,600
-    /// group bodies of two playthroughs); the rule that starts them is Unknown.
+    /// group bodies of two playthroughs); the rule that starts them is Unknown. This server sends
+    /// them in every group: live 2026-12-25, the compass of a member of a plain group showed
+    /// another at the distance to the level's origin (9.7 km), and the map showed no icon.
     fn group_entity_viewers(&self, character: Uuid) -> Vec<Uuid> {
         self.raid_seat(character)
             .map(|(raid, group)| raid.members_of(group))
+            .or_else(|| {
+                let group = self.people.get(&character)?.group?;
+                Some(self.groups.get(&group)?.members.clone())
+            })
             .unwrap_or_default()
     }
 
@@ -738,7 +744,8 @@ impl SocialWorld {
         Some((
             group.id,
             GroupDataState::whole(*group.id.as_bytes(), &members)
-                .with_pings(&self.pings_seen_by(character, &members)),
+                .with_pings(&self.pings_seen_by(character, &members))
+                .with_places(|member| self.group_place_of(member)),
         ))
     }
 }
@@ -1157,18 +1164,18 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_group_member_place_sends_nothing() {
-        let mut world = group_of_two("sim-a", "sim-a");
-        assert!(moved(&mut world, 2, "sim-a", east_of_start(0.0)).is_empty());
-        let (_, state) = world
-            .group_entity_view(character(1))
-            .expect("a group entity");
+    fn a_plain_group_member_place_goes_to_every_member() {
+        let mut world = group_of_two("sim-a", "sim-b");
+        let effects = moved(&mut world, 2, "sim-b", east_of_start(0.0));
+        let at = position(east_of_start(0.0));
+        for member in [character(1), character(2)] {
+            let state = one_state(&effects, member);
+            assert_eq!(state.places[1].place.absolute, Some(at), "{member}");
+            assert_eq!(state.places[0].place, GroupPlace::default(), "no place yet");
+        }
         assert!(
-            state
-                .places
-                .iter()
-                .all(|slot| slot.place == GroupPlace::default()),
-            "a plain group holds no places"
+            moved(&mut world, 2, "sim-b", east_of_start(0.0)).is_empty(),
+            "an unchanged place sends nothing"
         );
     }
 

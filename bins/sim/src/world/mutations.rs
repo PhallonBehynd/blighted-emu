@@ -22,11 +22,12 @@
 //!   ([`SimWorld::mutation_kill_loot`]); a completed run grants the difficulty's completion event
 //!   and raises the players' rank ([`SimWorld::complete_mutated_instance`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use nw_bus::InstanceStay;
 use nw_content::instances::InstanceMode;
+use nw_content::loot::DropGearScore;
 use nw_content::mutations::{AppliedEffect, MutationCatalog, MutationContext, MutationWeek};
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::{
@@ -339,7 +340,13 @@ impl SimWorld {
 
     /// The items of the mutation's injected creature tables for a kill by player `killer` of
     /// mob `mob`, rolled with the mutation's tags; none outside a mutated instance.
-    pub(super) fn mutation_kill_loot(&mut self, killer: u64, mob: u64) -> Vec<(String, u32)> {
+    /// Their gear score hints go into `hints`.
+    pub(super) fn mutation_kill_loot(
+        &mut self,
+        killer: u64,
+        mob: u64,
+        hints: &mut BTreeMap<String, DropGearScore>,
+    ) -> Vec<(String, u32)> {
         let Some(context) = self.instance_mutation().cloned() else {
             return Vec::new();
         };
@@ -359,7 +366,10 @@ impl SimWorld {
             .collect();
         rolls
             .into_iter()
-            .flat_map(|rolled| self.limit_loot(killer, rolled))
+            .flat_map(|rolled| {
+                hints.extend(rolled.gear_scores.clone());
+                self.limit_loot(killer, rolled)
+            })
             .collect()
     }
 

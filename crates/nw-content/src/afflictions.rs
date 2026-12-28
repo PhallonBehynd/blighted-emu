@@ -464,6 +464,12 @@ impl AfflictionRules {
         self.kinds.iter().find(|known| known.crc == kind)
     }
 
+    /// Whether the ability that effect `crc` equips runs by these rules.
+    pub fn runs(&self, crc: u32) -> bool {
+        self.abilities.iter().any(|ability| ability.holder == crc)
+            || self.equips.iter().any(|(holder, _)| *holder == crc)
+    }
+
     /// What a hit of attack row `row` adds, before the absorption; `None` for a row that adds
     /// no affliction.
     pub fn hit_gain(&self, row: RowKey) -> Option<AfflictionGain> {

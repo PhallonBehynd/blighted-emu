@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_TheThirst"
+base = "PerkCharm_DurDebuff"
+notes = "@place-of:CompassT4"
+name = "@AC_TheThirst"
+description = "@AD_TheThirst"
+icon_path = "lyshineui/images/icons/items/consumable/foodcondext5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodcondext5.png"
+weight = 0.0

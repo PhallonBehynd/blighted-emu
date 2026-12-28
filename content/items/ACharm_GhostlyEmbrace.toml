@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_GhostlyEmbrace"
+base = "PerkCharm_DurBleed"
+notes = "@place-of:MeasuringVesselT5"
+name = "@AC_GhostlyEmbrace"
+description = "@AD_GhostlyEmbrace"
+icon_path = "lyshineui/images/icons/items/resource/shard_bow.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/shard_bow.png"
+weight = 0.0

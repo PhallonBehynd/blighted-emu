@@ -35,7 +35,8 @@ use nw_messages::generic_invite::{
 use nw_messages::{DeathRecapForAllMsg, FacetHeader, MessageError};
 
 use crate::activity::{
-    Act, BotSight, MatchEnd, MatchGoal, Proof, Step, gm_done, matchmaking_shows, step,
+    Act, BotSight, LEAVE_MATCH, MatchEnd, MatchGoal, Proof, Step, gm_done, leave_match_step,
+    matchmaking_shows, step,
 };
 use crate::play::{PlayReport, Verdict};
 use crate::view::{GameModeView, WorldView};
@@ -344,9 +345,16 @@ fn invite_call(
 /// The steps of the bot of `seat` in a duel of the two bots of its board: god mode off, the
 /// meeting (the invitee's teleport next to the inviter), the invite (3404) and its accept
 /// (3406), the fight to the duel's end and the leave of the mode.
-pub fn duel_steps(seat: &ArenaSeat) -> Vec<Step> {
+/// With `arena` (its CRC) the server takes the two into an arena match: they ready up, fight it
+/// to its end and leave it.
+pub fn duel_steps(seat: &ArenaSeat, arena: Option<u32>) -> Vec<Step> {
     let duel = duel_mode();
+    let fought = arena.unwrap_or(duel);
     let mut steps = vec![gm_done("!god off".to_owned())];
+    if arena.is_some() {
+        // A new character is below the lowest level of a duel (10).
+        steps.push(gm_done("!level 20".to_owned()));
+    }
     if seat.number() == INVITER {
         let keeper = seat.clone();
         steps.push(step(
@@ -378,7 +386,7 @@ pub fn duel_steps(seat: &ArenaSeat) -> Vec<Step> {
                         .world
                         .generic_invite()
                         .is_some_and(|(_, activity)| activity == duel)
-                        || sight.matchmaking.active.contains(&duel)
+                        || sight.matchmaking.active.contains(&fought)
                 },
                 "the duel invite in the own invite state, or the duel",
             ),
@@ -388,7 +396,7 @@ pub fn duel_steps(seat: &ArenaSeat) -> Vec<Step> {
             "the other bot accepts and the duel starts",
             Vec::new(),
             matchmaking_shows(
-                move |matchmaking| matchmaking.active.contains(&duel),
+                move |matchmaking| matchmaking.active.contains(&fought),
                 "the duel in the own participant state",
             ),
             DUEL_START_WAIT,
@@ -429,11 +437,28 @@ pub fn duel_steps(seat: &ArenaSeat) -> Vec<Step> {
                 })
             }))],
             invite_proof(
-                move |sight| sight.matchmaking.active.contains(&duel),
+                move |sight| sight.matchmaking.active.contains(&fought),
                 "the duel in the own participant state",
             ),
             DUEL_START_WAIT,
         ));
+    }
+    if let Some(arena) = arena {
+        steps.push(step(
+            "play the duel's arena match to its end (script state 2)",
+            vec![Act::PlayMatch {
+                end: MatchEnd::ScriptState {
+                    mode: arena,
+                    state: ARENA_ENDED_STATE,
+                },
+                goal: MatchGoal::Fight { ready_up: true },
+                longest: DUEL_LONGEST,
+            }],
+            Proof::Sent,
+            Duration::ZERO,
+        ));
+        steps.push(leave_match_step(arena, LEAVE_MATCH));
+        return steps;
     }
     steps.push(step(
         "fight the duel to its end (script state 0)",
@@ -452,7 +477,7 @@ pub fn duel_steps(seat: &ArenaSeat) -> Vec<Step> {
         "leave the duel: the mode gone from the own participant state",
         Vec::new(),
         matchmaking_shows(
-            move |matchmaking| !matchmaking.active.contains(&duel),
+            move |matchmaking| !matchmaking.active.contains(&fought),
             "the duel gone from the own participant state",
         ),
         DUEL_LEAVE_WAIT,
@@ -1068,7 +1093,10 @@ mod tests {
     fn the_duel_steps_meet_invite_accept_fight_and_leave() {
         let seats = ArenaBoard::seats(DUELISTS, duel_mode());
         let what = |seat: &ArenaSeat| -> Vec<String> {
-            duel_steps(seat).into_iter().map(|step| step.what).collect()
+            duel_steps(seat, None)
+                .into_iter()
+                .map(|step| step.what)
+                .collect()
         };
         assert_eq!(
             what(&seats[INVITER]),

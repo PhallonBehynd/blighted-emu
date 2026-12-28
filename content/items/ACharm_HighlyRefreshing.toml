@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_HighlyRefreshing"
+base = "PerkCharm_Hammer_WreckingBall"
+notes = "@place-of:1hFlailCraftedDungeon3T4"
+name = "@AC_HighlyRefreshing"
+description = "@AD_HighlyRefreshing"
+icon_path = "lyshineui/images/icons/items/consumable/fooddexcont2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/fooddexcont2.png"
+weight = 0.0

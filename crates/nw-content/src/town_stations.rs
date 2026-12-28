@@ -94,6 +94,17 @@ pub enum TownStationsError {
 struct TableFile {
     slots: Vec<SlotRow>,
     slices: Vec<SliceRow>,
+    /// Local addition: the visible pieces of the slots.
+    #[serde(default)]
+    buildings: Vec<BuildingRow>,
+}
+
+#[derive(Deserialize)]
+struct BuildingRow {
+    slot: usize,
+    tier: u8,
+    asset: String,
+    place: String,
 }
 
 #[derive(Deserialize)]
@@ -146,9 +157,24 @@ pub struct TownStationSlice {
     pub members: Vec<Vec<u8>>,
 }
 
+/// A visible piece of a slot (its building, a torch on it): the station slices only offer the
+/// use, and the slices their spawners name are cards of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TownStationBuilding {
+    /// The slot, by its place in the table.
+    pub slot: usize,
+    /// The station tier ([`station_tier`]) that shows it.
+    pub tier: u8,
+    /// Its slice asset's id.
+    pub asset: [u8; ASSET_ID_LEN],
+    /// Its place state, as the bytes of one bundle member.
+    pub place: Vec<u8>,
+}
+
 /// The settlements' station slots and slices.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TownStations {
+    buildings: Vec<TownStationBuilding>,
     slots: Vec<TownStationSlot>,
     slices: Vec<TownStationSlice>,
 }
@@ -196,7 +222,22 @@ impl TownStations {
             .enumerate()
             .map(|(index, row)| slice(index, row))
             .collect::<Result<_, TownStationsError>>()?;
-        Ok(Self { slots, slices })
+        let buildings = file
+            .buildings
+            .iter()
+            .enumerate()
+            .map(|(index, row)| building(index, row))
+            .collect::<Result<_, TownStationsError>>()?;
+        Ok(Self {
+            buildings,
+            slots,
+            slices,
+        })
+    }
+
+    /// The visible pieces of every slot and tier.
+    pub fn buildings(&self) -> &[TownStationBuilding] {
+        &self.buildings
     }
 
     /// The slots.
@@ -222,6 +263,29 @@ impl TownStations {
         };
         of_look(slot.alt && wanted == TOP_STATION_TYPE).or_else(|| of_look(false))
     }
+}
+
+fn building(index: usize, row: &BuildingRow) -> Result<TownStationBuilding, TownStationsError> {
+    let bytes = |text: &str| {
+        hex::decode(text).map_err(|source| TownStationsError::Hex {
+            what: "building",
+            index,
+            source,
+        })
+    };
+    let asset = bytes(&row.asset)?;
+    let asset = <[u8; ASSET_ID_LEN]>::try_from(asset.as_slice()).map_err(|_| {
+        TownStationsError::AssetLen {
+            index,
+            len: asset.len(),
+        }
+    })?;
+    Ok(TownStationBuilding {
+        slot: row.slot,
+        tier: row.tier,
+        asset,
+        place: bytes(&row.place)?,
+    })
 }
 
 fn slice(index: usize, row: &SliceRow) -> Result<TownStationSlice, TownStationsError> {

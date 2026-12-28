@@ -135,6 +135,8 @@ const CRAFT_RANK: u32 = 200;
 pub(crate) const STEP_WAIT: Duration = Duration::from_secs(10);
 /// How long a gather or a fast travel may take: the gather time, the 10 s channel.
 pub(crate) const LONG_WAIT: Duration = Duration::from_secs(25);
+/// How long a gather may take: the mausoleum of `Quest_28009` ended after 34 s.
+const GATHER_WAIT: Duration = Duration::from_secs(60);
 /// How long the answer to an instance entry may take: the sim holds the request while the
 /// director starts an instance sim (`instance_request_timeout_ms` 65 s of `config/sim.toml`,
 /// the director's `start_wait_ms` 60 s). With 25 s a bot gave up at a door while every instance
@@ -1070,7 +1072,7 @@ pub fn capital_gather_steps(
             Proof::Accepted,
             STEP_WAIT,
         ),
-        step("the gather ends", Vec::new(), Proof::Ended, LONG_WAIT),
+        step("the gather ends", Vec::new(), Proof::Ended, GATHER_WAIT),
         step(
             "acknowledge the end of the gather",
             vec![Act::EndInteraction {
@@ -1213,7 +1215,7 @@ fn gather_of(
     });
     vec![
         step(what, before, Proof::Accepted, STEP_WAIT),
-        step("the gather ends", Vec::new(), Proof::Ended, LONG_WAIT),
+        step("the gather ends", Vec::new(), Proof::Ended, GATHER_WAIT),
         step(
             "acknowledge the end of the gather",
             vec![Act::EndInteraction { target_entity }],
@@ -1279,6 +1281,54 @@ fn craft(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
             "go to the {} station and open it",
             station.components.station_type
         ),
+        vec![
+            teleport(station.position),
+            Act::Interact {
+                request: InteractionRequest {
+                    target,
+                    target_entity: station.id,
+                    interaction: 0,
+                    kind: CRAFTING_STATION_KIND,
+                    gatherable: None,
+                },
+                name: Vec::new(),
+            },
+        ],
+    )
+}
+
+/// A craft of `item` with the first items its ingredients take, at a station of the level.
+pub(crate) fn craft_item(
+    data: &ActivityData<'_>,
+    recipes: &Recipes,
+    item: &str,
+) -> Result<Vec<Step>, String> {
+    let mut recipe = recipes
+        .making(item)
+        .ok_or_else(|| format!("no recipe makes {item}"))?
+        .clone();
+    let mut used: Vec<String> = Vec::new();
+    for ingredient in &mut recipe.ingredients {
+        let takes = recipes
+            .items_for(ingredient)
+            .into_iter()
+            .find(|item| !used.contains(item))
+            .ok_or_else(|| format!("no item for an ingredient of {item}"))?;
+        used.push(takes.clone());
+        ingredient.kind = IngredientKind::Item(takes);
+    }
+    let station = data
+        .world
+        .stations
+        .iter()
+        .find(|station| recipe.made_at(&station.components.station_type))
+        .ok_or_else(|| format!("no station of the level makes {item}"))?;
+    let mut target = [0; RAW_ID_LEN];
+    target[..size_of::<u64>()].copy_from_slice(&station.id.to_le_bytes());
+    craft_steps(
+        recipes,
+        &recipe,
+        format!("open the {} station", station.components.station_type),
         vec![
             teleport(station.position),
             Act::Interact {
@@ -2464,7 +2514,7 @@ pub fn catacombs_entry_steps(mode: &str, crc: u32) -> Vec<Step> {
 
 /// The words of the leave at a match's end, and of the leave of an earlier match the bot came
 /// back into at its login.
-const LEAVE_MATCH: &str = "leave the match (1980 Leave) and move back to the open world";
+pub(crate) const LEAVE_MATCH: &str = "leave the match (1980 Leave) and move back to the open world";
 const LEAVE_EARLIER_MATCH: &str =
     "leave an earlier match it came back into (1980 Leave), if any, and move back";
 
@@ -2472,7 +2522,7 @@ const LEAVE_EARLIER_MATCH: &str =
 /// proved by the move back: the mode gone from the own participant state and the open world's
 /// 1635 (arena flow study section 4.2). A player the server moved back already (the end of
 /// `Cleanup`) sends no leave.
-fn leave_match_step(crc: u32, what: &str) -> Step {
+pub(crate) fn leave_match_step(crc: u32, what: &str) -> Step {
     let sent = Rc::new(Cell::new(false));
     let noted = Rc::clone(&sent);
     step(

@@ -1413,6 +1413,16 @@ fn create_parent(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Whether `error`, or an error it comes from, is that a file does not exist: the table of a
+/// feature this server does not use, not a damaged one.
+pub fn is_missing_file(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// The content layout of this repository at the pinned build of `config/client-build.toml`, for
 /// the tests that read the live content: the content folder of [`content_dir`], a relative one
 /// from the repository folder (a test runs in its crate's folder).
@@ -1443,6 +1453,20 @@ mod tests {
     const README_SECTION: &str = "## Content data";
     /// The README table cells of the content files start with this.
     const README_TABLE_CELL: &str = "| `";
+
+    /// A table that is not there is told from one that does not read.
+    #[test]
+    fn a_missing_table_is_no_damaged_table() {
+        use crate::invasion_forts::{InvasionForts, InvasionFortsError};
+        let io = |kind: std::io::ErrorKind| InvasionFortsError::Io {
+            path: PathBuf::from("forts.json"),
+            source: kind.into(),
+        };
+        assert!(is_missing_file(&io(std::io::ErrorKind::NotFound)));
+        assert!(!is_missing_file(&io(std::io::ErrorKind::PermissionDenied)));
+        let damaged = InvasionForts::parse("{").expect_err("no table");
+        assert!(!is_missing_file(&damaged));
+    }
 
     #[test]
     fn the_content_folder_is_the_variable_or_the_default() {

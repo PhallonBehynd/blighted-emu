@@ -137,6 +137,81 @@ pub async fn privacy_changes_since(
     Ok(rows.into_iter().map(of_row).collect())
 }
 
+/// Whether the online status setting `value` hides a player from one that is its friend or not
+/// (`is_friend`). An unknown value hides nothing, as the default does.
+fn hides_online_status(value: &str, is_friend: bool) -> bool {
+    match value {
+        PRIVACY_NO_ONE | PRIVACY_ONLY_ME => true,
+        PRIVACY_FRIENDS => !is_friend,
+        _ => false,
+    }
+}
+
+/// The characters of `characters` whose accounts hide their online status from `viewer`: the
+/// accounts and friends are in the world database, the settings in the global one.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when PostgreSQL fails.
+pub async fn hidden_online_statuses(
+    global: &PgPool,
+    world: &PgPool,
+    viewer: Uuid,
+    characters: &[Uuid],
+) -> Result<Vec<Uuid>, DbError> {
+    let owners: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+        "SELECT owner.character_id, owner.account_id, EXISTS (SELECT 1 \
+         FROM character_social_link link WHERE link.character_id = owner.character_id \
+         AND link.other_id = $2 AND link.kind = 'friend') \
+         FROM player_character owner WHERE owner.character_id = ANY($1)",
+    )
+    .bind(characters)
+    .bind(viewer)
+    .fetch_all(world)
+    .await?;
+    let accounts: Vec<Uuid> = owners.iter().map(|(_, account, _)| *account).collect();
+    let values: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT account_id, value FROM account_privacy_setting \
+         WHERE alias = $1 AND account_id = ANY($2)",
+    )
+    .bind(PRIVACY_ONLINE_STATUS)
+    .bind(&accounts)
+    .fetch_all(global)
+    .await?;
+    Ok(owners
+        .into_iter()
+        .filter(|(character, account, is_friend)| {
+            *character != viewer
+                && values.iter().any(|(owner, value)| {
+                    owner == account && hides_online_status(value, *is_friend)
+                })
+        })
+        .map(|(character, _, _)| character)
+        .collect())
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn the_online_status_setting_says_who_sees_it() {
+        for (value, from_a_friend, from_a_stranger) in [
+            (PRIVACY_EVERYONE, false, false),
+            (PRIVACY_FRIENDS, false, true),
+            (PRIVACY_NO_ONE, true, true),
+            (PRIVACY_ONLY_ME, true, true),
+        ] {
+            assert_eq!(hides_online_status(value, true), from_a_friend, "{value}");
+            assert_eq!(
+                hides_online_status(value, false),
+                from_a_stranger,
+                "{value}"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, feature = "infra"))]
 mod tests {
     use super::*;

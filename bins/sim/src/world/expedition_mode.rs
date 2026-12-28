@@ -567,6 +567,10 @@ fn reach_m(from: Position, to: Position) -> f32 {
     (east * east + north * north + up * up).sqrt()
 }
 
+/// How near a player comes to an encounter without a detection volume for its start to count
+/// (the detection radius of Amrine's six encounters).
+const START_REACH_M: f32 = 30.0;
+
 /// A change of the level script's encounters at a script step that may end an event task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RunEvent {
@@ -667,6 +671,7 @@ impl SimWorld {
             state,
             objectives,
         );
+        self.stations.show_late(entity.0);
         tracing::info!(game_mode = %mode.id, "expedition game mode entity placed");
         if let Some(run) = self.instance_run.as_mut() {
             run.set_expedition(ExpeditionMode {
@@ -1054,6 +1059,18 @@ impl SimWorld {
             .any(|at| area.contains([at.x, at.y, at.z]))
     }
 
+    /// Whether an online participant stands within `reach_m` of `place`.
+    fn participant_near(&self, place: [f32; 3], reach_m: f32) -> bool {
+        self.participant_in(&Detector {
+            shape: nw_world::collision::Geometry::Sphere { radius: reach_m },
+            place: [
+                [1.0, 0.0, 0.0, place[0]],
+                [0.0, 1.0, 0.0, place[1]],
+                [0.0, 0.0, 1.0, place[2]],
+            ],
+        })
+    }
+
     /// Whether a participant stands in the level's start area.
     fn participant_in_start_area(&self) -> bool {
         self.expedition()
@@ -1176,10 +1193,20 @@ impl SimWorld {
     /// and each encounter that succeeded or started since the last step ends its event tasks
     /// (module text).
     pub(super) fn expedition_encounter_events(&mut self, run: &DungeonRun) {
+        let encounters = &run.script().encounters;
+        // A start counts once a player is there: some encounters run from the instance's opening
+        // (lab 2026-12-26: Amrine's entrance and vestibule ended six tasks before any player had
+        // come, so the client's first task list was no first one).
+        let reached: Vec<bool> = encounters
+            .iter()
+            .map(|encounter| match &encounter.detector {
+                Some(area) => self.participant_in(area),
+                None => self.participant_near(encounter.position, START_REACH_M),
+            })
+            .collect();
         let Some(expedition) = self.expedition_mut() else {
             return;
         };
-        let encounters = &run.script().encounters;
         expedition
             .managers
             .resize(encounters.len(), STATUS_UNINITIALIZED);
@@ -1200,7 +1227,9 @@ impl SimWorld {
                     }
                 }
             }
-            if manager == expedition.managers[index] {
+            if manager == expedition.managers[index]
+                || (manager == STATUS_IN_PROGRESS && !reached[index])
+            {
                 continue;
             }
             expedition.managers[index] = manager;
@@ -1251,6 +1280,9 @@ impl SimWorld {
             return;
         };
         let stem = slice_stem(&slice).to_owned();
+        if let Some(run) = &mut self.dungeon_run {
+            run.object_used(&stem);
+        }
         self.end_event_tasks(|event| matches!(event, TaskEvent::ObjectUsed(used) if used == stem));
     }
 
@@ -1314,6 +1346,11 @@ impl SimWorld {
             return;
         }
         expedition.tasks_done(done);
+        tracing::info!(
+            done,
+            participants = expedition.participants.len(),
+            "expedition task done"
+        );
         let version = expedition.next_version();
         let tasks = expedition.tasks.clone();
         let slot = expedition.entity.0;
@@ -2258,6 +2295,7 @@ pub(super) mod tests {
     fn an_opened_expedition_places_its_game_mode_entity_with_the_retail_first_state() {
         let world = opened();
         let entity = mode_entity(&world);
+        assert!(world.stations.is_late(entity), "after the player's entry");
         let members = world.stations.members(entity).expect("entity");
         assert!(matches!(
             &members[0].state,
@@ -3140,6 +3178,93 @@ pub(super) mod tests {
         );
         world.expedition_encounter_events(&run);
         assert_eq!(tasks_of(&world).0, 17);
+    }
+
+    /// Lab 2026-12-26 (Amrine): encounters that run from the instance's opening ended six tasks
+    /// before any player had come. An encounter's start counts once a player is near it.
+    #[test]
+    fn an_encounter_s_start_counts_once_a_player_is_near_it() {
+        use nw_world::dungeon_scripts::{
+            Encounter, LevelScript, ObjectiveSpec, Stage, StageObjective,
+        };
+        const AMRINE: &str = "DungeonAmrine";
+        let mut mode = crate::world::instances::tests::mode(
+            AMRINE,
+            "NW_Dungeon_Windsward_00",
+            InstanceKind::Expedition,
+        );
+        mode.crc = lowercase_crc32(AMRINE);
+        let content = PlayerContent {
+            instances: InstanceCatalog::build([mode.clone()]),
+            ..content()
+        };
+        let mut world = opened_with(mode, content);
+        let script = |position| LevelScript {
+            encounters: vec![Encounter {
+                name: "Vestibule".to_owned(),
+                slice: "slices/dungeon/windsward/dg_enc_windsward_00_vestibule.dynamicslice"
+                    .to_owned(),
+                position,
+                auto_activate: true,
+                top_stages: vec![0],
+                stages: vec![Stage {
+                    objectives: vec![StageObjective {
+                        time_limit_s: 0,
+                        succeed_on_timeout: false,
+                        failure: false,
+                        kind: ObjectiveSpec::EncounterEvent {
+                            event: "an_event_no_tree_sends".to_owned(),
+                        },
+                    }],
+                    ..Stage::default()
+                }],
+                ..Encounter::default()
+            }],
+            ..LevelScript::default()
+        };
+        let mut run = DungeonRun::new(Uuid::from_u128(INSTANCE), script([0.0; 3]));
+        let now = world.server_ms;
+        run.tick(
+            &mut NoHost,
+            &crate::world::dungeon_script::ScriptView::default(),
+            &[],
+            now,
+        );
+        world.expedition_encounter_events(&run);
+        assert_eq!(tasks_of(&world).0, 0, "nobody is there");
+        arrive_in(
+            &mut world,
+            PLAYER,
+            InstanceStay {
+                game_mode: AMRINE.to_owned(),
+                ..stay()
+            },
+        );
+        let entity = world.expedition().expect("run").participants[0].entity;
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let mut far = DungeonRun::new(
+            Uuid::from_u128(INSTANCE),
+            script([at.x + START_REACH_M + 5.0, at.y, at.z]),
+        );
+        let mut near = DungeonRun::new(
+            Uuid::from_u128(INSTANCE),
+            script([at.x + START_REACH_M - 5.0, at.y, at.z]),
+        );
+        for (run, done) in [(&mut far, 0), (&mut near, 6)] {
+            run.tick(
+                &mut NoHost,
+                &crate::world::dungeon_script::ScriptView::default(),
+                &[],
+                now,
+            );
+            world.expedition_encounter_events(run);
+            assert_eq!(tasks_of(&world).0, done);
+        }
     }
 
     /// Retail Amrine (runs 2, 29 and 38): the boss encounter's stage 3 (`Phase 0 Wait`)

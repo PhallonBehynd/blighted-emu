@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_GhostlyEmbrace"
+base = "PerkCharm_DurBleed"
+socket_type = "Offense"
+perk_bucket = "ACB_GhostlyEmbrace"

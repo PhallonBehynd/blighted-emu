@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_UnendingFreedom"
+base = "PerkCharm_DoTPotencyRed_Haste"
+socket_type = "Defense"
+perk_bucket = "ACB_UnendingFreedom"

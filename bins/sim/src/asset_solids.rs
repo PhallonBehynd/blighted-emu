@@ -164,6 +164,20 @@ impl SliceSolids {
             .unwrap_or_default()
     }
 
+    /// Every place where the level spawns the slice `slice` / `sub_id`: its origin and its solids
+    /// that stand in every state.
+    pub fn placed(
+        &self,
+        slice: [u8; 16],
+        sub_id: u32,
+    ) -> impl Iterator<Item = ([f32; 3], &[Body])> {
+        self.deferred
+            .deferred
+            .iter()
+            .filter(move |deferred| deferred.slice == slice && deferred.sub_id == sub_id)
+            .map(|deferred| (deferred.origin, deferred.bodies.as_slice()))
+    }
+
     /// The solids `bodies` as a ground's structures; `None` without any.
     pub fn index(&self, bodies: Vec<Body>) -> Option<Arc<CollisionIndex>> {
         solids_index(self.level.as_ref(), bodies)

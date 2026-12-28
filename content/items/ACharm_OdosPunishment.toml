@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_OdosPunishment"
+base = "PerkCharm_DmgArcane"
+notes = "@place-of:PracticeDummyT5"
+name = "@AC_OdosPunishment"
+description = "@AD_OdosPunishment"
+icon_path = "lyshineui/images/icons/items/resource/intbonust2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/intbonust2.png"
+weight = 0.0

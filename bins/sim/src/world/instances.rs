@@ -94,7 +94,28 @@ pub(super) struct Reservation {
     /// An arena match's seat of the player and the spot it appears at; `None` for the other
     /// instances (the game mode's first teleport spot).
     arena: Option<(ArenaSeat, Position)>,
+    /// When the server takes a player alone in ([`SimWorld::enter_lone_players`]); `None` when
+    /// only its 946 does.
+    enter_alone: Option<LoneEntry>,
 }
+
+/// The entry of a player alone into its expedition with no 946.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LoneEntry {
+    /// The sim ms from which the server takes it in.
+    at_ms: u64,
+    /// Where it stood when it asked: walked away from there, it stays outside.
+    from: Position,
+}
+
+/// How long the server waits for the 946 of a player alone. Live 2026-12-23 (`DungeonAmrine`):
+/// a player with no group pressed `Enter with Group` twice, got its `Success` both times, and
+/// its client sent no 946. Retail's came 0.89 to 6.65 s after the `Success`.
+const LONE_ENTRY_WAIT_MS: u64 = 3_000;
+/// How long after that wait the server still takes it in.
+const LONE_ENTRY_OPEN_MS: u64 = 1_000;
+/// How far from the place of its press a player alone may be to be taken in.
+const LONE_ENTRY_REACH_M: f32 = 15.0;
 
 /// A move of the player into or out of an instance.
 #[derive(Debug, Clone, PartialEq)]
@@ -158,6 +179,17 @@ impl ArenaPlayer {
     /// (`queueEligibleTimesForGameModes`).
     pub(super) fn queue_eligible(&self) -> &[(u32, u64)] {
         &self.record.queue_eligible
+    }
+
+    /// Whether it moves into or out of an instance now.
+    pub(super) const fn moves(&self) -> bool {
+        self.transfer.is_some()
+    }
+
+    /// Its seat in the match it goes to or is in.
+    #[cfg(test)]
+    pub(super) fn seat(&self) -> Option<ArenaSeat> {
+        self.record.stay.as_ref().and_then(|stay| stay.seat)
     }
 
     /// The player may queue for game mode `crc` again from Unix ns `from_ns` on (a leaver's
@@ -319,6 +351,11 @@ fn cleared_children(
     {
         change.dungeon_cooldown_since_2000_ns = Some(0);
     }
+    if shown.solo_trial_cooldown_since_2000_ns.is_some()
+        && now.solo_trial_cooldown_since_2000_ns.is_none()
+    {
+        change.solo_trial_cooldown_since_2000_ns = Some(0);
+    }
     change
 }
 
@@ -434,6 +471,11 @@ impl InstanceRun {
         self.instance
     }
 
+    /// The players it was opened for.
+    pub(super) fn members(&self) -> &[Uuid] {
+        &self.members
+    }
+
     /// Its phase id.
     pub(super) const fn phase(&self) -> u64 {
         self.phase
@@ -487,6 +529,77 @@ impl SimWorld {
             .as_ref()
             .and_then(|run| self.content.instances.by_id(run.game_mode()))
             .map(|mode| mode.kind)
+    }
+
+    /// Whether the small-party scaling is on for `kind` (local add-on,
+    /// [`crate::config::PartyScaling`]): expeditions only; raids and trials stay for groups.
+    fn party_scales(&self, kind: InstanceKind) -> bool {
+        self.combat.party_scaling.enabled && matches!(kind, InstanceKind::Expedition)
+    }
+
+    /// `amount` of a hit of `source` on `target` for the players inside this instance: a
+    /// player's hit on a creature grows and a creature's hit on a player shrinks; every other
+    /// hit, and every hit outside an expedition, stays as it is.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to the u32 range first"
+    )]
+    pub(super) fn party_scaled(&self, target: u64, source: u64, amount: u32) -> u32 {
+        let factor = self.party_factor(target, source);
+        if amount == 0 || (factor - 1.0).abs() < f64::EPSILON {
+            return amount;
+        }
+        let scaled = (f64::from(amount) * factor)
+            .round()
+            .clamp(1.0, f64::from(u32::MAX)) as u32;
+        // One line a hit of a small party, to check the scaling of a live run.
+        tracing::info!(
+            target: nw_common::logging::PLAY_TARGET,
+            source,
+            target_entity = target,
+            amount,
+            scaled,
+            factor,
+            inside = self.by_connection.len(),
+            "expedition hit"
+        );
+        scaled
+    }
+
+    /// The `scaled` amount of a hit of `source` on `target` before [`Self::party_scaled`]: the
+    /// base of an effect that takes a share of the hit each tick, since each tick is scaled
+    /// itself. With the scaled hit such an effect counted the party twice.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to the u32 range first"
+    )]
+    pub(super) fn party_unscaled(&self, target: u64, source: u64, scaled: u32) -> u32 {
+        (f64::from(scaled) / self.party_factor(target, source))
+            .round()
+            .clamp(0.0, f64::from(u32::MAX)) as u32
+    }
+
+    /// The factor of the hits of `source` on `target` ([`Self::party_scaled`]); 1 where nothing
+    /// is scaled.
+    fn party_factor(&self, target: u64, source: u64) -> f64 {
+        let Some(mode) = self
+            .instance_run
+            .as_ref()
+            .and_then(|run| self.content.instances.by_id(run.game_mode()))
+            .filter(|mode| self.party_scales(mode.kind))
+        else {
+            return self.world_boss_factor(target, source);
+        };
+        let creature = |number: u64| crate::mobs::spawn_index(number).is_some();
+        let inside = u32::try_from(self.by_connection.len()).unwrap_or(u32::MAX);
+        let (dealt, taken) = self.combat.party_scaling.factors(inside, mode.capacity);
+        match (creature(source), creature(target)) {
+            (false, true) => dealt,
+            (true, false) => taken,
+            _ => 1.0,
+        }
     }
 
     /// The level a player arrives in: the framed level of the running war, or the level of the
@@ -725,6 +838,7 @@ impl SimWorld {
                 let number = player.number;
                 self.answer_activation(entity, number, ActivateResponse::Success);
                 self.push_arena_change(entity);
+                self.renew_lone_entry(entity);
             }
             return;
         }
@@ -778,7 +892,11 @@ impl SimWorld {
                 level: mode.map.folder.clone(),
                 requester: character,
                 capacity: mode.capacity,
-                min_group: mode.min_group,
+                min_group: if self.party_scales(mode.kind) {
+                    1
+                } else {
+                    mode.min_group
+                },
                 timeout_seconds: mode.timeout_seconds,
             },
         ));
@@ -843,7 +961,7 @@ impl SimWorld {
                 sim,
                 phase,
                 opened,
-                ..
+                members: _,
             }) => {
                 let Some(crc) = player.arena.selected else {
                     return;
@@ -859,6 +977,7 @@ impl SimWorld {
                     activated_ns: wait.answered_ns.unwrap_or(activated_ns),
                     mutation_difficulty,
                     arena: None,
+                    enter_alone: None,
                 });
                 player.arena.touched = true;
                 let entrance = player.arena.entrance;
@@ -881,6 +1000,86 @@ impl SimWorld {
         self.push_arena_change(entity);
         if wait.enter && response == ActivateResponse::Success {
             let now_ms = self.last_now_ms;
+            self.teleport_in(entity, now_ms);
+        } else if response == ActivateResponse::Success {
+            self.await_lone_entry(entity);
+        }
+    }
+
+    /// Live 2026-12-25 07:35Z (`DungeonAmrine`): the client of a group's leader sent no 946
+    /// either and stood at the door; a group's members now go in as a player alone does.
+    ///
+    /// Player `entity`, alone or in a group, goes in without its 946 when
+    /// that does not come ([`LONE_ENTRY_WAIT_MS`]): an expedition that scales with its party
+    /// ([`Self::party_scales`]) or a solo trial.
+    fn await_lone_entry(&mut self, entity: Entity) {
+        let at_ms = self.last_now_ms.saturating_add(LONE_ENTRY_WAIT_MS);
+        let Some(from) = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+        else {
+            return;
+        };
+        let Some(kind) = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.arena.reservation.as_ref())
+            .and_then(|reservation| self.content.instances.by_crc(reservation.crc))
+            .map(|mode| mode.kind)
+        else {
+            return;
+        };
+        // Live 2026-12-25 03:38 (`QuestMedea`): a solo trial's client sent none either; its
+        // enter menu came back at each of five presses.
+        if !self.party_scales(kind) && kind != InstanceKind::SoloTrial {
+            return;
+        }
+        if let Some(mut player) = self.world.get_mut::<Player>(entity)
+            && let Some(reservation) = &mut player.arena.reservation
+        {
+            reservation.enter_alone = Some(LoneEntry { at_ms, from });
+        }
+    }
+
+    /// A new press at the door of a player alone starts its wait again.
+    fn renew_lone_entry(&mut self, entity: Entity) {
+        let alone = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.arena.reservation.as_ref())
+            .is_some_and(|reservation| reservation.enter_alone.is_some());
+        if alone {
+            self.await_lone_entry(entity);
+        }
+    }
+
+    /// Takes in the players alone whose 946 did not come by `now_ms` ([`LoneEntry`]): the living
+    /// ones that still stand near the place of their press. The others go in at their next press.
+    pub(super) fn enter_lone_players(&mut self, now_ms: u64) {
+        let mut query = self.world.query::<(Entity, &Player, &Body, &Vitals)>();
+        let due: Vec<Entity> = query
+            .iter(&self.world)
+            .filter(|(_, player, body, vitals)| {
+                player.arena.transfer.is_none()
+                    && !vitals.health.is_dead()
+                    && player
+                        .arena
+                        .reservation
+                        .as_ref()
+                        .and_then(|reservation| reservation.enter_alone)
+                        .is_some_and(|entry| {
+                            // One second to go in: a player that comes back later presses again.
+                            (entry.at_ms..entry.at_ms.saturating_add(LONE_ENTRY_OPEN_MS))
+                                .contains(&now_ms)
+                                && body.motion.position().horizontal_distance(entry.from)
+                                    <= LONE_ENTRY_REACH_M
+                        })
+            })
+            .map(|(entity, ..)| entity)
+            .collect();
+        for entity in due {
+            tracing::info!(?entity, "a player goes in without its 946");
             self.teleport_in(entity, now_ms);
         }
     }
@@ -914,6 +1113,7 @@ impl SimWorld {
             activated_ns,
             mutation_difficulty: None,
             arena,
+            enter_alone: None,
         });
         self.teleport_in(entity, now_ms);
     }
@@ -924,6 +1124,7 @@ impl SimWorld {
         let since_2000_ns = self.server_ms.saturating_mul(NS_PER_MS);
         let now_ns = unix_ns(self.server_ms);
         let clock = content.loot_limits.as_ref().map(|rules| rules.clock);
+        let waits = self.combat.expedition_wait;
         let level = self.settings.level.folder.to_owned();
         let Some(position) = self
             .world
@@ -964,9 +1165,13 @@ impl SimWorld {
             }
             EntryCounter::Uncounted => {}
         }
-        let cooldown_ns = mode.cooldown_seconds().saturating_mul(NS_PER_SECOND);
-        record.dungeon_cooldown_since_2000_ns = since_2000_ns.saturating_add(cooldown_ns);
-        if mode.kind == InstanceKind::SoloTrial {
+        record.dungeon_cooldown_since_2000_ns = if waits {
+            let cooldown_ns = mode.cooldown_seconds().saturating_mul(NS_PER_SECOND);
+            since_2000_ns.saturating_add(cooldown_ns)
+        } else {
+            0
+        };
+        if waits && mode.kind == InstanceKind::SoloTrial {
             record.solo_trial_cooldown_since_2000_ns = since_2000_ns;
         }
         record.last_dungeon = Some(*reservation.instance.as_bytes());
@@ -1171,6 +1376,7 @@ impl SimWorld {
         let clock = content.loot_limits.as_ref().map(|rules| rules.clock);
         let here = self.instance_run.as_ref().map(|run| run.instance);
         let instance_sim = self.instance_sim;
+        let waits = self.combat.expedition_wait;
         let Some(entity) = self.player_by_number(number) else {
             return;
         };
@@ -1208,6 +1414,11 @@ impl SimWorld {
             (true, Some(stayed)) if Some(stayed) == here => arena.touched = true,
             _ => {}
         }
+        if !waits && !instance_sim {
+            // A wait saved before the setting, or by a server that has it.
+            arena.record.dungeon_cooldown_since_2000_ns = 0;
+            arena.record.solo_trial_cooldown_since_2000_ns = 0;
+        }
         arena.transfer = None;
         arena.exiting = false;
         let stay = arena
@@ -1234,6 +1445,21 @@ impl SimWorld {
             self.queue_arrived(entity, number, from_match);
         }
         self.push_arena_change(entity);
+    }
+
+    /// Ends the wait of player `entity` for its next expedition or trial (`!forgive`); whether it
+    /// had one. The saved wait goes with it, and its client gets the change.
+    pub(super) fn forgive_expedition_wait(&mut self, entity: Entity) -> Option<bool> {
+        let now_since_2000_ns = self.server_ms.saturating_mul(NS_PER_MS);
+        let mut player = self.world.get_mut::<Player>(entity)?;
+        let record = &mut player.arena.record;
+        let waited = record.dungeon_cooldown_since_2000_ns > now_since_2000_ns
+            || !record.queue_eligible.is_empty();
+        record.dungeon_cooldown_since_2000_ns = 0;
+        record.solo_trial_cooldown_since_2000_ns = 0;
+        record.queue_eligible.clear();
+        self.push_arena_change(entity);
+        Some(waited)
     }
 
     /// The instance `instance` ended: a player who holds a reservation of it and did not go in
@@ -1763,6 +1989,7 @@ pub(super) mod tests {
             activated_ns: NOW_NS,
             mutation_difficulty: None,
             arena: None,
+            enter_alone: None,
         });
         arena.touched = true;
         let queued = arena.change(Some(&trial)).expect("queued");
@@ -1984,6 +2211,8 @@ pub(super) mod tests {
         // The open world.
         let mut open = world_with_spawns(Vec::new());
         open.content = content();
+        // The game's own rule: the entry starts the waits.
+        open.combat.expedition_wait = true;
         join(&mut open, PLAYER, ENTRY_X);
         let who = connection(PLAYER);
         open.arena_call(
@@ -2211,6 +2440,78 @@ pub(super) mod tests {
     /// hit it in the seconds before the teleport), and every later press did nothing. A press
     /// at the door of a held reservation answers the activation again, with no new request,
     /// and the 946 that follows takes the player in.
+    /// The saved wait of a player who joins ends with `expedition_wait` off and stays with it on;
+    /// `!forgive` ends it either way.
+    #[test]
+    fn a_wait_for_the_next_expedition_ends_by_the_setting_or_by_staff() {
+        const LATER_NS: u64 = u64::MAX / 4;
+        let wait = |world: &SimWorld, entity| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .arena
+                .record
+                .dungeon_cooldown_since_2000_ns
+        };
+        for waits in [true, false] {
+            let mut open = world_with_door();
+            open.combat.expedition_wait = waits;
+            let entity = open.player_by_number(PLAYER).expect("player");
+            open.world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .arena
+                .record
+                .dungeon_cooldown_since_2000_ns = LATER_NS;
+            open.arena_arrived(PLAYER);
+            assert_eq!(wait(&open, entity), if waits { LATER_NS } else { 0 });
+            assert_eq!(open.forgive_expedition_wait(entity), Some(waits));
+            assert_eq!(wait(&open, entity), 0);
+            assert_eq!(
+                shown_arena(&mut open)
+                    .dungeon_cooldown_since_2000_ns
+                    .unwrap_or(0),
+                0
+            );
+            assert_eq!(
+                open.forgive_expedition_wait(entity),
+                Some(false),
+                "none left"
+            );
+        }
+    }
+
+    /// Entering a solo trial starts its waits with `expedition_wait` on and none with it off.
+    #[test]
+    fn entering_a_solo_trial_starts_its_wait_by_the_expedition_wait_setting() {
+        use crate::world::tests::NOW;
+        for waits in [true, false] {
+            let mut open = world_with_door();
+            open.combat.expedition_wait = waits;
+            crate::world::tests::tick(&mut open, NOW);
+            press_enter(&mut open);
+            grant(&mut open);
+            let header = SimWorld::arena_header(PLAYER);
+            let who = crate::world::tests::connection(PLAYER);
+            open.arena_call(
+                &who,
+                ArenaClientMsg::TeleportIntoDungeon { header },
+                NOW + 1,
+            );
+            let entity = open.player_by_number(PLAYER).expect("player");
+            let record = &open
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .arena
+                .record;
+            assert!(record.stay.is_some(), "it went in");
+            assert_eq!(record.dungeon_cooldown_since_2000_ns != 0, waits);
+            assert_eq!(record.solo_trial_cooldown_since_2000_ns != 0, waits);
+        }
+    }
+
     #[test]
     fn a_second_press_at_the_door_of_a_held_trial_answers_again_and_the_946_enters() {
         use crate::world::tests::NOW;
@@ -2386,6 +2687,113 @@ pub(super) mod tests {
         );
         let entered = crate::world::tests::tick(&mut open, granted + PHASING_BEFORE_HANDOFF_MS);
         assert_eq!(entered.handoffs.len(), 1);
+    }
+
+    /// An open world whose door is a scaled expedition's, with a lone player who pressed `Enter`
+    /// and was granted its instance (`others` more members).
+    fn granted_expedition(others: usize, scaled: bool) -> SimWorld {
+        granted(InstanceKind::Expedition, others, scaled)
+    }
+
+    /// As [`granted_expedition`], for a door of game mode `kind`.
+    fn granted(kind: InstanceKind, others: usize, scaled: bool) -> SimWorld {
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
+        let mode = InstanceMode { kind, ..trial() };
+        std::sync::Arc::make_mut(&mut open.content).instances = InstanceCatalog::build([mode]);
+        open.combat.party_scaling.enabled = scaled;
+        crate::world::tests::tick(&mut open, NOW);
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let character = open.world.get::<Player>(entity).expect("player").character;
+        let mut members = vec![character];
+        members.extend((0..others).map(|other| Uuid::from_u128(500 + other as u128)));
+        open.instance_reply(
+            &crate::world::tests::connection(PLAYER),
+            Ok(InstanceReply::Granted {
+                instance: DOOR_INSTANCE,
+                sim: crate::world::tests::slot("inst-1"),
+                phase: PHASE,
+                members,
+                opened: true,
+            }),
+        );
+        open
+    }
+
+    /// Whether the player is on its way into the instance.
+    fn goes_in(open: &mut SimWorld) -> bool {
+        let entity = open.player_by_number(PLAYER).expect("player");
+        open.world
+            .get::<Player>(entity)
+            .expect("player")
+            .arena
+            .moving_on()
+    }
+
+    /// Live 2026-12-23 (`DungeonAmrine`): the client of a player with no group sends no 946
+    /// after its `Success`. The server takes it in after the wait, once.
+    #[test]
+    fn a_player_alone_goes_into_its_expedition_without_a_946() {
+        use crate::world::tests::NOW;
+        let mut open = granted_expedition(0, true);
+        crate::world::tests::tick(&mut open, NOW + LONE_ENTRY_WAIT_MS - 1);
+        assert!(!goes_in(&mut open), "its 946 may still come");
+        let entered = NOW + LONE_ENTRY_WAIT_MS;
+        crate::world::tests::tick(&mut open, entered);
+        assert!(goes_in(&mut open));
+        let out = crate::world::tests::tick(&mut open, entered + PHASING_BEFORE_HANDOFF_MS);
+        assert_eq!(out.handoffs.len(), 1);
+        let stay = out.handoffs[0].offer.progression.arena.stay.clone();
+        assert_eq!(stay.expect("stay").instance, DOOR_INSTANCE);
+    }
+
+    /// Live 2026-12-25 (`QuestMedea`): the client of a solo trial sent no 946 at five presses
+    /// and its menu came back. The server takes the player in, with party scaling or without.
+    #[test]
+    fn a_player_goes_into_its_solo_trial_without_a_946() {
+        use crate::world::tests::NOW;
+        for scaled in [true, false] {
+            let mut open = granted(InstanceKind::SoloTrial, 0, scaled);
+            crate::world::tests::tick(&mut open, NOW + LONE_ENTRY_WAIT_MS - 1);
+            assert!(!goes_in(&mut open), "its 946 may still come");
+            crate::world::tests::tick(&mut open, NOW + LONE_ENTRY_WAIT_MS);
+            assert!(goes_in(&mut open));
+        }
+    }
+
+    /// A server without party scaling and a player that walked off wait for the 946; a group's
+    /// member goes in as a player alone.
+    #[test]
+    fn only_a_player_alone_at_the_door_goes_in_without_its_946() {
+        use crate::world::tests::NOW;
+        let after = NOW + LONE_ENTRY_WAIT_MS;
+        let mut group = granted_expedition(1, true);
+        crate::world::tests::tick(&mut group, after - 1);
+        assert!(!goes_in(&mut group), "its 946 may still come");
+        crate::world::tests::tick(&mut group, after);
+        assert!(goes_in(&mut group), "a group");
+        let mut plain = granted_expedition(0, false);
+        crate::world::tests::tick(&mut plain, after);
+        assert!(!goes_in(&mut plain), "no party scaling");
+        let mut gone = granted_expedition(0, true);
+        let entity = gone.player_by_number(PLAYER).expect("player");
+        let mut player = gone.world.get_mut::<Player>(entity).expect("player");
+        let entry = player
+            .arena
+            .reservation
+            .as_mut()
+            .expect("held")
+            .enter_alone
+            .as_mut();
+        entry.expect("waits").from.x += LONE_ENTRY_REACH_M * 2.0;
+        crate::world::tests::tick(&mut gone, after);
+        assert!(!goes_in(&mut gone), "walked off");
+        // Back at the door, a new press takes it in.
+        press_enter(&mut gone);
+        crate::world::tests::tick(&mut gone, after + LONE_ENTRY_WAIT_MS);
+        assert!(goes_in(&mut gone));
     }
 
     /// A refusal after the early `Success` reaches the client, and the player stays.

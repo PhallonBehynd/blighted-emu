@@ -406,6 +406,9 @@ pub fn build_cage(
     )
 }
 
+/// The fragment that starts the daggers' dash.
+const DAGGER_DASH_START: &str = "Ability_Dagger_DashSlice_Start";
+
 /// The root motion of each fragment row of `lists` that an action with an
 /// `AnimationDrivenMotion` activity plays (its own fragment, a fragment case's, or the fragment
 /// of an emote of `emotes` for an action that plays the record's emote) and that strikes no hit,
@@ -453,7 +456,11 @@ fn driven_roots(
             let known = roots
                 .iter()
                 .any(|root| root.fragment.eq_ignore_ascii_case(&row.name) && root.tags == row.tags);
-            if row.hit.is_some() || known || !driven.contains(&row.name.to_ascii_lowercase()) {
+            // The start of the dagger dash strikes nothing and moves its player; its action is
+            // made at the load ([`nw_content::dagger_skills`]).
+            let driven_here =
+                driven.contains(&row.name.to_ascii_lowercase()) || row.name == DAGGER_DASH_START;
+            if row.hit.is_some() || known || !driven_here {
                 continue;
             }
             match row_root(sources, row) {

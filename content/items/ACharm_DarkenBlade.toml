@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_DarkenBlade"
+base = "PerkCharm_DmgAbility"
+notes = "@place-of:StructuralBracesT2"
+name = "@AC_DarkenBlade"
+description = "@AD_DarkenBlade"
+icon_path = "lyshineui/images/icons/items/weapon/2hbowbt2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hbowbt2.png"
+weight = 0.0

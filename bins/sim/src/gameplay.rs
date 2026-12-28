@@ -110,6 +110,10 @@ pub(crate) mod tests {
     use super::*;
 
     const COMMITTED_EDGE_CONFIG: &str = "config/edge.toml";
+    /// PhallonWorld: the owner's experience rate in `config/edge.toml` (all but umbral crystals).
+    const HOUSE_XP: f64 = 3.0;
+    /// PhallonWorld: the owner's rate for the weapon masteries (user 2026-12-27).
+    const HOUSE_WEAPON_XP: f64 = 10.0;
     const COMMITTED_WORLD: &str = "8d0f4c2e-0000-4000-8000-000000000001";
 
     /// No change of the committed edge config but its config set folder.
@@ -143,19 +147,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_committed_sets_give_normal_experience_and_the_retail_gameplay_values() {
+    fn the_committed_sets_give_the_owners_experience_and_the_retail_gameplay_values() {
         let folder = std::env::temp_dir().join(format!("sim-gameplay-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&folder).expect("folder");
         let config = load_gameplay(&committed_edge_config(&folder, &AS_COMMITTED), world())
             .expect("gameplay");
-        assert!((config.xp.character - NEUTRAL_MULTIPLIER).abs() < f64::EPSILON);
-        for id in ["UmbralCurrency", "17", "Riding", "Musician"] {
+        assert!((config.xp.character - HOUSE_XP).abs() < f64::EPSILON);
+        for (id, rate) in [
+            ("UmbralCurrency", NEUTRAL_MULTIPLIER),
+            ("17", HOUSE_XP),
+            ("Riding", HOUSE_XP),
+            ("Musician", HOUSE_XP),
+            ("LifeMagicAbilityTable", HOUSE_WEAPON_XP),
+        ] {
             assert!(
-                (config.xp.progression(id) - NEUTRAL_MULTIPLIER).abs() < f64::EPSILON,
+                (config.xp.progression(id) - rate).abs() < f64::EPSILON,
                 "{id}"
             );
         }
-        assert_eq!(config.disabled_item_classes, ["Dagger"]);
+        // Daggers are on (user 2026-12-26).
+        assert!(config.disabled_item_classes.is_empty());
         assert_eq!(config.wallet_cap, Some(1_000_000_000));
         assert_eq!(config.paid_loadouts, Some(27));
         assert_eq!(config.territory_entry_requirement, Some(false));
@@ -171,18 +182,18 @@ pub(crate) mod tests {
 
     #[test]
     fn each_experience_setting_of_the_edge_config_reaches_the_sim() {
-        /// The live retail event of 2026-11: double, and triple for territory standing.
+        /// Other rates than the owner's, so that each one shows that its setting arrives.
         const DOUBLE: f64 = 2.0;
-        const TRIPLE: f64 = 3.0;
+        const FOURFOLD: f64 = 4.0;
         let folder = std::env::temp_dir().join(format!("sim-gameplay-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&folder).expect("folder");
         let edge = committed_edge_config(
             &folder,
             &[
-                ("\ncharacter = 1.0\n", "\ncharacter = 2.0\n"),
-                ("\nriding = 1.0\n", "\nriding = 2.0\n"),
-                ("\nlife_staff = 1.0\n", "\nlife_staff = 2.0\n"),
-                ("\nnighthaven = 1.0\n", "\nnighthaven = 3.0\n"),
+                ("\ncharacter = 3.0\n", "\ncharacter = 2.0\n"),
+                ("\nriding = 3.0\n", "\nriding = 2.0\n"),
+                ("\nlife_staff = 10.0\n", "\nlife_staff = 2.0\n"),
+                ("\nnighthaven = 3.0\n", "\nnighthaven = 4.0\n"),
             ],
         );
         let config = load_gameplay(&edge, world()).expect("gameplay");
@@ -190,8 +201,8 @@ pub(crate) mod tests {
         for (id, expected) in [
             ("Riding", DOUBLE),
             ("LifeMagicAbilityTable", DOUBLE),
-            ("17", TRIPLE),
-            ("Mining", NEUTRAL_MULTIPLIER),
+            ("17", FOURFOLD),
+            ("Mining", HOUSE_XP),
             ("UmbralCurrency", NEUTRAL_MULTIPLIER),
         ] {
             assert!(

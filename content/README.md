@@ -39,6 +39,10 @@ only what you change.
 | `armor` | `items/armor/` | `ArmorItemDefinitions` | `WeaponID` |
 | `consumable` | `items/consumables/` | `ConsumableItemDefinitions` | `ConsumableID` |
 | `perk` | `perks/` | `PerkData` | `PerkID` |
+| `ability` | `abilities/` | the ability table that holds the row | `AbilityID` |
+| `perk_bucket` | `perks/buckets/` | `PerkBucketData` | `PerkBucketID` |
+| `resource` | `items/resources/` | `ResourceItemDefinitions` | `ResourceID` |
+| `recipe` | `recipes/` | `CraftingRecipeData` | `RecipeID` |
 | `loot_table` | `loot/tables/` | `LootTablesData` | `LootTableID` |
 | `mob` | `mobs/` | `VitalsBaseData` (also its `loot_table_id`, `loot_drop_chance`, `loot_tags`) | `VitalsID` |
 | `npc` | `npcs/types/` | `NPCData` | `NPCId` |

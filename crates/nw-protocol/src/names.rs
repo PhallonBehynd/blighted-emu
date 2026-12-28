@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Username, password and character name rules (M2 spec sections 5.1, 5.2 and 3.3 of the game
-//! routes). The character name rule is the spec default until the RE step finds the client's
-//! own rule.
+//! routes). The game client has no character name rule of its own (login JSON note, section 5.4):
+//! the rule here is this server's.
 
 /// Shortest username.
 pub const USERNAME_MIN_LEN: usize = 3;
@@ -28,7 +28,9 @@ pub enum NameError {
     #[error("password must be {PASSWORD_MIN_BYTES} to {PASSWORD_MAX_BYTES} bytes")]
     Password,
     /// Character name length or characters.
-    #[error("character name must be {CHARACTER_NAME_MIN_LEN} to {CHARACTER_NAME_MAX_LEN} letters")]
+    #[error(
+        "character name must be {CHARACTER_NAME_MIN_LEN} to {CHARACTER_NAME_MAX_LEN} letters and digits, with single spaces, - _ or ' between them"
+    )]
     CharacterName,
 }
 
@@ -55,10 +57,19 @@ pub fn check_password(password: &str) -> Result<(), NameError> {
     }
 }
 
-/// Checks a character name: ASCII letters only.
+/// The signs a character name may hold, each alone between two letters or digits.
+const CHARACTER_NAME_SIGNS: [u8; 4] = [b' ', b'-', b'_', b'\''];
+
+/// Checks a character name: ASCII letters and digits, a letter first, and single
+/// [`CHARACTER_NAME_SIGNS`] between them.
 pub fn check_character_name(name: &str) -> Result<(), NameError> {
     let valid_length = (CHARACTER_NAME_MIN_LEN..=CHARACTER_NAME_MAX_LEN).contains(&name.len());
-    if valid_length && name.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+    let starts_with_letter = name.starts_with(|first: char| first.is_ascii_alphabetic());
+    let valid_parts = name
+        .as_bytes()
+        .split(|byte| CHARACTER_NAME_SIGNS.contains(byte))
+        .all(|part| !part.is_empty() && part.iter().all(u8::is_ascii_alphanumeric));
+    if valid_length && starts_with_letter && valid_parts {
         Ok(())
     } else {
         Err(NameError::CharacterName)
@@ -92,10 +103,29 @@ mod tests {
     }
 
     #[test]
-    fn character_names_are_letters() {
+    fn character_names_are_letters_digits_and_single_signs() {
+        for name in [
+            "Mary Sue",
+            "Jean-Luc",
+            "Dark_Knight",
+            "O'Malley",
+            "Ada1",
+            "A b-c_d'e",
+        ] {
+            assert_eq!(check_character_name(name), Ok(()), "{name}");
+        }
+        for name in [
+            " Ada", "Ada ", "-Ada", "Ada_", "Ada  B", "Ada -B", "1Ada", "Ada!", "Ada*", "Ad\u{e4}",
+            "Ada\tB", "",
+        ] {
+            assert_eq!(
+                check_character_name(name),
+                Err(NameError::CharacterName),
+                "{name}"
+            );
+        }
         assert!(check_character_name("Ada").is_ok());
         assert_eq!(check_character_name("Ad"), Err(NameError::CharacterName));
-        assert_eq!(check_character_name("Ada1"), Err(NameError::CharacterName));
         assert_eq!(
             check_character_name(&"a".repeat(CHARACTER_NAME_MAX_LEN + 1)),
             Err(NameError::CharacterName)

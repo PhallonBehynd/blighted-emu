@@ -149,6 +149,155 @@ pub async fn release_character_name(global: &PgPool, character_id: Uuid) -> Resu
     Ok(())
 }
 
+/// What [`order_rename`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameOrder {
+    /// The character may choose a new name in the main menu now.
+    Ordered,
+    /// It has a name change that it has not used yet.
+    Unused,
+    /// Its last new name is too recent: the days left.
+    Wait(i64),
+}
+
+/// What [`rename_character`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameOutcome {
+    /// The character has its new name.
+    Renamed,
+    /// It keeps its name: the player typed the old one. The days do not start again.
+    Kept,
+    /// Another character has the name.
+    Taken,
+    /// The character has no name change to use.
+    NotOrdered,
+}
+
+/// The table of the name changes, this server's own: made by the call that first writes it and
+/// not by a migration, so a server program of before still starts on the database.
+async fn make_rename_table(global: &PgPool) -> Result<(), DbError> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS character_rename \
+         (character_id UUID PRIMARY KEY, ordered BOOLEAN NOT NULL, renamed_at TIMESTAMPTZ)",
+    )
+    .execute(global)
+    .await?;
+    Ok(())
+}
+
+/// Gives character `character_id` one name change (the store's free token), at most one new
+/// name every `every_days` days.
+pub async fn order_rename(
+    global: &PgPool,
+    character_id: Uuid,
+    every_days: i32,
+) -> Result<RenameOrder, DbError> {
+    make_rename_table(global).await?;
+    let row: Option<(bool, i64)> = sqlx::query_as(
+        "SELECT ordered, CAST(COALESCE(CEIL(EXTRACT(EPOCH FROM \
+             renamed_at + make_interval(days => $2) - now()) / 86400), 0) AS BIGINT) \
+         FROM character_rename WHERE character_id = $1",
+    )
+    .bind(character_id)
+    .bind(every_days)
+    .fetch_optional(global)
+    .await?;
+    match row {
+        Some((true, _)) => return Ok(RenameOrder::Unused),
+        Some((false, days_left)) if days_left > 0 => return Ok(RenameOrder::Wait(days_left)),
+        _ => {}
+    }
+    sqlx::query(
+        "INSERT INTO character_rename (character_id, ordered) VALUES ($1, TRUE) \
+         ON CONFLICT (character_id) DO UPDATE SET ordered = TRUE",
+    )
+    .bind(character_id)
+    .execute(global)
+    .await?;
+    Ok(RenameOrder::Ordered)
+}
+
+/// Those of `characters` that have a name change to use.
+pub async fn renames_ordered(global: &PgPool, characters: &[Uuid]) -> Result<Vec<Uuid>, DbError> {
+    let made: bool = sqlx::query_scalar("SELECT to_regclass('character_rename') IS NOT NULL")
+        .fetch_one(global)
+        .await?;
+    if !made || characters.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT character_id FROM character_rename WHERE ordered AND character_id = ANY($1)",
+    )
+    .bind(characters)
+    .fetch_all(global)
+    .await?)
+}
+
+/// Gives character `character_id` the name `name` (its form is checked by the caller), when it
+/// has a name change to use; the name change is used up.
+pub async fn rename_character(
+    global: &PgPool,
+    world: &PgPool,
+    character_id: Uuid,
+    name: &str,
+) -> Result<RenameOutcome, DbError> {
+    if renames_ordered(global, &[character_id]).await?.is_empty() {
+        return Ok(RenameOutcome::NotOrdered);
+    }
+    let mut tx = global.begin().await?;
+    // One of two requests at once waits here, then finds the name change used.
+    let used = sqlx::query(
+        "UPDATE character_rename SET ordered = FALSE WHERE character_id = $1 AND ordered",
+    )
+    .bind(character_id)
+    .execute(&mut *tx)
+    .await?;
+    if used.rows_affected() == 0 {
+        return Ok(RenameOutcome::NotOrdered);
+    }
+    let old: Option<String> =
+        sqlx::query_scalar("SELECT name FROM player_character WHERE character_id = $1")
+            .bind(character_id)
+            .fetch_optional(world)
+            .await?;
+    let Some(old) = old else {
+        return Ok(RenameOutcome::NotOrdered);
+    };
+    if old == name {
+        tx.commit().await?;
+        return Ok(RenameOutcome::Kept);
+    }
+    let reserved = sqlx::query("UPDATE character_name SET name_key = $2 WHERE character_id = $1")
+        .bind(character_id)
+        .bind(name.to_lowercase())
+        .execute(&mut *tx)
+        .await;
+    match reserved {
+        Ok(done) if done.rows_affected() == 0 => return Ok(RenameOutcome::NotOrdered),
+        Ok(_) => {}
+        Err(error) if is_unique_violation(&error, CHARACTER_NAME_PKEY) => {
+            return Ok(RenameOutcome::Taken);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    sqlx::query("UPDATE character_rename SET renamed_at = now() WHERE character_id = $1")
+        .bind(character_id)
+        .execute(&mut *tx)
+        .await?;
+    // The world row last: when it fails, the reservation rolls back.
+    sqlx::query(
+        "UPDATE player_character SET name = $2, \
+         appearance = jsonb_set(appearance, '{Name}', to_jsonb($2::text), FALSE) \
+         WHERE character_id = $1",
+    )
+    .bind(character_id)
+    .bind(name)
+    .execute(world)
+    .await?;
+    tx.commit().await?;
+    Ok(RenameOutcome::Renamed)
+}
+
 /// Inserts a character into a world database.
 pub async fn insert_character(world: &PgPool, new: &NewCharacter) -> Result<Character, DbError> {
     let row: CharacterRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -248,6 +397,66 @@ mod tests {
         assert!(matches!(other_world, Err(DbError::DuplicateCharacterName)));
         assert!(matches!(other_case, Err(DbError::DuplicateCharacterName)));
         assert!(after_release.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_name_change_is_used_once_and_waits_for_the_next() {
+        const DAYS: i32 = 30;
+        with_test_schema(async |global| {
+            GLOBAL_MIGRATOR.run(global).await.expect("migrate");
+            with_test_schema(async |world| {
+                WORLD_MIGRATOR.run(world).await.expect("migrate");
+                let new = new_character(Uuid::new_v4());
+                insert_character(world, &new).await.expect("insert");
+                for (name, id) in [(NAME, new.id), ("Bob", Uuid::new_v4())] {
+                    reserve_character_name(global, name, Uuid::new_v4(), id)
+                        .await
+                        .expect("reserve");
+                }
+                let order = async || order_rename(global, new.id, DAYS).await.expect("order");
+                let rename = async |name| {
+                    rename_character(global, world, new.id, name)
+                        .await
+                        .expect("rename")
+                };
+                let ordered = async || {
+                    let of = [new.id, Uuid::new_v4()];
+                    renames_ordered(global, &of).await.expect("list")
+                };
+                assert!(ordered().await.is_empty(), "no table yet");
+                assert_eq!(rename("Mary Sue").await, RenameOutcome::NotOrdered);
+                assert_eq!(order().await, RenameOrder::Ordered);
+                assert_eq!(order().await, RenameOrder::Unused);
+                assert_eq!(ordered().await, [new.id]);
+                assert_eq!(rename("BOB").await, RenameOutcome::Taken);
+                assert_eq!(ordered().await, [new.id], "still to use");
+                assert_eq!(rename(NAME).await, RenameOutcome::Kept);
+                assert!(ordered().await.is_empty());
+                assert_eq!(
+                    order().await,
+                    RenameOrder::Ordered,
+                    "a kept name costs no days"
+                );
+                assert_eq!(rename("Mary Sue").await, RenameOutcome::Renamed);
+                let stored = character_by_id(world, new.id).await.expect("read");
+                assert_eq!(stored.expect("there").name, "Mary Sue");
+                assert!(!character_name_taken(global, NAME).await.expect("free"));
+                assert!(
+                    character_name_taken(global, "mary sue")
+                        .await
+                        .expect("held")
+                );
+                assert_eq!(rename("Other").await, RenameOutcome::NotOrdered);
+                assert_eq!(order().await, RenameOrder::Wait(i64::from(DAYS)));
+                sqlx::query("UPDATE character_rename SET renamed_at = now() - interval '31 days'")
+                    .execute(global)
+                    .await
+                    .expect("age");
+                assert_eq!(order().await, RenameOrder::Ordered);
+            })
+            .await;
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -479,6 +479,10 @@ impl CombatView {
                         update.card.and_then(|card| card.asset.zip(card.gde_ref))
                     {
                         self.cards.insert(asset.id, gde_ref);
+                        // Lab only: every object the server shows, for the player view checks.
+                        if std::env::var_os("LAB_SEEN").is_some() {
+                            println!("seen {}", data_encoding::HEXLOWER.encode(&asset.id));
+                        }
                         self.new_cards.push((
                             asset.id,
                             update

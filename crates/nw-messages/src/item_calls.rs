@@ -71,6 +71,8 @@ pub const LOCATION_PAPERDOLL_SLOT: u32 = 2;
 const MAX_NAME_BYTES: u64 = 0x2_ffff;
 /// Most entries of a list in an item call: a container's slots.
 const MAX_CALL_ENTRIES: u64 = 500;
+/// Most loadouts one call names: their index is one byte.
+const MAX_LOADOUTS: u64 = 0xff;
 
 /// The paperdoll component of the player entity, on its child [`PAPERDOLL_CHILD`]: solved from
 /// the 1461, 3895, 5497 and 5578 headers of 9 retail characters (target = (entity XOR child) +
@@ -141,7 +143,7 @@ impl ContainerRef {
 }
 
 /// An item reference (28 bytes, 2549 and 5579): a location, a slot of it, the instance id and a
-/// number of unknown meaning (0 in every retail body).
+/// quantity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItemRef {
     /// The location: 1 for a bag slot; 2 and 4 name an owned-items key (retail 5579).
@@ -150,7 +152,7 @@ pub struct ItemRef {
     pub slot: u32,
     /// The instance id; all zero when the call names the item by key alone.
     pub instance: [u8; RAW_ID_LEN],
-    /// A number of unknown meaning.
+    /// The quantity in a retail 5579 (1); 0 in every retail 2549.
     pub extra: u32,
 }
 
@@ -288,8 +290,6 @@ pub enum ItemCallMsg {
         header: FacetHeader,
         /// The item.
         item: ItemRef,
-        /// A number of unknown meaning (1 in every retail body; Inferred: the quantity).
-        quantity: u32,
         /// The paperdoll slot.
         slot: u32,
         /// The loadout indexes.
@@ -536,19 +536,19 @@ impl ItemCallMsg {
                 })
             }),
             ADD_ITEM_TO_LOADOUTS_TYPE_INDEX => read(|header, reader| {
-                // Retail Hiveloadouts: the item, a quantity, one slot byte, then one byte per
-                // loadout index (owned key 11, quantity 1, slot 1, loadout 5).
+                // Retail Hiveloadouts: the item with its quantity, the paperdoll slot, then the
+                // loadout indexes behind their count (owned key 11, quantity 1, chest slot 1, one
+                // loadout: 5). The client's call holds a 4-byte slot and a list of indexes.
                 let item = ItemRef::read(reader)?;
-                let quantity = reader.u32()?;
-                let slot = u32::from(reader.u8()?);
+                let slot = reader.u32()?;
+                let count = entries(reader, MAX_LOADOUTS)?;
                 let mut loadouts = Vec::new();
-                while !reader.is_empty() {
+                for _ in 0..count {
                     loadouts.push(reader.u8()?);
                 }
                 Ok(Self::AddItemToLoadouts {
                     header,
                     item,
-                    quantity,
                     slot,
                     loadouts,
                 })
@@ -772,17 +772,15 @@ impl ItemCallMsg {
             Self::AddItemToLoadouts {
                 header,
                 item,
-                quantity,
                 slot,
                 loadouts,
             } => {
-                let slot_byte = u8::try_from(*slot).map_err(|_| MessageError::CountTooLarge {
-                    count: u64::from(*slot),
-                    limit: u64::from(u8::MAX),
-                })?;
                 header.write(&mut writer);
                 item.write(&mut writer);
-                writer.u32(*quantity).u8(slot_byte).bytes(loadouts);
+                writer
+                    .u32(*slot)
+                    .wide_prefixed(entries_count(loadouts.len(), MAX_LOADOUTS)?)
+                    .bytes(loadouts);
             }
             Self::SwitchToLoadout { header, loadout }
             | Self::SavePaperdollToLoadout { header, loadout } => {
@@ -1027,7 +1025,6 @@ mod tests {
     fn the_loadout_calls_read_the_retail_bodies() {
         let ItemCallMsg::AddItemToLoadouts {
             item,
-            quantity,
             slot,
             loadouts,
             ..
@@ -1039,7 +1036,16 @@ mod tests {
             (item.location, item.slot, item.instance),
             (4, 11, [0; RAW_ID_LEN])
         );
-        assert_eq!((quantity, slot, loadouts), (1, 1, vec![LOADOUT]));
+        assert_eq!(item.extra, 1, "the quantity");
+        assert_eq!((slot, loadouts), (1, vec![LOADOUT]));
+        // The same call for a weapon and two loadouts: the slot is not the count.
+        let weapon = RETAIL_ADD_TO_LOADOUT.replace("000000010105", "00000018020503");
+        let ItemCallMsg::AddItemToLoadouts { slot, loadouts, .. } =
+            decode(ADD_ITEM_TO_LOADOUTS_TYPE_INDEX, &weapon)
+        else {
+            panic!("an add");
+        };
+        assert_eq!((slot, loadouts), (24, vec![LOADOUT, 3]));
         assert_eq!(
             decode(RENAME_LOADOUT_TYPE_INDEX, RETAIL_RENAME),
             ItemCallMsg::RenameLoadout {
@@ -1302,8 +1308,7 @@ mod tests {
             ItemCallMsg::AddItemToLoadouts {
                 header,
                 item,
-                quantity: 1,
-                slot: 9,
+                slot: 24,
                 loadouts: vec![LOADOUT, 1],
             },
             ItemCallMsg::SwitchToLoadout { header, loadout: 2 },
@@ -1376,16 +1381,5 @@ mod tests {
                 Some(Ok(call))
             );
         }
-        let wide_slot = ItemCallMsg::AddItemToLoadouts {
-            header,
-            item,
-            quantity: 1,
-            slot: u32::from(u8::MAX) + 1,
-            loadouts: Vec::new(),
-        };
-        assert!(matches!(
-            wide_slot.encode(),
-            Err(MessageError::CountTooLarge { .. })
-        ));
     }
 }

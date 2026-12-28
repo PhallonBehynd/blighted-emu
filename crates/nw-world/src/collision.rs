@@ -46,6 +46,18 @@ const HULL_PLANE_TOLERANCE_M: f32 = 1e-4;
 /// Rows of an [`Affine`].
 const ROWS: usize = 3;
 
+/// The level entities of the open world's six `Gimmick_BreakingWallsCannon_Interact` slices
+/// (build 25810808). Each places two solids: the cannon, a mesh, and the wall it breaks, a
+/// cylinder.
+const BREAKING_WALLS_CANNONS: [u64; 6] = [
+    7_046_652_614_008_253_019,
+    16_841_124_898_242_056_779,
+    14_190_590_833_091_911_875,
+    8_359_394_861_099_184_675,
+    2_825_939_159_730_509_219,
+    7_897_631_433_474_148_699,
+];
+
 /// The solid shapes of one level.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LevelCollision {
@@ -488,12 +500,42 @@ impl LevelCollision {
         write_file(path, &self.to_bytes(client_build)?)
     }
 
-    /// Reads and checks the collision file of `level` of `layout`.
+    /// Reads and checks the collision file of `level` of `layout`. The walls that a cannon
+    /// breaks stand in no body's way ([`Self::open_breakable_walls`]).
     pub fn load(layout: &ContentLayout, level: &str) -> Result<Self, ContainerError> {
-        Self::from_bytes(
+        let mut read = Self::from_bytes(
             &read_file(&layout.level_file(COLLISION, level))?,
             layout.client_build(),
-        )
+        )?;
+        read.open_breakable_walls();
+        Ok(read)
+    }
+
+    /// Takes the walls of the breaking walls vignettes ([`BREAKING_WALLS_CANNONS`]) out of every
+    /// index over this level: their place gets no inverse, which an index leaves out. Live
+    /// 2026-12-25 17:12:42 UTC (`12A_MSQ_08_DestroyRune`): the cannon was fired and the client
+    /// showed the tunnel at 7815, 3601 open, but the server's cylinder still held the player.
+    /// How long the client keeps the wall away is Unknown, so the server never holds a body by
+    /// it; the client itself stops its player at a wall it shows. The number of walls.
+    pub fn open_breakable_walls(&mut self) -> usize {
+        let walls: Vec<usize> = self
+            .entities
+            .iter()
+            .filter(|entity| BREAKING_WALLS_CANNONS.contains(&entity.id))
+            .map(|entity| entity.body as usize)
+            .filter(|body| {
+                self.bodies.get(*body).is_some_and(|body| {
+                    matches!(
+                        self.geometries.get(body.geometry as usize),
+                        Some(Geometry::Cylinder { .. })
+                    )
+                })
+            })
+            .collect();
+        for wall in &walls {
+            self.bodies[*wall].place = [[0.0; 4]; ROWS];
+        }
+        walls.len()
     }
 }
 
@@ -644,6 +686,52 @@ mod tests {
 
     const BUILD: &str = "25810808";
     const TOLERANCE: f32 = 1e-5;
+
+    #[test]
+    fn a_wall_that_a_cannon_breaks_holds_no_body_and_the_cannon_does() {
+        const HALF_M: f32 = 1.0;
+        let body = |geometry| Body {
+            geometry,
+            place: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        };
+        let mut level = LevelCollision {
+            geometries: vec![
+                Geometry::Box {
+                    half_extents: [HALF_M; 3],
+                },
+                Geometry::Cylinder {
+                    from: [0.0, 0.0, -HALF_M],
+                    to: [0.0, 0.0, HALF_M],
+                    radius: HALF_M,
+                },
+            ],
+            bodies: vec![body(0), body(1), body(1)],
+            entities: vec![
+                BodyEntity {
+                    body: 0,
+                    id: BREAKING_WALLS_CANNONS[0],
+                },
+                BodyEntity {
+                    body: 1,
+                    id: BREAKING_WALLS_CANNONS[0],
+                },
+                BodyEntity { body: 2, id: 1 },
+            ],
+            ..LevelCollision::default()
+        };
+        assert_eq!(level.open_breakable_walls(), 1);
+        let index = crate::collision_index::CollisionIndex::new(level);
+        assert_eq!(
+            index.body_count(),
+            2,
+            "the cannon and another object's cylinder"
+        );
+    }
+
     /// postcard body of [`sample`]. If this test fails, the record types changed: raise
     /// `COLLISION_SCHEMA_VERSION` and replace these bytes with the new body.
     const GOLDEN_BODY: &[u8] = &[

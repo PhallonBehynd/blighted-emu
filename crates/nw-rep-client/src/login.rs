@@ -114,6 +114,7 @@ pub async fn walk(
         username: settings.account.clone(),
         password: settings.password.clone(),
         totp_code: None,
+        invite_code: None,
     };
     // The login goes first: a right password takes its attempt back, while every register
     // counts against the address's limit (`nw-login` `register`: 429 after `login_fail_limit`
@@ -315,6 +316,8 @@ mod tests {
             world_id: world.to_owned(),
             published_data: None,
             published_elapsed_seconds: 0,
+            must_rename: false,
+            must_rename_reason: None,
         };
         let characters = [
             character("1", "Firstone", WORLD),

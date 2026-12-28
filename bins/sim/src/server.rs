@@ -41,7 +41,8 @@ use nw_common::time::{unix_ms, unix_seconds};
 use nw_content::leaderboards::RotationCalendar;
 use nw_db::{AccountSkins, collect_account_skins};
 use nw_db::{
-    CompanyListing, clear_new_account_titles, company_listings, earn_account_titles, stored_players,
+    CompanyListing, clear_new_account_titles, company_listings, earn_account_titles,
+    hidden_online_statuses, stored_players,
 };
 use nw_db::{
     PgPool, SaveOutcome, SavedCamp, SavedHome, SavedHomeRecord, SavedHousingItem, SavedInventory,
@@ -58,7 +59,7 @@ use nw_messages::EconomyCall;
 use nw_messages::TransmogClientMsg;
 use nw_messages::facet::TIME_SYNC_REQUEST_TYPE_INDEX;
 use nw_messages::guild_lookup::REQUEST_GET_GUILDS_TYPE_INDEX;
-use nw_messages::social::{PlayerCall, SocialCall};
+use nw_messages::social::{PlayerCall, SOCIAL_CHILD, SOCIAL_COMPONENT, SocialCall};
 use nw_messages::{
     BodyCodec, ClientFacetMsg, ClientInputMsg, ConversationClientMsg, GmClientMsg, LookupRequest,
     MetaAchievementRequest, MountClientMsg, NS_PER_MS, ObjectiveInteractorClientMsg,
@@ -94,7 +95,8 @@ use crate::mobs::{MobChanges, spawn_index};
 use crate::player_content::PlayerContent;
 use crate::saves::{ItemSave, ProgressionSave, QuestSave, SaveQueue};
 use crate::social::{
-    guilds_answers, player_data_answer, requested_characters, stored_view, titles_answer,
+    guilds_answers, hide_online, player_data_answer, requested_characters, stored_view,
+    titles_answer,
 };
 use crate::stats::stat_updates;
 use crate::tail_trace::{
@@ -1128,10 +1130,12 @@ impl Loop {
                 self.look_up(connection, call, async move {
                     let account =
                         earn_account_titles(&db, earned.character, &earned.account).await?;
-                    // The titles this earn made new go first as an unlock (3585).
+                    // The titles this call earned go first as an unlock (3585). Not every title
+                    // still marked new: the client asks at each spawn, and showed them all as just
+                    // won each time (player report 2026-12-28: a claimed reward came back).
                     let unlocked: Vec<u32> = account
                         .iter()
-                        .filter(|title| title.is_new && earned.account.contains(&title.title))
+                        .filter(|title| title.just_earned)
                         .map(|title| title.title)
                         .collect();
                     let mut answers = Vec::new();
@@ -1160,9 +1164,9 @@ impl Loop {
     /// Answers a player data request (4150 → 4140): the players of this sim from their live
     /// state, the others from the world database.
     fn player_data_call(&mut self, connection: &ConnectionRef, request: PlayerDataRequest) {
-        if !self.world.has(connection) {
+        let Some(viewer) = self.world.character_of(connection) else {
             return;
-        }
+        };
         let world_id = self.settings.world_id;
         let characters = requested_characters(&request);
         let live = self.world.live_player_views(&characters, world_id);
@@ -1171,15 +1175,20 @@ impl Loop {
             .filter(|character| !live.contains_key(*character))
             .copied()
             .collect();
-        if stored.is_empty() {
+        // The other players here: their privacy settings may hide that they are online.
+        let others: Vec<Uuid> = live.keys().copied().filter(|id| *id != viewer).collect();
+        if stored.is_empty() && others.is_empty() {
             let answer = player_data_answer(&request, &characters, live);
             self.send_messages(connection, &[answer]);
             return;
         }
         let db = self.db.clone();
+        let global_db = self.global_db.clone();
         let content = Arc::clone(&self.settings.content);
         self.look_up(connection, PLAYER_DATA_CALL, async move {
             let mut found = live;
+            let hidden = hidden_online_statuses(&global_db, &db, viewer, &others).await?;
+            hide_online(&mut found, &hidden);
             for player in stored_players(&db, &stored).await? {
                 found.insert(
                     player.id,
@@ -1240,13 +1249,23 @@ impl Loop {
         }
     }
 
+    /// Gives the players whose meta achievements just earned a title that title at once, as an
+    /// answer to a title call they did not make.
+    fn give_earned_titles(&mut self) {
+        for (connection, number) in self.world.take_titles_due() {
+            let header = nw_messages::FacetHeader::of_child(SOCIAL_COMPONENT, SOCIAL_CHILD, number);
+            self.title_call(&connection, TitleRequest::Available { header });
+        }
+    }
+
     /// Runs the skin collection jobs of the world, each in its own task (transmog module).
     fn run_skin_jobs(&mut self) {
         let now_ms = self.now_ms();
         for job in self.world.take_skin_jobs(now_ms) {
             let db = self.db.clone();
             self.skin_jobs.spawn(async move {
-                let collected = collect_account_skins(&db, job.character, &job.collect).await;
+                let collected = 
+                    collect_account_skins(&db, job.character, &job.collect, &job.dyed).await;
                 (job, collected)
             });
         }
@@ -1830,6 +1849,7 @@ impl Loop {
         self.write_audit(now_ms);
         self.run_economy_jobs();
         self.run_skin_jobs();
+        self.give_earned_titles();
         self.run_territory_jobs(now_ms);
         self.run_clock_jobs(now_ms);
         self.run_map_jobs(now_ms);

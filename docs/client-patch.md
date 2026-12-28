@@ -242,7 +242,7 @@ reads the entry with the workspace pak reader (`nw-formats`) and its pure-Rust O
 (`nw-oodle`). It finds the `assets` folder next to the `Bin64` folder of the patched client. It
 copies the official pak up to its central directory as a stream, then adds the stored entry, the
 new central directory and the end record, and checks the written copy. A marker
-(`assets/.blighted.lua-patched`) skips the rebuild while both paks are unchanged. Keep the target
+(`assets/.blighted.lua-patched.2`) skips the rebuild while both paks are unchanged. Keep the target
 and the signature strings in `patch_lua.rs` the same as in `scripts/patch-client-lua.py`.
 
 ## Seventh change: AWS proxy (`--aws-proxy`)
@@ -600,4 +600,4 @@ You need a Windows PC with Steam and New World installed, and the project launch
 - `<Bin64>/BlightedNewWorld.exe`: the patched client that our launcher runs.
 - `<assets>/DataStrm-part3.blighted.pak` and `DataStrm-part3.pak.orig`: the Lua-patched pak copy
   and the one-time backup of the official pak.
-- `<assets>/.blighted.lua-patched`: the launcher's marker for the Lua-patched pak copy.
+- `<assets>/.blighted.lua-patched.2`: the launcher's marker for the Lua-patched pak copy.

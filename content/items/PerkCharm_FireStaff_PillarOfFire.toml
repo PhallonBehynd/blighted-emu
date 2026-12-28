@@ -1,0 +1,5 @@
+schema = 1
+kind = "item"
+action = "override"
+id = "PerkCharm_FireStaff_PillarOfFire"
+weight = 0.0

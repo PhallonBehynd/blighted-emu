@@ -12,7 +12,8 @@
 //! its doors only with that turn taken back, [`slice_origin`]). A `PrefabSpawnerComponent` that spawns on
 //! initialize places its slice at its entity. An entity with a `GameRigidBodyComponent` is
 //! solid when its filter blocks the `Player` filter (`sharedassets/physics/default.collisionfilters`):
-//! its shape is the configuration's `m_rnrAsset` when set, else its collision shape, else the
+//! its shape is the configuration's `m_rnrAsset` when set, else its collision shape (not when its
+//! `m_collisionType` is 0 and it has a mesh, [`RigidBody::by_mesh`]), else the
 //! physics asset of its `MeshComponent`'s mesh (the `.rnr` at the mesh's path, see
 //! [`nw_formats::rnr`]; Observed: the tutorial galleon's `galleon_body.cgf` has none in its rigid
 //! body and its `galleon_body.rnr` puts the deck at the retail own place, 89.38 m at the
@@ -332,6 +333,9 @@ pub enum CollisionError {
 pub struct PakIndex {
     paks: Vec<PathBuf>,
     entries: HashMap<String, (usize, PakEntry)>,
+    /// The paks that single entries were read from, kept open (local change: reading a pak's
+    /// central directory again for each entry took hours for the dungeon scripts).
+    opened: std::sync::Mutex<HashMap<usize, PakArchive<std::fs::File>>>,
 }
 
 /// Entries read by one worker from one pak (our choice: few central-directory reads, many
@@ -354,7 +358,26 @@ impl PakIndex {
                 entries.entry(entry.path.clone()).or_insert((index, entry));
             }
         }
-        Ok(Self { paks, entries })
+        Ok(Self {
+            paks,
+            entries,
+            opened: std::sync::Mutex::default(),
+        })
+    }
+
+    /// Reads `entry` of pak `pak` from the kept archive, opened at its first use.
+    fn read_kept(&self, pak: usize, entry: &PakEntry) -> Result<Vec<u8>, PakError> {
+        let mut opened = self
+            .opened
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let archive = match opened.entry(pak) {
+            std::collections::hash_map::Entry::Occupied(kept) => kept.into_mut(),
+            std::collections::hash_map::Entry::Vacant(place) => {
+                place.insert(PakArchive::open(&self.paks[pak])?)
+            }
+        };
+        archive.read(entry, &KrakenDecompressor)
     }
 
     /// The paths of the entries that pass `select`.
@@ -376,6 +399,19 @@ impl PakIndex {
         paths: &[String],
         visit: impl Fn(&str, Vec<u8>) -> R + Sync,
     ) -> Vec<(String, Result<R, PakError>)> {
+        if let [path] = paths {
+            return self
+                .entries
+                .get(path)
+                .map(|(pak, entry)| {
+                    let read = self
+                        .read_kept(*pak, entry)
+                        .map(|bytes| visit(&entry.path, bytes));
+                    (entry.path.clone(), read)
+                })
+                .into_iter()
+                .collect();
+        }
         let mut by_pak: BTreeMap<usize, Vec<&PakEntry>> = BTreeMap::new();
         for path in paths {
             if let Some((pak, entry)) = self.entries.get(path) {
@@ -431,7 +467,7 @@ impl PakIndex {
             .entries
             .get(path)
             .ok_or_else(|| CollisionError::Missing(path.to_owned()))?;
-        Ok(PakArchive::open(&self.paks[*pak])?.read(entry, &KrakenDecompressor)?)
+        Ok(self.read_kept(*pak, entry)?)
     }
 }
 
@@ -565,6 +601,8 @@ struct EngineCollider {
     primitive_collider: bool,
     /// Its shape component's shape, centred on the entity.
     shape: Option<Geometry>,
+    /// The solid of its polygon prism shape component ([`outline_solid`]).
+    outline: Option<Geometry>,
 }
 
 impl EngineCollider {
@@ -582,6 +620,12 @@ struct NavMarkRead {
     inline: Vec<Element>,
 }
 
+/// The `m_collisionType` of a body with its mesh's shape ([`RigidBody::by_mesh`]).
+const MESH_COLLISION: u64 = 0;
+/// The `m_collisionType` of a body with its entity's shape component's shape
+/// ([`RigidBody::by_component`]).
+const COMPONENT_COLLISION: u64 = 3;
+
 /// A `GameRigidBodyComponent`'s configuration.
 #[derive(Debug, Clone)]
 struct RigidBody {
@@ -589,6 +633,20 @@ struct RigidBody {
     rnr: Option<AssetKey>,
     shape: Option<Element>,
     centre: [f32; AXES],
+    /// Its `m_collisionType` is 0: its shape is its mesh's, and a collision shape beside it is a
+    /// left-over. Observed (the 172 gate slices of the instance levels): all 57 bodies of type 0
+    /// that hold a query box have a mesh (Amrine's light bridge `BridgeCollision`: a box of half
+    /// size 2,000 m, the editor's default, beside `dungeon_lightbridge_span.cgf`), 44 of the 47
+    /// of type 1 have none. Bug before: the box won, so nobody had a floor on the bridge (a
+    /// player fell through it, live 2026-12-25 02:42 UTC).
+    by_mesh: bool,
+    /// Its `m_collisionType` is 3: its shape is that of the shape component beside it, and its own
+    /// query shape is a left-over. Observed (`medeascript`): `EntranceCollision` is of type 1 and
+    /// has no shape component; `ExtraWallCollision` and `TreeCollision` are of type 3, hold the
+    /// same box of half size 1, 15, 10, and have a polygon prism of 94 and 11 corners, 6 m high:
+    /// a ring around the arena and a tree's foot. Bug before: the box won and stood across the
+    /// way into the arena (player report, live 2026-12-26 03:50 UTC).
+    by_component: bool,
 }
 
 /// Name CRCs of the fields read here.
@@ -598,6 +656,7 @@ struct Names {
     world_tm: u32,
     configuration: u32,
     rnr_asset: u32,
+    collision_type: u32,
     collision_shape: u32,
     filter: u32,
     center: u32,
@@ -635,6 +694,7 @@ impl Names {
             world_tm: lowercase_crc32("m_worldTM"),
             configuration: lowercase_crc32("m_configuration"),
             rnr_asset: lowercase_crc32("m_rnrAsset"),
+            collision_type: lowercase_crc32("m_collisionType"),
             collision_shape: lowercase_crc32("m_collisionShape"),
             filter: lowercase_crc32("m_strFilter"),
             center: lowercase_crc32("m_center"),
@@ -792,6 +852,10 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                     .child(names.center)
                     .and_then(|centre| centre.as_vec3().ok())
                     .unwrap_or([0.0; AXES]),
+                by_mesh: config.child(names.collision_type).and_then(unsigned)
+                    == Some(MESH_COLLISION),
+                by_component: config.child(names.collision_type).and_then(unsigned)
+                    == Some(COMPONENT_COLLISION),
             });
         }
         types::MESH => {
@@ -831,6 +895,12 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
         types::PRIMITIVE_COLLIDER => entity.engine.primitive_collider = true,
         types::BOX_SHAPE | types::SPHERE_SHAPE | types::CYLINDER_SHAPE | types::CAPSULE_SHAPE => {
             entity.engine.shape = engine_shape(component);
+        }
+        nw_world::effect_areas::POLYGON_PRISM_TYPE => {
+            entity.engine.outline = nw_world::effect_areas::prism_outline(component)
+                .ok()
+                .flatten()
+                .and_then(|outline| outline_solid(&outline.corners, outline.height));
         }
         types::NAV_OBSTACLE => {
             let number = |name: u32| component.child(name).and_then(unsigned);
@@ -1059,6 +1129,16 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
         }
         let source = if let Some(rnr) = body.rnr {
             Some(ShapeSource::Rnr(rnr))
+        } else if let Some(mesh) = entity.mesh.filter(|_| body.by_mesh) {
+            Some(ShapeSource::Mesh(mesh))
+        } else if let Some(shape) = entity
+            .engine
+            .outline
+            .as_ref()
+            .or(entity.engine.shape.as_ref())
+            .filter(|_| body.by_component)
+        {
+            Some(ShapeSource::Engine(shape.clone()))
         } else if let Some(shape) = &body.shape {
             let own = query_shape(shape, body.centre, names);
             if own.is_none() {
@@ -1169,6 +1249,97 @@ fn variation_of(component: &Element, names: &Names) -> Variation {
         table: text(component.child(nw_world::level_script::VARIATION_TABLE_NAME)),
         bindings,
     }
+}
+
+/// The solid of a polygon prism with the corners `corners` in its entity's plane, `height` up
+/// from it: its sides, and caps cut into triangles that stay inside the outline
+/// ([`cut_outline`]). [`nw_world::effect_areas::prism_mesh`] fans its caps, which is right for
+/// "is the point inside" alone: the caps of an outline that is not convex would lie outside it.
+/// `None` with fewer than three corners, too many for an index, or no height.
+fn outline_solid(corners: &[[f32; 2]], height: f32) -> Option<Geometry> {
+    if corners.len() < 3 || height <= 0.0 {
+        return None;
+    }
+    let count = u16::try_from(corners.len())
+        .ok()
+        .filter(|count| count.checked_mul(2).is_some())?;
+    // Counter-clockwise from above, so that the faces' outsides point out.
+    let mut ring = corners.to_vec();
+    if twice_area(&ring) < 0.0 {
+        ring.reverse();
+    }
+    let points = ring
+        .iter()
+        .map(|[x, y]| [*x, *y, 0.0])
+        .chain(ring.iter().map(|[x, y]| [*x, *y, height]))
+        .collect();
+    let mut triangles = Vec::new();
+    for [a, b, c] in cut_outline(&ring) {
+        triangles.push([a, c, b]);
+        triangles.push([count + a, count + b, count + c]);
+    }
+    for corner in 0..count {
+        let next = (corner + 1) % count;
+        triangles.push([corner, next, count + next]);
+        triangles.push([corner, count + next, count + corner]);
+    }
+    Some(Geometry::Mesh { points, triangles })
+}
+
+/// Twice the area of the outline `ring`; positive when it runs counter-clockwise.
+fn twice_area(ring: &[[f32; 2]]) -> f64 {
+    ring.iter()
+        .zip(ring.iter().cycle().skip(1))
+        .map(|(a, b)| f64::from(a[0]) * f64::from(b[1]) - f64::from(b[0]) * f64::from(a[1]))
+        .sum()
+}
+
+/// Which side of the line from `a` to `b` the point `c` is on: positive on its left.
+fn side_of(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f64 {
+    let [ax, ay] = a.map(f64::from);
+    let [bx, by] = b.map(f64::from);
+    let [cx, cy] = c.map(f64::from);
+    (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+}
+
+/// The counter-clockwise outline `ring` cut into triangles, by its ears: a corner whose triangle
+/// with its two neighbours holds no other corner is cut off, until three are left. An outline
+/// that crosses itself can run out of ears: the rest then has no cap, its sides still stand.
+fn cut_outline(ring: &[[f32; 2]]) -> Vec<[u16; 3]> {
+    let at = |index: u16| ring[usize::from(index)];
+    let mut left: Vec<u16> = (0..u16::try_from(ring.len()).unwrap_or(0)).collect();
+    let mut triangles = Vec::new();
+    while left.len() >= 3 {
+        let count = left.len();
+        let corners = |place: usize| {
+            (
+                left[(place + count - 1) % count],
+                left[place],
+                left[(place + 1) % count],
+            )
+        };
+        let ear = (0..count).find(|&place| {
+            let (a, b, c) = corners(place);
+            side_of(at(a), at(b), at(c)) >= 0.0
+                && !left.iter().any(|&other| {
+                    let point = at(other);
+                    ![a, b, c].contains(&other)
+                        && ![at(a), at(b), at(c)].contains(&point)
+                        && side_of(at(a), at(b), point) >= 0.0
+                        && side_of(at(b), at(c), point) >= 0.0
+                        && side_of(at(c), at(a), point) >= 0.0
+                })
+        });
+        let Some(place) = ear else {
+            break;
+        };
+        let (a, b, c) = corners(place);
+        if side_of(at(a), at(b), at(c)) > 0.0 {
+            triangles.push([a, b, c]);
+        }
+        left.remove(place);
+    }
+    triangles
 }
 
 /// The shape of a rigid body's own query shape, centred on `centre` (`m_center`), as the
@@ -2464,7 +2635,7 @@ fn pak_path(value: &str) -> String {
 
 /// The slices that `level`'s capitals and chunk lists place, each with its world place
 /// ([`level_placements`]).
-pub(crate) fn level_slice_places(
+pub fn level_slice_places(
     index: &PakIndex,
     level: &str,
 ) -> Result<Vec<(AssetKey, Affine)>, CollisionError> {
@@ -3080,6 +3251,117 @@ mod tests {
                 vec![list("element", vec![list("Entities", entities)])],
             )],
         )
+    }
+
+    /// A body whose collision type is 0 has its mesh's shape, not the query box left beside it
+    /// (Amrine's light bridge); one of another type, or without a mesh, has the box.
+    #[test]
+    fn a_body_of_the_mesh_type_ignores_the_query_box_beside_its_mesh() {
+        let names = Names::new();
+        let source = |kind: u32, with_mesh: bool| {
+            let mut components = vec![element(
+                "element",
+                types::GAME_RIGID_BODY,
+                Vec::new(),
+                vec![list(
+                    "m_configuration",
+                    vec![
+                        string("m_strFilter", "Structure"),
+                        element(
+                            "m_collisionType",
+                            [0; 16],
+                            kind.to_be_bytes().to_vec(),
+                            Vec::new(),
+                        ),
+                        list(
+                            "m_collisionShape",
+                            vec![element(
+                                "element",
+                                types::QUERY_SHAPE_BOX,
+                                Vec::new(),
+                                vec![vector("m_box", [2000.0; 3])],
+                            )],
+                        ),
+                    ],
+                )],
+            )];
+            components.extend(with_mesh.then(|| {
+                element(
+                    "element",
+                    types::MESH,
+                    Vec::new(),
+                    vec![list(
+                        "Static Mesh Render Node",
+                        vec![asset("Static Mesh", 7, 0)],
+                    )],
+                )
+            }));
+            let entity = tree_entity(
+                1,
+                "BridgeCollision",
+                NO_PARENT,
+                UNTURNED,
+                [0.0; 3],
+                components,
+            );
+            let solids = slice_solids(
+                &slice_of(vec![entity]),
+                &names,
+                &player_filters("Structure"),
+            );
+            solids.bodies[0].source.clone()
+        };
+        assert!(matches!(source(0, true), Some(ShapeSource::Mesh(_))));
+        assert!(matches!(source(0, false), Some(ShapeSource::Own(..))));
+        assert!(matches!(source(1, true), Some(ShapeSource::Own(..))));
+    }
+
+    /// The solid of an outline covers its area with its top and with its bottom, no more: the
+    /// notch of a U stays open. Its sides are two triangles each, whichever way it runs.
+    #[test]
+    fn an_outline_s_caps_stay_inside_it() {
+        let mut ring = vec![
+            [0.0_f32, 0.0],
+            [6.0, 0.0],
+            [6.0, 5.0],
+            [4.0, 5.0],
+            [4.0, 1.0],
+            [2.0, 1.0],
+            [2.0, 5.0],
+            [0.0, 5.0],
+        ];
+        for _ in 0..2 {
+            let Some(Geometry::Mesh { points, triangles }) = outline_solid(&ring, 3.0) else {
+                panic!("a solid");
+            };
+            let mut top = 0.0;
+            let mut bottom = 0.0;
+            let mut sides = 0;
+            for triangle in &triangles {
+                let [a, b, c] = triangle.map(|corner| points[usize::from(corner)]);
+                let twice = side_of([a[0], a[1]], [b[0], b[1]], [c[0], c[1]]);
+                if a[2] == b[2] && b[2] == c[2] {
+                    let middle = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0];
+                    assert!(
+                        !(middle[0] > 2.0 && middle[0] < 4.0 && middle[1] > 1.0),
+                        "a cap over the notch at {middle:?}"
+                    );
+                    if a[2] > 0.0 {
+                        top += twice / 2.0;
+                    } else {
+                        bottom += twice / 2.0;
+                    }
+                } else {
+                    sides += 1;
+                }
+            }
+            assert!((top - 22.0).abs() < 1e-3, "top {top}");
+            assert!((bottom + 22.0).abs() < 1e-3, "bottom {bottom}");
+            assert_eq!(sides, 2 * ring.len());
+            ring.reverse();
+        }
+        assert_eq!(outline_solid(&ring[..2], 3.0), None);
+        assert_eq!(outline_solid(&ring, 0.0), None);
     }
 
     /// Filters where only `filter` blocks, and only the players.

@@ -98,7 +98,7 @@ use nw_world::door_frames::DOOR_PASS_KIND;
 const SIM_LINES: [&str; 2] = ["!god on", "!heal"];
 /// The setup lines whose effect the server saves with the character: they hold in every sim.
 const SAVED_SETUP_LINES: [&str; 7] = [
-    "!level 65",
+    "!level 70",
     "!give 2hPickT5 1",
     "!give 2hAxeT5 1",
     "!give 1hSickleT5 1",
@@ -111,7 +111,11 @@ const SAVED_SETUP_LINES: [&str; 7] = [
 /// `gm_start` ([`PlaySettings::gm_start`]): a game master line as it is (`!schedule Admiral2 2`:
 /// a world boss opened for a test), else a start of that quest.
 fn setup_lines(gm_start: &[String], game_master: bool) -> Vec<String> {
-    let sim_lines: &[&str] = if game_master { &SIM_LINES } else { &[] };
+    let sim_lines: &[&str] = match (game_master, mortal()) {
+        (true, true) => &SIM_LINES[1..],
+        (true, false) => &SIM_LINES,
+        _ => &[],
+    };
     sim_lines
         .iter()
         .chain(&SAVED_SETUP_LINES)
@@ -124,6 +128,13 @@ fn setup_lines(gm_start: &[String], game_master: bool) -> Vec<String> {
             }
         }))
         .collect()
+}
+
+/// Local add-on: with `LAB_MORTAL` set, a game master bot still teleports between its fights but
+/// takes real damage, dies and respawns.
+fn mortal() -> bool {
+    static MORTAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MORTAL.get_or_init(|| std::env::var_os("LAB_MORTAL").is_some())
 }
 
 /// The server's answer to an item line (`!give`, `!gearup`) for a character with no bag.
@@ -168,6 +179,35 @@ fn storage_use_steps(object: u64, at: Position) -> Vec<Step> {
         OPEN_STORAGE_NAME,
     )
 }
+
+/// The steps of a use of the crafting station of the level object `object` at `at`: a station
+/// is asked for by its id in the request's target too.
+fn station_use_steps(object: u64, at: Position) -> Vec<Step> {
+    /// The bit that a spawned slice's id has beyond its capital's: the doubloon table's capital
+    /// is `4520dd8768c7b82b`, its station `4520dd8768c7b82f` (level data, 2026-12-24).
+    const SPAWNED_SLICE_BIT: u64 = 4;
+    let station = nw_world::capitals::capital_of_facet(object) | SPAWNED_SLICE_BIT;
+    let mut steps = use_steps(
+        station,
+        [at.x, at.y, at.z],
+        nw_messages::client_input::CRAFTING_STATION_KIND,
+        b"",
+    );
+    for act in steps.iter_mut().flat_map(|step| &mut step.acts) {
+        if let crate::activity::Act::Interact { request, .. } = act {
+            request.target[..size_of::<u64>()].copy_from_slice(&station.to_le_bytes());
+        }
+    }
+    steps
+}
+
+/// The interact tag of the doubloon tables (`C10A_M1_DoubloonsTable`): crafting stations.
+const DOUBLOON_TAG: &str = "Specialty_Doubloon";
+
+/// How long the bot walks or swims to a place its teleport did not reach.
+const WALK_IN_PAUSE: Duration = Duration::from_secs(12);
+/// The time of a go step's walk in: the way search may take 20 s before the first step.
+const GO_ON_FOOT_PAUSE: Duration = Duration::from_secs(45);
 
 /// The game master line that starts a quest (`!quest <objective id>`).
 const GM_QUEST: &str = "!quest";
@@ -322,6 +362,11 @@ pub(crate) fn send_time_sync(client: &mut RepClient, own: u64) -> Result<(), Bot
 const ACT_GAP: Duration = Duration::from_millis(1500);
 /// How near its teleport's place the server's own state shows the bot once it landed, metres.
 const TELEPORT_SETTLED_M: f32 = 3.0;
+/// The server puts a teleport on the nearest free floor at most this far from the asked place, m
+/// (the sim's landing search goes 40 m out).
+const TELEPORT_ASIDE_M: f32 = 45.0;
+/// How long the bot waits for its place before it takes such a landing as the teleport's end.
+const TELEPORT_WAIT: Duration = Duration::from_secs(3);
 /// How long a player the bot's swings did not hit in a match stays out of its fight: a
 /// teammate (PvP is between the two teams only), or a foe that was dead then.
 const FRIEND_MEMORY: Duration = Duration::from_secs(30);
@@ -826,6 +871,24 @@ impl PlanStep {
     }
 }
 
+/// The gatherables whose gather ends a partial container beside the quest's own path: the hidden
+/// tasks 26, 8 and 30 of `Quest_28006`, each beside the visible steps (its torches, its catacomb
+/// and its reliquary). Live 2026-12-24 the bot took it twice and left those steps untested.
+const SHORTCUTS: [&str; 1] = ["17_IQ_07_SkyHorror"];
+
+/// `steps` without the shortcuts ([`SHORTCUTS`]) when another step the bot plays is left.
+fn without_shortcuts(steps: Vec<(String, PlanStep)>) -> Vec<(String, PlanStep)> {
+    let (short, own): (Vec<_>, Vec<_>) = steps.into_iter().partition(|(_, step)| {
+        matches!(step, PlanStep::Item { node: Some(node), .. }
+            if SHORTCUTS.iter().any(|shortcut| shortcut.eq_ignore_ascii_case(node)))
+    });
+    if any_playable(&own) {
+        own
+    } else {
+        [own, short].concat()
+    }
+}
+
 /// Whether one of `steps` is a step the bot plays: not a stop of the plan. A gather whose nodes
 /// the bot all tried, beside a step the plan cannot play, is tried again: runs8 2026-11-29, after
 /// the refused vine of `99A_MSQ_01_01B_vines_Interact` the bot took its sibling of the same
@@ -972,6 +1035,23 @@ fn max_tries(percent: Option<u32>) -> u32 {
 /// at another progress is another plan.
 fn plan_at_progress(line: &str, progress: &str) -> String {
     format!("{line}{PROGRESS_MARK}{progress}")
+}
+
+/// The first place that the content's quest guide marks for task `task`.
+fn guide_place(task: &str) -> Option<[f32; 2]> {
+    let root = std::env::var_os("NW_CONTENT_DIR")?;
+    let file = std::path::Path::new(&root).join("25810808/open-world/quest-guide.json");
+    let guide: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let place = guide["objectives"]
+        .as_array()?
+        .iter()
+        .filter_map(|quest| quest["tasks"].as_array())
+        .flatten()
+        .find(|row| row["id"] == task)?["places"][0]
+        .clone();
+    // Metres of the level.
+    #[allow(clippy::cast_possible_truncation, reason = "metres of the level")]
+    Some([place[0].as_f64()? as f32, place[1].as_f64()? as f32])
 }
 
 /// The area a client reports for a place of `POITag` `tag`: the first territory of
@@ -1628,6 +1708,8 @@ struct Player {
     /// The place of the game master teleport the server has not done yet: the bot stands
     /// still until its own state shows it there.
     teleported_to: Option<Position>,
+    /// When the bot asked for that teleport.
+    teleported_since: Duration,
     /// The bot's walk: every input record it sends ([`Mover`]), from the server's places of its
     /// body.
     mover: Mover,
@@ -1833,6 +1915,9 @@ struct Fishing {
 /// What the bot did in a fight for a kill step.
 struct Fight {
     task: String,
+    /// The place of the kill step: a mob that stands still there from before the bot came may
+    /// have told it no place.
+    place: Option<Position>,
     /// The fight is with the nearest other player, a PvP foe, not with mobs.
     foe: bool,
     /// The place and radius the bot fights within: the mobs farther out are not its fight.
@@ -1862,7 +1947,16 @@ struct Fight {
     touch: Vec<Position>,
     next_touch: usize,
     swings_since_touch: u32,
+    /// Its teleports to a mob out of reach ([`CHASES_BEFORE_WALK`]).
+    chases: u32,
 }
+
+/// The teleports to a mob out of reach after which the bot walks to it for
+/// [`WALK_IN_PAUSE`] before the next: in a cave a teleport can land on a ledge away from the mob
+/// (`QuestYonas`, 20 m from the boss).
+const CHASES_BEFORE_WALK: u32 = 2;
+/// How far beside the mob the later teleports ask for, m.
+const CHASE_ASIDE_M: f32 = 6.5;
 
 /// The fights for one kill step so far: the hits the bot landed and the mobs that died in view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2100,6 +2194,31 @@ fn look_at_mob(own: Position, mob: Position) -> CameraView {
     CameraView::of_body_on(own, middle, CAMERA_BOOM_M)
 }
 
+/// How far from the middle of a place to go to the third and fourth landings are, m.
+const GO_OUT_M: f32 = 6.0;
+
+/// The place a striker stands for the object at `place`: next to it. On its own place an object
+/// leaves no room for a body, and the server puts the bot on the floor above it.
+fn beside(place: Position) -> Position {
+    const ASIDE_M: f32 = 1.3;
+    Position {
+        x: place.x - ASIDE_M,
+        y: place.y - ASIDE_M,
+        ..place
+    }
+}
+
+/// The place a striker stands for the object at `place` ([`beside`]), asked for near the floor: an
+/// object's middle can stand over 2 m above it, and the server then takes the ground over a cave.
+fn beside_foot(place: Position) -> Position {
+    const DOWN_M: f32 = 1.2;
+    let aside = beside(place);
+    Position {
+        z: aside.z - DOWN_M,
+        ..aside
+    }
+}
+
 /// The strike plan the bot plays ([`PlanStep::Strike`]).
 struct Strikes {
     task: String,
@@ -2201,7 +2320,7 @@ impl Player {
         own: u64,
         since: Duration,
     ) -> Result<(), BotError> {
-        if self.game_master || !self.combat.own_dead() {
+        if (self.game_master && !mortal()) || !self.combat.own_dead() {
             self.dead_since = None;
             return Ok(());
         }
@@ -2242,10 +2361,11 @@ impl Player {
                 {
                     self.compare.got(OWN_MOVE, since);
                 }
-                if self
-                    .teleported_to
-                    .is_some_and(|target| target.horizontal_distance(at) <= TELEPORT_SETTLED_M)
-                {
+                let waited = since.saturating_sub(self.teleported_since) >= TELEPORT_WAIT;
+                if self.teleported_to.is_some_and(|target| {
+                    let off_m = target.horizontal_distance(at);
+                    off_m <= TELEPORT_SETTLED_M || (waited && off_m <= TELEPORT_ASIDE_M)
+                }) {
                     self.teleported_to = None;
                     self.mover.moved_to(at);
                 } else {
@@ -2337,7 +2457,11 @@ impl Player {
             self.spend_attribute_points(client, own)?;
         }
         self.respawn_when_dead(client, own, since)?;
-        if plays_no_step_while_down(self.game_master, self.combat.own_dead(), &self.phase) {
+        if plays_no_step_while_down(
+            self.game_master && !mortal(),
+            self.combat.own_dead(),
+            &self.phase,
+        ) {
             self.down_since_plan = true;
             self.drop_gather_when_down(since);
             return Ok(());
@@ -2411,7 +2535,7 @@ impl Player {
                 None => self.ask(client, own, Ask::State, since),
             },
             Phase::SimLines(_) if !self.game_master => self.ask(client, own, Ask::State, since),
-            Phase::SimLines(index) => match SIM_LINES.get(index) {
+            Phase::SimLines(index) => match SIM_LINES.get(index + usize::from(mortal())) {
                 Some(line) => {
                     self.say(client, own, line)?;
                     self.phase = Phase::SimLines(index + 1);
@@ -2749,6 +2873,7 @@ impl Player {
                 .collect(),
             self.current(),
         );
+        let steps = without_shortcuts(steps);
         // A gather step whose every node the bot tried waits for another step's gather (retail
         // `99B_MSQ_01_d_02_04_02_01_Gather_Candles`: one candle from each of the nodes that
         // the sibling steps name), so the bot plays the others first.
@@ -2796,9 +2921,19 @@ impl Player {
         // gave one; 16:05-16:12, the loin and the steak of `1127_0102` dropped from the pig
         // skins of the cheek step's plan.
         let plan = plan_at_progress(&line, &quest_progress(&self.state_lines));
-        let waits = matches!(step, PlanStep::Wait | PlanStep::Await { .. });
+        // Opening the bags of a kill belongs to that kill's try.
+        let waits = matches!(
+            step,
+            PlanStep::Wait | PlanStep::Await { .. } | PlanStep::Loot { .. }
+        );
         self.count_try(plan, waits || fights_on);
-        let max_same_plan = max_tries(step_drop_percent(&self.state_lines, &task));
+        // A place to go to has four landings, each with a walk in from there.
+        let max_same_plan = max_tries(step_drop_percent(&self.state_lines, &task))
+            + if matches!(step, PlanStep::Go { .. }) {
+                5
+            } else {
+                0
+            };
         if self.same_plan > max_same_plan {
             let stop = format!(
                 "{task}: the step did not end after the bot did it {max_same_plan} times ({line})"
@@ -2916,7 +3051,7 @@ impl Player {
                     )));
                     return self.next_quest(client, own, since);
                 };
-                self.teleport(client, own, first)?;
+                self.teleport(client, own, beside_foot(first))?;
                 self.strike = Some(Strikes {
                     task,
                     places,
@@ -2926,15 +3061,56 @@ impl Player {
                 self.phase = Phase::Strike;
             }
             PlanStep::Go { at, territory } => {
-                self.teleport(client, own, at)?;
-                if let Some(territory) = territory {
-                    self.enter(client, header, territory, at)?;
+                let went = format!("{task}: went to {:.0} {:.0}", at.x, at.y);
+                // A teleport lands on dry ground with room for a body: a place under water or
+                // under an arch is walked or swum to from there, as a player does.
+                if self.actions.last() == Some(&went) {
+                    self.actions.push(format!("{went}, on foot"));
+                    self.walk_toward(at, 0.0);
+                    self.pause(since, GO_ON_FOOT_PAUSE, Ask::State);
+                } else {
+                    // A place on the seam of two floors can take no body (the castle door of
+                    // `Quest_18012`): the third try lands a step beside it.
+                    // A flat area round a machine (`TriggerVol_16_OasisMachine`, 1 m high) takes
+                    // no body on the machine: the next landings are further out on two sides.
+                    let landed = self
+                        .actions
+                        .iter()
+                        .filter(|action| **action == went)
+                        .count();
+                    let to = match landed {
+                        0 => at,
+                        1 => beside(at),
+                        2 => Position {
+                            x: at.x + GO_OUT_M,
+                            ..at
+                        },
+                        _ => Position {
+                            y: at.y - GO_OUT_M,
+                            ..at
+                        },
+                    };
+                    self.teleport(client, own, to)?;
+                    if let Some(territory) = territory {
+                        self.enter(client, header, territory, at)?;
+                    }
+                    self.actions.push(went);
+                    self.pause(since, ACTION_PAUSE, Ask::State);
                 }
-                self.actions
-                    .push(format!("{task}: went to {:.0} {:.0}", at.x, at.y));
-                self.pause(since, ACTION_PAUSE, Ask::State);
             }
             PlanStep::Leave(territories) => {
+                // The server judges a leave by where the body stands. A body under the terrain
+                // is put onto it, so the height does not matter.
+                if self.game_master
+                    && let Some(here) = self.own_place()
+                {
+                    let out = Position {
+                        x: here.x - AREA_LEFT_M,
+                        y: here.y,
+                        z: 1.0,
+                    };
+                    self.teleport(client, own, out)?;
+                }
                 for territory in territories {
                     Self::call(client, &exited(header, territory))?;
                     self.entered_areas.retain(|(known, _)| *known != territory);
@@ -2983,6 +3159,7 @@ impl Player {
                 }
                 self.fight = Some(Fight {
                     task,
+                    place: Some(at),
                     foe: false,
                     area,
                     levels,
@@ -2998,6 +3175,7 @@ impl Player {
                     touch,
                     next_touch: 0,
                     swings_since_touch: SWINGS_PER_TOUCH,
+                    chases: 0,
                 });
                 self.phase = Phase::Fight {
                     until: since + FIGHT_TIME,
@@ -3069,12 +3247,12 @@ impl Player {
             PlanStep::Item {
                 item,
                 source,
-                gathered: true,
+                gathered,
                 node: None,
                 ..
-            } => {
+            } if gathered || source == CONTAINER_DROP => {
                 let container = (source == CONTAINER_DROP)
-                    .then(|| self.untried_container())
+                    .then(|| self.untried_container(&task))
                     .flatten();
                 if let Some(index) = container {
                     // The item drops from the loot containers of the step's place: the bot
@@ -3119,13 +3297,18 @@ impl Player {
                 count,
                 at,
             } => {
-                if !tag.eq_ignore_ascii_case(STORAGE_TAG) {
+                if !tag.eq_ignore_ascii_case(STORAGE_TAG) && !tag.eq_ignore_ascii_case(DOUBLOON_TAG)
+                {
                     self.end_quest(Verdict::NotPlayed(format!(
                         "{task}: the interaction kind of an object with interact tag {tag} is Unknown"
                     )));
                     return self.next_quest(client, own, since);
                 }
-                let steps = storage_use_steps(object, at);
+                let steps = if tag.eq_ignore_ascii_case(DOUBLOON_TAG) {
+                    station_use_steps(object, at)
+                } else {
+                    storage_use_steps(object, at)
+                };
                 self.gather = Some((
                     format!("{task}: opened and closed storage {object:016x} ({count} left)"),
                     RunningSteps::of(steps),
@@ -3181,6 +3364,7 @@ impl Player {
                     .push(format!("{task}: fought the foe {foe} for {count} kills"));
                 self.fight = Some(Fight {
                     task,
+                    place: None,
                     foe: true,
                     area: None,
                     levels: None,
@@ -3196,6 +3380,7 @@ impl Player {
                     touch: Vec::new(),
                     next_touch: 0,
                     swings_since_touch: SWINGS_PER_TOUCH,
+                    chases: 0,
                 });
                 self.phase = Phase::Fight {
                     until: since + FIGHT_TIME,
@@ -3779,20 +3964,18 @@ impl Player {
 
     /// The nearest loot container node within [`CONTAINER_SEARCH_M`] of the bot that it has not
     /// tried yet: the bot stands in the step's place after its go-to step.
-    fn untried_container(&self) -> Option<usize> {
+    fn untried_container(&self, task: &str) -> Option<usize> {
         let own = self.own_place()?;
+        // The place the quest guide marks for the step, else where the bot stands: a player
+        // goes to the mark.
+        let [x, y] = guide_place(task).unwrap_or([own.x, own.y]);
         self.nodes
             .iter()
             .enumerate()
             .filter(|(index, node)| {
                 self.containers.contains(&node.gatherable) && !self.tried_nodes.contains(index)
             })
-            .map(|(index, node)| {
-                (
-                    index,
-                    planar([own.x, own.y, own.z], [node.at[0], node.at[1]]),
-                )
-            })
+            .map(|(index, node)| (index, planar([x, y, own.z], [node.at[0], node.at[1]])))
             .filter(|(_, distance)| *distance <= CONTAINER_SEARCH_M)
             .min_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(index, _)| index)
@@ -4124,6 +4307,7 @@ impl Player {
                     };
                     self.fight = Some(Fight {
                         task: "hunt".to_owned(),
+                        place: None,
                         foe: false,
                         area: Some((center, *radius_m)),
                         levels: None,
@@ -4139,6 +4323,7 @@ impl Player {
                         touch: Vec::new(),
                         next_touch: 0,
                         swings_since_touch: SWINGS_PER_TOUCH,
+                        chases: 0,
                     });
                     self.hunting = true;
                 }
@@ -4358,6 +4543,7 @@ impl Player {
             Self::call(client, &exited(header, territory))?;
         }
         self.teleported_to = Some(at);
+        self.teleported_since = self.now;
         self.watch.expect(Landing::Teleport(at), self.now);
         self.say(client, own, &teleport_line(at))
     }
@@ -4497,7 +4683,7 @@ impl Player {
                 return self.ask(client, own, Ask::State, since);
             };
             self.last_swing = Some(since);
-            return self.teleport(client, own, place);
+            return self.teleport(client, own, beside_foot(place));
         }
         let place = strike.places[strike.next];
         strike.swings += 1;
@@ -4551,6 +4737,10 @@ impl Player {
                 .filter_map(|number| self.world.position(number))
                 .min_by(nearest)
         } else {
+            let chase_interval = match &self.fight {
+                Some(fight) if fight.chases >= CHASES_BEFORE_WALK => WALK_IN_PAUSE,
+                _ => CHASE_INTERVAL,
+            };
             let mobs: Vec<_> = self.combat.mobs().collect();
             let spared: &[u64] = match (&self.fought, &self.fight) {
                 (Some(fought), Some(fight)) if fought.task == fight.task => &fought.spared,
@@ -4578,15 +4768,27 @@ impl Player {
                 && out_of_reach(from, &mob)
                 && self
                     .last_chase
-                    .is_none_or(|last| since.saturating_sub(last) >= CHASE_INTERVAL)
+                    .is_none_or(|last| since.saturating_sub(last) >= chase_interval)
             {
                 self.last_chase = Some(since);
+                let mut aside = [0.0, 0.0];
+                if let Some(fight) = &mut self.fight {
+                    if fight.chases >= CHASES_BEFORE_WALK {
+                        // The walk in from the last landing found no way: the next lands on
+                        // another side of it.
+                        let turn = f32::from((fight.chases % 8) as u8)
+                            * std::f32::consts::FRAC_PI_4
+                            + std::f32::consts::PI;
+                        aside = [CHASE_ASIDE_M * turn.cos(), CHASE_ASIDE_M * turn.sin()];
+                    }
+                    fight.chases += 1;
+                }
                 return self.teleport(
                     client,
                     own_entity,
                     Position {
-                        x: mob.x,
-                        y: mob.y,
+                        x: mob.x + aside[0],
+                        y: mob.y + aside[1],
                         z: mob.z(),
                     },
                 );
@@ -4594,7 +4796,7 @@ impl Player {
             target.map(|(_, mob)| mob)
         };
         let Some(mob) = target else {
-            return Ok(());
+            return self.swing_round(from, since);
         };
         if let Some(fight) = &mut self.fight {
             fight.saw_mobs = true;
@@ -4605,6 +4807,29 @@ impl Player {
             fight.swings += 1;
             fight.swings_since_touch += 1;
         }
+        Ok(())
+    }
+
+    /// Swings to each side in turn at the place of a kill step whose mob no bundle placed.
+    fn swing_round(&mut self, from: [f32; 3], since: Duration) -> Result<(), BotError> {
+        let hits = self.combat.hits_dealt();
+        let Some(fight) = &mut self.fight else {
+            return Ok(());
+        };
+        fight.saw_mobs |= hits > fight.hits_before;
+        let near = fight
+            .place
+            .is_some_and(|place| planar(from, [place.x, place.y]) <= 2.0 * REACH_M);
+        let waits = self
+            .last_swing
+            .is_some_and(|last| since.saturating_sub(last) < SWING_INTERVAL);
+        if !near || waits {
+            return Ok(());
+        }
+        fight.swings += 1;
+        let yaw = f32::from((fight.swings % 8) as u8) * std::f32::consts::FRAC_PI_4;
+        self.last_swing = Some(since);
+        self.swing([yaw, LEVEL_PITCH]);
         Ok(())
     }
 
@@ -5249,6 +5474,7 @@ impl Player {
             activity_plays: Vec::new(),
             answers: Vec::new(),
             teleported_to: None,
+            teleported_since: Duration::ZERO,
             mover: walking.mover(),
             grounds: Arc::clone(&walking.grounds),
             own_states: 0,
@@ -7367,6 +7593,7 @@ mod tests {
         const FIGHT_ROUNDS: u32 = 52;
         let fight = || Fight {
             task: "16_Side_20_d_02_kill_lion".to_owned(),
+            place: None,
             foe: false,
             area: None,
             levels: None,
@@ -7382,6 +7609,7 @@ mod tests {
             touch: Vec::new(),
             next_touch: 0,
             swings_since_touch: SWINGS_PER_TOUCH,
+            chases: 0,
         };
         let mut lion = fight();
         for round in 1..=FIGHT_ROUNDS {
@@ -7431,6 +7659,7 @@ mod tests {
         };
         let mut fight = Fight {
             task: "t_kill".to_owned(),
+            place: None,
             foe: false,
             area: None,
             levels: None,
@@ -7446,6 +7675,7 @@ mod tests {
             touch: vec![place(1041.1), place(1034.1)],
             next_touch: 0,
             swings_since_touch: SWINGS_PER_TOUCH,
+            chases: 0,
         };
         assert_eq!(fight.touch_due(), Some(place(1041.1)), "a pile first");
         fight.touched();
@@ -7463,6 +7693,7 @@ mod tests {
     fn a_fight_without_a_mob_in_view_plays_nothing_of_its_quest() {
         let mut fight = Fight {
             task: "w_kill".to_owned(),
+            place: None,
             foe: false,
             area: None,
             levels: None,
@@ -7478,6 +7709,7 @@ mod tests {
             touch: Vec::new(),
             next_touch: 0,
             swings_since_touch: SWINGS_PER_TOUCH,
+            chases: 0,
         };
         let view = CombatView::default();
         let at = Some(Position {

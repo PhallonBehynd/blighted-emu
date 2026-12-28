@@ -73,7 +73,7 @@ use bevy_ecs::entity::Entity;
 use nw_content::chest_lockouts::CONTAINER_LOCKOUT_MS;
 use nw_content::corpse_times::{DEFAULT_CORPSE_MS, SKINNED_CORPSE_MS, corpse_ms};
 use nw_content::gathering::{Gatherable, InstancedObject, ONE_GATHERER};
-use nw_content::loot::{LootContext, LootRoll, TABLE_PREFIX, loot_level};
+use nw_content::loot::{DropGearScore, LootContext, LootRoll, TABLE_PREFIX, loot_level};
 use nw_content::passive_abilities::Trigger;
 use nw_content::resets::ResetCycle;
 use nw_content::tradeskill_xp::NEUTRAL_MODIFIER;
@@ -97,6 +97,7 @@ use super::loot_bag::{EntryRange, LimitsSent};
 use super::passives::EventCause;
 use super::quest_objects::gain_experience;
 use super::slots::Slot;
+use super::soulmarks;
 use super::statics::{
     GatherCounters, GatherRun, gather_ended, gather_started, gatherers_changed, interactor_target,
     water_gather_ended,
@@ -115,6 +116,8 @@ pub(super) const GATHERABLE_ENTITY_BASE: u64 = 1 << 39;
 const CARD_COMPONENT: u64 = 0;
 const CONTROLLER_COMPONENT: u64 = 3;
 const INTERACT_COMPONENT: u64 = 4;
+/// The interact slot of a [`NodeLayout::LockedChest`].
+const LOCKED_CHEST_INTERACT_COMPONENT: u64 = 5;
 /// `gatherableState` values (client enum): Healthy 4, Depleted 8.
 const HEALTHY: u8 = 4;
 const DEPLETED: u8 = 8;
@@ -128,6 +131,9 @@ pub(super) enum NodeLayout {
     Plant,
     /// The Fire Cannon of a breaking walls vignette ([`Gatherable::breaking_walls_cannon`]).
     BreakingWallsCannon,
+    /// A chest under a lid ([`super::lock_chests`]): `slices/master_lootlock` holds the
+    /// gatherable controller in slot 3 and the interact in slot 5.
+    LockedChest,
 }
 
 impl NodeLayout {
@@ -385,6 +391,25 @@ pub(super) struct OpenGather {
     group: bool,
 }
 
+/// A client gives a gather up within this time of its start without the player asking for it.
+/// Observed (live 2026-12-24, 27 cancels before any harvest): 24 came 11 to 155 ms after the
+/// request, most of them sooner than an answer reaches the client, the others after 3.3 s and
+/// more; the client asked again by itself about 1 s later.
+const CUT_WITHIN_MS: u64 = 250;
+/// A player who is this far from the place of the cut has walked on, m: a run's last slide ends
+/// within half a metre (3 m/s at 18.5 m/s2) and a step up within one.
+const CUT_STAYS_M: f32 = 1.0;
+
+/// A gather of a node that its client gave up as it started ([`CUT_WITHIN_MS`]): its work goes on
+/// while the player stays at its place, as if the client had not. The client is told that the
+/// gather stopped, as ever; when it asks for the node again the work done counts, and when it
+/// does not the harvest comes at the gather's end. Local addition: retail starts the gather over.
+#[derive(Debug, Clone)]
+pub(super) struct CutGather {
+    gather: OpenGather,
+    place: Position,
+}
+
 impl OpenGather {
     /// Whether it ends at `now_ms`, its gatherer's latest swing impact having started at
     /// `last_impact_ms`: at its end, or for one that waits for an impact, at the first impact
@@ -554,6 +579,9 @@ fn work_done_ms(elapsed_ms: u64, efficiency: f32) -> u64 {
     (steps.saturating_mul(PROGRESS_STEP_MS) as f32 * efficiency) as u64
 }
 
+/// The player action of a gather (`Gather` of the action lists).
+const GATHER_ACTION: &str = "Gather";
+
 impl SimWorld {
     /// The nodes depleted since the last call, for the world database. An instance sim's nodes
     /// are its instance's own ([`Self::fresh_instance_nodes`]): none is kept for the level.
@@ -580,6 +608,7 @@ impl SimWorld {
         if self.nodes.instance != instance {
             self.nodes.instance = instance;
             self.nodes.grow_all();
+            self.early_kills.clear();
         }
     }
 
@@ -659,7 +688,8 @@ impl SimWorld {
         let object = self
             .encounter_objects
             .at(&request.target, position, GATHER_REACH_M)
-            .or_else(|| self.gate_switch_at(&request.target, position, GATHER_REACH_M));
+            .or_else(|| self.gate_switch_at(&request.target, position, GATHER_REACH_M))
+            .or_else(|| self.lock_chest_at(&request.target, position, GATHER_REACH_M));
         // The node must be one of the level's gatherables of that kind (or a dead mob to skin,
         // or an encounter's start object) within reach of the player: a client cannot gather
         // from anywhere, nor a node out of its time of day ([`super::day_night`]).
@@ -695,6 +725,8 @@ impl SimWorld {
             }
             return;
         };
+        // The player is at a node again: the gather that was cut goes on here, or ends.
+        let cut_work_ms = self.take_cut_gather(number, &request, now_ms);
         let table = self.gather_table(&gatherable, request, name);
         let node_at = point.map(|(_, at)| at);
         let instanced = mob.is_none()
@@ -781,6 +813,7 @@ impl SimWorld {
             None => self.kept_gathers.take(&request.target),
         }
         .unwrap_or(gatherable.gather_ms);
+        let work_ms = cut_work_ms.map_or(work_ms, |left_ms| left_ms.clamp(GATHER_TICK_MS, work_ms));
         #[allow(clippy::cast_precision_loss, reason = "a gather time of seconds")]
         let amount = work_ms as f32 / MS_PER_SECOND;
         let (duration_ms, efficiency) = match tool_efficiency {
@@ -883,6 +916,10 @@ impl SimWorld {
             tracing::debug!(player = number, "water gather without a water gatherable");
             return;
         };
+        // Its client leaves its fishing action for the gather (Inferred; live 2026-12-25 17:48:04).
+        if let Some(entity) = self.player_by_number(number) {
+            self.end_lost_fishing(entity, 0, now_ms);
+        }
         let work_ms = gatherable.gather_ms;
         let duration_ms = work_ms.div_ceil(GATHER_TICK_MS) * GATHER_TICK_MS + GATHER_TICK_MS;
         tracing::debug!(player = number, duration_ms, "water gather");
@@ -1289,8 +1326,19 @@ impl SimWorld {
     /// ([`super::encounter_roots::EncounterObjects::tick`]).
     pub(super) fn gathers_due(&mut self, now_ms: u64) {
         self.nodes.tick(now_ms);
+        self.lock_chests_tick(now_ms);
+        // Live 2026-12-25: a player stood on the solid of a mined boulder that its client no
+        // longer had, sank and was put back twice a second.
+        for (point, standing) in self.nodes.take_solid_changes() {
+            if let Some(at) = self.content.gather_points.position_of(point) {
+                let solids = self.ground.set_plant(at.x, at.y, standing);
+                let mob_solids = self.mob_ground.set_plant(at.x, at.y, standing);
+                tracing::debug!(point, standing, solids, mob_solids, "harvested solids");
+            }
+        }
         self.encounter_objects.tick(now_ms, self.server_ms);
         self.use_owed_objects(now_ms);
+        self.cut_gathers_due(now_ms);
         let (mobs, objects) = (&self.mobs, &self.encounter_objects);
         self.kept_gathers.retain(|kept| {
             kept.mob.is_none_or(|mob| mobs.health(mob) == Some(0))
@@ -1497,6 +1545,14 @@ impl SimWorld {
         let mut loot = self.limit_loot(gather.number, rolled);
         self.send_loot_limits(gather.number, LimitsSent::Changed);
         loot.extend(self.quest_drops(gather.number, gather.mob, &gather.gatherable));
+        if gather.mob.is_none()
+            && gather.gatherable.loot_container
+            && let Some(table) = soulmarks::chest_table(&gather.gatherable.id)
+        {
+            let context = gather_levels(self.loot_context(gather.number, None, &[]));
+            let marks = self.soulmarks(gather.number, table, context, &loot);
+            loot.extend(marks);
+        }
         match gather.mob {
             Some(mob) => {
                 self.skinned.insert(mob, now_ms);
@@ -1512,6 +1568,10 @@ impl SimWorld {
                 if !self.catacomb_chest_opened(object) {
                     self.encounter_objects.gathered(object, now_ms);
                     self.gate_switch_used(object);
+                    if let Some(entity) = self.player_by_number(gather.number) {
+                        self.pad_used(entity, gather.number, object, now_ms);
+                    }
+                    self.lock_chest_opened(object, now_ms);
                 }
                 self.erosion_gathered(gather.number, &gather.gatherable.id);
             }
@@ -1526,6 +1586,7 @@ impl SimWorld {
                 .is_some_and(|crc| !self.content.cyclic_gatherables.of(crc).is_empty()) =>
             {
                 self.nodes.release(&gather.request.target, gather.number);
+                self.gate_object_used(&gather.gatherable.id, now_ms);
             }
             None => {
                 let respawn_at_ms = now_ms.saturating_add(self.respawn_roll_ms(&gather.gatherable));
@@ -1584,7 +1645,17 @@ impl SimWorld {
             );
         }
         if let Some(crc) = gather.request.gatherable {
-            for (cyclic, state) in self.cyclic_gathers(entity, crc) {
+            let turned = self.cyclic_gathers(entity, crc);
+            if !turned.is_empty() {
+                self.send_cyclic_states(gather.number);
+            }
+            for (cyclic, state) in turned {
+                tracing::info!(
+                    player = gather.number,
+                    cyclic,
+                    state,
+                    "cyclic object turned"
+                );
                 self.quest_event(
                     gather.number,
                     Event::CyclicGathered {
@@ -1608,6 +1679,9 @@ impl SimWorld {
             self.grant_scaled_event(gather.number, event, ONE_GATHER, scale, now_ms);
             self.gather_experience(entity, event);
             self.quest_event(gather.number, Event::GameEvent(event), now_ms);
+        }
+        if gather.mob.is_none() && gather.gatherable.loot_container {
+            self.chest_umbral(gather.number, &gather.gatherable.id);
         }
         self.puzzle_gathered(gather.number, &gather.gatherable.id, now_ms);
         if let Some(tradeskill) = &gather.gatherable.tradeskill {
@@ -1687,6 +1761,17 @@ impl SimWorld {
     /// every retail gather of an instanced object counts no gatherer, Observed).
     pub(super) fn run_container(&self, gatherable: &Gatherable) -> bool {
         gatherable.loot_container && self.expedition_run().is_some()
+    }
+
+    /// Whether each player has the chest at `at` for itself ([`Self::instanced_object`]).
+    pub(super) fn own_chest_at(&self, at: Position) -> bool {
+        self.content
+            .instanced_gathers
+            .at(
+                [at.x, at.y, at.z],
+                crate::player_content::CAPITAL_ON_POINT_M,
+            )
+            .is_some()
     }
 
     /// The slice values of the instanced object that `request` gathers: the one its facet
@@ -1917,7 +2002,22 @@ impl SimWorld {
         (reason, why): (u8, ItemReason),
         now_ms: u64,
     ) -> bool {
-        self.give_loot_rolled(number, loot, (reason, why), now_ms).0
+        self.give_loot_hinted(number, loot, BTreeMap::new(), (reason, why), now_ms)
+    }
+
+    /// [`SimWorld::give_loot_as`] for items a loot roll already gave, with the gear score `hints`
+    /// of that roll (an opened container's own `GearScoreRange`, user 2026-12-26: a 740 cache gave
+    /// 500 to 600).
+    pub(super) fn give_loot_hinted(
+        &mut self,
+        number: u64,
+        loot: Vec<(String, u32)>,
+        hints: BTreeMap<String, DropGearScore>,
+        reason: (u8, ItemReason),
+        now_ms: u64,
+    ) -> bool {
+        self.give_loot_rolled(number, loot, &[], hints, reason, now_ms)
+            .0
     }
 
     /// [`SimWorld::give_loot`] that also tells the items rolled and given (item id, quantity),
@@ -1929,7 +2029,21 @@ impl SimWorld {
         why: ItemReason,
         now_ms: u64,
     ) -> Vec<(String, u32)> {
-        self.give_loot_rolled(number, loot, (SYNC_MOVED, why), now_ms)
+        self.give_loot_tagged(number, loot, &[], why, now_ms)
+    }
+
+    /// As [`Self::give_loot_listed`], its rolls holding the loot tags `tags` (a game event's
+    /// `LootTags`).
+    pub(super) fn give_loot_tagged(
+        &mut self,
+        number: u64,
+        loot: Vec<(String, u32)>,
+        tags: &[String],
+        why: ItemReason,
+        now_ms: u64,
+    ) -> Vec<(String, u32)> {
+        let reason = (SYNC_MOVED, why);
+        self.give_loot_rolled(number, loot, tags, BTreeMap::new(), reason, now_ms)
             .1
     }
 
@@ -1939,11 +2053,13 @@ impl SimWorld {
         &mut self,
         number: u64,
         loot: Vec<(String, u32)>,
+        tags: &[String],
+        mut hints: BTreeMap<String, DropGearScore>,
         reason: (u8, ItemReason),
         now_ms: u64,
     ) -> (bool, Vec<(String, u32)>) {
-        let items = self.rolled_tables(number, loot);
-        let (entries, values) = self.roll_drops(number, None, items, &BTreeMap::new());
+        let items = self.rolled_tables(number, loot, tags, &mut hints);
+        let (entries, values) = self.roll_drops(number, None, items, &hints);
         let rolled = entries.clone();
         let whole = self.give_drops(
             number,
@@ -1955,8 +2071,15 @@ impl SimWorld {
     }
 
     /// `loot` with each `[LTID]` entry rolled for player `number` (its quantity times) within its
-    /// loot limits; the other entries as they are.
-    fn rolled_tables(&mut self, number: u64, loot: Vec<(String, u32)>) -> Vec<(String, u32)> {
+    /// loot limits and with the loot tags `tags`; the other entries as they are. The gear score hints of the rolls go into
+    /// `hints`.
+    fn rolled_tables(
+        &mut self,
+        number: u64,
+        loot: Vec<(String, u32)>,
+        tags: &[String],
+        hints: &mut BTreeMap<String, DropGearScore>,
+    ) -> Vec<(String, u32)> {
         let content = Arc::clone(&self.content);
         let mut items = Vec::new();
         for (item, quantity) in loot {
@@ -1966,11 +2089,15 @@ impl SimWorld {
             };
             for _ in 0..quantity {
                 let reached = self.reached_loot_limits(number);
-                let context = self.loot_context(number, None, &reached);
+                let context = LootContext {
+                    tags,
+                    ..self.loot_context(number, None, &reached)
+                };
                 let dice = &mut self.dice;
                 let rolled = content
                     .loot
                     .roll(table, context, &mut |below| dice.below(below));
+                hints.extend(rolled.gear_scores.clone());
                 items.extend(self.limit_loot(number, rolled));
             }
         }
@@ -2051,6 +2178,105 @@ impl SimWorld {
             .position(|gather| gather.number == number && gather.request.interaction == interaction)
     }
 
+    /// The client of player `entity` gives interaction `interaction` up at `now_ms`
+    /// ([`Self::cancel_gather`]); the work of a node's gather that it gives up as the gather
+    /// starts goes on ([`CutGather`]).
+    pub(super) fn gather_given_up(&mut self, entity: Entity, interaction: u64, now_ms: u64) {
+        let cut = self.world.get::<Player>(entity).and_then(|player| {
+            let running = self.running_gather(player.number, interaction)?;
+            let gather = &self.open_gathers[running];
+            let of_a_node =
+                !gather.water && !gather.group && gather.mob.is_none() && gather.object.is_none();
+            (of_a_node && now_ms.saturating_sub(gather.started_ms) <= CUT_WITHIN_MS)
+                .then(|| gather.clone())
+        });
+        self.cancel_gather(entity, interaction, now_ms);
+        let place = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position());
+        let (Some(gather), Some(place)) = (cut, place) else {
+            return;
+        };
+        self.cut_gathers
+            .retain(|cut| cut.gather.number != gather.number);
+        tracing::info!(player = gather.number, gatherable = %gather.gatherable.id, "the cut gather goes on");
+        self.cut_gathers.push(CutGather { gather, place });
+    }
+
+    /// The cut gather of player `number`, whose client asks for `request` at `now_ms`, is over:
+    /// the work it has left when it is of the same node.
+    fn take_cut_gather(
+        &mut self,
+        number: u64,
+        request: &InteractionRequest,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let at = self
+            .cut_gathers
+            .iter()
+            .position(|cut| cut.gather.number == number)?;
+        let gather = self.cut_gathers.remove(at).gather;
+        (node_key(&gather.request.target) == node_key(&request.target)).then(|| {
+            let left_ms = gather.work_left_ms(now_ms);
+            tracing::info!(player = number, gatherable = %gather.gatherable.id, left_ms, "the cut gather is taken up again");
+            left_ms
+        })
+    }
+
+    /// The cut gathers at `now_ms`: one whose player walked on, attacks, died or left ends with
+    /// nothing, and one whose time is up gives its harvest, when its node is still there.
+    fn cut_gathers_due(&mut self, now_ms: u64) {
+        for cut in std::mem::take(&mut self.cut_gathers) {
+            let number = cut.gather.number;
+            let stays = self.player_by_number(number).is_some_and(|entity| {
+                let at = self
+                    .world
+                    .get::<Body>(entity)
+                    .map(|body| body.motion.position());
+                let free = self.world.get::<Player>(entity).is_some_and(|player| {
+                    player
+                        .attack_playing
+                        .as_ref()
+                        .is_none_or(|attack| !attack.plays(now_ms))
+                }) && self
+                    .world
+                    .get::<super::attack::Vitals>(entity)
+                    .is_none_or(|vitals| vitals.health.current() > 0);
+                free && at.is_some_and(|at| {
+                    at.horizontal_distance(cut.place) <= CUT_STAYS_M
+                        && (at.z - cut.place.z).abs() <= CUT_STAYS_M
+                })
+            });
+            if !stays {
+                tracing::info!(player = number, "the cut gather ends: the player went on");
+                continue;
+            }
+            if now_ms < cut.gather.end_ms {
+                self.cut_gathers.push(cut);
+                continue;
+            }
+            let target = cut.gather.request.target;
+            let node = cut.gather.request.gatherable.and_then(|crc| {
+                let near = self
+                    .content
+                    .gather_points
+                    .within(crc, cut.place, GATHER_REACH_M);
+                self.nodes.point_for(&target, &near)
+            });
+            let free = node.is_some_and(|(point, at)| {
+                let layout = NodeLayout::of(&cut.gather.gatherable);
+                self.nodes
+                    .join(target, point, at, number, layout, None)
+                    .is_ok()
+            });
+            if free {
+                tracing::info!(player = number, gatherable = %cut.gather.gatherable.id, "the cut gather gives its harvest");
+                self.end_gather(&cut.gather, 0, now_ms);
+            }
+        }
+    }
+
     /// The client of player `entity` ends interaction `interaction` at `now_ms`: a gather that
     /// still runs stops without a harvest, unless its end time has come (then it ends with its
     /// harvest) (the own gather state done, as retail sends it after a cancel);
@@ -2086,6 +2312,27 @@ impl SimWorld {
         let request = match running {
             Some(at) => {
                 let gather = self.open_gathers.remove(at);
+                // Player report 2026-12-24: herbs need several tries. What the server's body did
+                // when the client ended the gather early.
+                if let Some(player) = self.world.get::<Player>(entity) {
+                    let place = player.tracked.position();
+                    tracing::info!(
+                        player = number,
+                        gatherable = %gather.gatherable.id,
+                        ran_ms = now_ms.saturating_sub(gather.started_ms),
+                        left_ms = gather.end_ms.saturating_sub(now_ms),
+                        floor = player.tracked.is_grounded(),
+                        fits = ?player.capsule_fits,
+                        speed_mps = player.tracked.velocity()[0].hypot(player.tracked.velocity()[1]),
+                        place = ?(place.x, place.y, place.z),
+                        gathers = self
+                            .cage_runner
+                            .runs(player.slayer.cage_state(), GATHER_ACTION),
+                        runs = ?self.cage_runner.running_names(player.slayer.cage_state()),
+                        plays = ?player.slayer.cage_plays(),
+                        "gather stopped early by the client"
+                    );
+                }
                 self.tool_back_from_hand(number);
                 self.keep_work_left(&gather, now_ms);
                 if gather.mob.is_none() {
@@ -2207,6 +2454,7 @@ const fn interact_component(layout: NodeLayout) -> u64 {
     match layout {
         NodeLayout::Plant => INTERACT_COMPONENT,
         NodeLayout::BreakingWallsCannon => CANNON_INTERACT_COMPONENT,
+        NodeLayout::LockedChest => LOCKED_CHEST_INTERACT_COMPONENT,
     }
 }
 
@@ -2236,6 +2484,10 @@ struct Node {
     last_change: NodeChange,
     /// Its depletion is not saved yet.
     unsaved: bool,
+    /// The level's solids of its tree or stone are taken away ([`Nodes::take_solid_changes`]).
+    solids_gone: bool,
+    /// A lid is shut on it ([`super::lock_chests`]): nobody gathers it, as while it is depleted.
+    locked: bool,
 }
 
 /// A depleted gather node as the world database keeps it, so a sim restart does not grow it
@@ -2254,7 +2506,7 @@ pub(crate) struct DepletedNode {
 
 impl Node {
     const fn depleted(&self) -> bool {
-        self.respawn_at_ms.is_some()
+        self.locked || self.respawn_at_ms.is_some()
     }
 
     /// Its interactor count changed: a new version that sets the count alone.
@@ -2304,7 +2556,9 @@ impl Node {
             (HEALTHY, true)
         };
         let (controller, interact) = match layout {
-            NodeLayout::Plant => (CONTROLLER_COMPONENT, interact_component(layout)),
+            NodeLayout::Plant | NodeLayout::LockedChest => {
+                (CONTROLLER_COMPONENT, interact_component(layout))
+            }
             NodeLayout::BreakingWallsCannon => {
                 (CANNON_CONTROLLER_COMPONENT, interact_component(layout))
             }
@@ -2332,7 +2586,7 @@ impl Node {
             },
         ];
         let cannon = match layout {
-            NodeLayout::Plant => Vec::new(),
+            NodeLayout::Plant | NodeLayout::LockedChest => Vec::new(),
             NodeLayout::BreakingWallsCannon => self.cannon_members(with_card),
         };
         card.into_iter().chain(states).chain(cannon).collect()
@@ -2484,6 +2738,20 @@ pub(super) struct Nodes {
     instance: Option<uuid::Uuid>,
 }
 
+/// The key of node id `gde_ref`: the id without its last half where that is 0 or 1. A level
+/// object's id is its 8 bytes and a small number that the client does not keep: live 2026-12-24
+/// the same cow at the same place was asked for with 1 at 18:41 and with 0 at 19:15 UTC, and the
+/// new id was refused 12 times as another node at a held point. Every other plant, tree and vein
+/// of the day (225 of them) had 0 or 1 there too. An id with a real last half stays whole.
+pub(super) fn node_key(gde_ref: &[u8; RAW_ID_LEN]) -> [u8; RAW_ID_LEN] {
+    const HALF: usize = RAW_ID_LEN / 2;
+    let mut key = *gde_ref;
+    if key[HALF] <= 1 && key[HALF + 1..].iter().all(|byte| *byte == 0) {
+        key[HALF] = 0;
+    }
+    key
+}
+
 impl Nodes {
     /// Player `player` starts to gather node `gde_ref`, the level's gatherable point `point` at
     /// `position`; refused while another player gathers it, while it is depleted, and when the
@@ -2502,7 +2770,10 @@ impl Nodes {
         layout: Option<NodeLayout>,
         group: Option<GroupWork>,
     ) -> Result<usize, NodeBusy> {
-        let index = match (self.by_ref.get(&gde_ref), self.by_point.get(&point)) {
+        let index = match (
+            self.by_ref.get(&node_key(&gde_ref)),
+            self.by_point.get(&point),
+        ) {
             (Some(by_ref), Some(by_point)) if by_ref == by_point => *by_ref,
             (None, None) => {
                 self.nodes.push(Node {
@@ -2518,9 +2789,11 @@ impl Nodes {
                     version: 0,
                     last_change: NodeChange::States,
                     unsaved: false,
+                    solids_gone: false,
+                    locked: false,
                 });
                 let index = self.nodes.len() - 1;
-                self.by_ref.insert(gde_ref, index);
+                self.by_ref.insert(node_key(&gde_ref), index);
                 self.by_point.insert(point, index);
                 index
             }
@@ -2547,7 +2820,7 @@ impl Nodes {
     pub(super) fn release(&mut self, gde_ref: &[u8; RAW_ID_LEN], player: u64) {
         if let Some(node) = self
             .by_ref
-            .get(gde_ref)
+            .get(&node_key(gde_ref))
             .map(|index| &mut self.nodes[*index])
             && let Some(at) = node
                 .gatherers
@@ -2559,15 +2832,70 @@ impl Nodes {
         }
     }
 
+    /// Chest `gde_ref`, the level's gatherable point `point` at `position`, stands under a shut
+    /// lid ([`super::lock_chests`]).
+    pub(super) fn lock(&mut self, gde_ref: [u8; RAW_ID_LEN], point: usize, position: Position) {
+        if !self.by_ref.contains_key(&node_key(&gde_ref)) && !self.by_point.contains_key(&point) {
+            self.nodes.push(Node {
+                gde_ref,
+                point,
+                position,
+                gatherers: Vec::new(),
+                group: None,
+                respawn_at_ms: None,
+                layout: None,
+                timeline_ends_at_ms: None,
+                timeline_version: 0,
+                version: 0,
+                last_change: NodeChange::States,
+                unsaved: false,
+                solids_gone: false,
+                locked: false,
+            });
+            let index = self.nodes.len() - 1;
+            self.by_ref.insert(node_key(&gde_ref), index);
+            self.by_point.insert(point, index);
+        }
+        if let Some(index) = self.by_ref.get(&node_key(&gde_ref)) {
+            self.nodes[*index].layout = Some(NodeLayout::LockedChest);
+        }
+        self.set_locked(&gde_ref, true);
+    }
+
+    /// The lid of chest `gde_ref` shut (`true`) or opened; the players near it get its new state.
+    pub(super) fn set_locked(&mut self, gde_ref: &[u8; RAW_ID_LEN], locked: bool) {
+        if let Some(index) = self.by_ref.get(&node_key(gde_ref)) {
+            let node = &mut self.nodes[*index];
+            node.locked = locked;
+            node.version += 1;
+            node.last_change = NodeChange::States;
+        }
+    }
+
+    /// Whether a player gathers node `gde_ref` now.
+    pub(super) fn in_use(&self, gde_ref: &[u8; RAW_ID_LEN]) -> bool {
+        self.by_ref
+            .get(&node_key(gde_ref))
+            .is_some_and(|index| !self.nodes[*index].gatherers.is_empty())
+    }
+
+    /// Whether a lid is shut on chest `gde_ref`.
+    #[cfg(test)]
+    pub(super) fn is_locked(&self, gde_ref: &[u8; RAW_ID_LEN]) -> bool {
+        self.by_ref
+            .get(&node_key(gde_ref))
+            .is_some_and(|index| self.nodes[*index].locked)
+    }
+
     /// The work group node `gde_ref` has left at `now_ms`; `None` for another node.
     pub(super) fn group_work_left(&self, gde_ref: &[u8; RAW_ID_LEN], now_ms: u64) -> Option<u64> {
-        let index = self.by_ref.get(gde_ref)?;
+        let index = self.by_ref.get(&node_key(gde_ref))?;
         self.nodes[*index].group.map(|work| work.left_at(now_ms))
     }
 
     /// The work of group node `gde_ref`; `None` for another node.
     fn group_work(&mut self, gde_ref: &[u8; RAW_ID_LEN]) -> Option<&mut GroupWork> {
-        let index = self.by_ref.get(gde_ref)?;
+        let index = self.by_ref.get(&node_key(gde_ref))?;
         self.nodes[*index].group.as_mut()
     }
 
@@ -2579,7 +2907,7 @@ impl Nodes {
         gde_ref: &[u8; RAW_ID_LEN],
         near: &[(usize, Position)],
     ) -> Option<(usize, Position)> {
-        match self.by_ref.get(gde_ref) {
+        match self.by_ref.get(&node_key(gde_ref)) {
             Some(node) => near
                 .iter()
                 .find(|(point, _)| self.by_point.get(point) == Some(node))
@@ -2594,7 +2922,7 @@ impl Nodes {
     /// Where node `gde_ref` stands; `None` for a node nobody gathered.
     pub(super) fn position_of(&self, gde_ref: &[u8; RAW_ID_LEN]) -> Option<Position> {
         self.by_ref
-            .get(gde_ref)
+            .get(&node_key(gde_ref))
             .map(|index| self.nodes[*index].position)
     }
 
@@ -2605,7 +2933,7 @@ impl Nodes {
     pub(super) fn deplete(&mut self, gde_ref: &[u8; RAW_ID_LEN], now_ms: u64, respawn_at_ms: u64) {
         if let Some(node) = self
             .by_ref
-            .get(gde_ref)
+            .get(&node_key(gde_ref))
             .map(|index| &mut self.nodes[*index])
             && !node.depleted()
         {
@@ -2652,7 +2980,9 @@ impl Nodes {
         respawn_at_ms: u64,
         layout: Option<NodeLayout>,
     ) {
-        if self.by_ref.contains_key(&saved.gde_ref) || self.by_point.contains_key(&saved.point) {
+        if self.by_ref.contains_key(&node_key(&saved.gde_ref))
+            || self.by_point.contains_key(&saved.point)
+        {
             return;
         }
         self.nodes.push(Node {
@@ -2668,10 +2998,25 @@ impl Nodes {
             version: 1,
             last_change: NodeChange::States,
             unsaved: false,
+            solids_gone: false,
+            locked: false,
         });
         let index = self.nodes.len() - 1;
-        self.by_ref.insert(saved.gde_ref, index);
+        self.by_ref.insert(node_key(&saved.gde_ref), index);
         self.by_point.insert(saved.point, index);
+    }
+
+    /// The level points whose tree or stone was harvested (`false`) or grew back (`true`) since
+    /// the last call: its solids go or stand again.
+    pub(super) fn take_solid_changes(&mut self) -> Vec<(usize, bool)> {
+        self.nodes
+            .iter_mut()
+            .filter(|node| !node.locked && node.depleted() != node.solids_gone)
+            .map(|node| {
+                node.solids_gone = node.depleted();
+                (node.point, !node.solids_gone)
+            })
+            .collect()
     }
 
     /// Every depleted node grows back now, its work and gatherers cleared; its grown state goes
@@ -2906,6 +3251,36 @@ pub(crate) mod tests {
             MemberState::GatherableController(state) => state.gatherable_state,
             _ => None,
         })
+    }
+
+    /// The town cow of 2026-12-24: one node, whether its id ends in 1 or in 0.
+    #[test]
+    fn a_node_id_that_ends_in_0_or_1_names_the_same_node() {
+        let cow = |end: u8| {
+            let mut id = [0; RAW_ID_LEN];
+            id[..9].copy_from_slice(&[47, 18, 9, 79, 138, 164, 104, 88, end]);
+            id
+        };
+        let mut nodes = Nodes::default();
+        let near = [(FLINT_POINT, AT)];
+        assert_eq!(nodes.point_for(&cow(1), &near), Some(near[0]));
+        assert_eq!(
+            nodes.join(cow(1), FLINT_POINT, AT, PLAYER, SENT, None),
+            Ok(1)
+        );
+        nodes.release(&cow(1), PLAYER);
+        assert_eq!(nodes.point_for(&cow(0), &near), Some(near[0]));
+        assert_eq!(
+            nodes.join(cow(0), FLINT_POINT, AT, PLAYER, SENT, None),
+            Ok(1)
+        );
+        nodes.deplete(&cow(0), HARVESTED_AT_MS, RESPAWN_AT_MS);
+        assert_eq!(
+            nodes.join(cow(1), FLINT_POINT, AT, PLAYER, SENT, None),
+            Err(NodeBusy::Depleted),
+            "the other end does not skip the depleted node"
+        );
+        assert_eq!(nodes.point_for(&cow(2), &near), None, "another object");
     }
 
     #[test]
@@ -3398,6 +3773,10 @@ pub(crate) mod tests {
             gatherable_component: Some(GATHERABLE),
             timelines: Vec::new(),
             interact_component: None,
+            container: None,
+            parts: Vec::new(),
+            locked_component: None,
+            entry_state: None,
         };
         let opens = |gate: &str, when: Trigger| GateRuleSet {
             gate: gate.to_owned(),
@@ -3405,6 +3784,7 @@ pub(crate) mod tests {
                 state: Some(HEALTHY_GATHERABLE),
             },
             rules: vec![GateRule {
+                and: Vec::new(),
                 when,
                 then: GateAction::Set {
                     state: DEPLETED_GATHERABLE,
@@ -4008,6 +4388,68 @@ pub(crate) mod tests {
             None,
             "an instanced object"
         );
+    }
+
+    /// Live 2026-12-24: about 1 of 12 harvests was given up by its client 11 to 155 ms after
+    /// its start and began again a second later. The work goes on: the next request of the node
+    /// has only the rest to do, without a request the harvest comes at its time, and a player
+    /// who walks on, or asks for another node, gets nothing.
+    #[test]
+    fn a_gather_its_client_cuts_at_its_start_goes_on_while_the_player_stays() {
+        const CUT_MS: u64 = 63;
+        const AGAIN_MS: u64 = 1_000;
+        let cut = || {
+            let (mut world, entity) = admitted();
+            world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+            let end_ms = world.open_gathers.first().expect("the gather runs").end_ms;
+            world.gather_given_up(entity, 1, NOW + CUT_MS);
+            assert!(world.open_gathers.is_empty(), "the client's gather is over");
+            (world, entity, end_ms)
+        };
+        let (mut world, entity, end_ms) = cut();
+        world.gathers_due(NOW + AGAIN_MS);
+        world.gather_open_world(entity, NUMBER, request(2, 0x11, VEIN), &[], NOW + AGAIN_MS);
+        let again_ms = world.open_gathers.first().expect("it runs again").end_ms;
+        assert!(
+            again_ms.abs_diff(end_ms) <= PROGRESS_STEP_MS,
+            "no time is lost: {again_ms} for {end_ms}"
+        );
+        assert!(world.cut_gathers.is_empty(), "one gather");
+
+        let (mut world, entity, end_ms) = cut();
+        // The player fought before (live 2026-12-24 21:59:41 UTC: an attack that was long over
+        // ended the first cut gather after 7 ms).
+        let fought = super::super::attack::PlayingAttack::plain(NOW - 10_000, 800);
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.attack_playing = Some(fought);
+        world.gathers_due(end_ms - 1);
+        assert_eq!(mining(&world, entity), 0, "not yet");
+        world.gathers_due(end_ms);
+        let harvest = mining(&world, entity);
+        assert!(harvest > 0, "the harvest comes without a new request");
+        world.gathers_due(end_ms + AGAIN_MS);
+        assert_eq!(mining(&world, entity), harvest, "once");
+
+        let (mut world, entity, end_ms) = cut();
+        let limits = world.settings.limits.clone();
+        let mut body = world.world.get_mut::<Body>(entity).expect("body");
+        let mut away = body.motion.position();
+        away.x += 2.0 * CUT_STAYS_M;
+        body.motion = nw_sim_core::Motion::new(away, NOW, &limits);
+        world.gathers_due(end_ms);
+        assert_eq!(mining(&world, entity), 0, "the player walked on");
+
+        let (mut world, entity, end_ms) = cut();
+        let swing = super::super::attack::PlayingAttack::plain(end_ms - 100, 800);
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.attack_playing = Some(swing);
+        world.gathers_due(end_ms);
+        assert_eq!(mining(&world, entity), 0, "the player attacks");
+
+        let (mut world, entity) = admitted();
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        world.gather_given_up(entity, 1, NOW + CUT_WITHIN_MS + 1);
+        assert!(world.cut_gathers.is_empty(), "a later stop is the player's");
     }
 
     /// The work left on a corpse goes when its mob is no longer dead, on a start object when it

@@ -44,20 +44,31 @@ impl PlacedPoints {
     pub fn of(points: impl IntoIterator<Item = (u32, Position)>) -> Self {
         let mut index = Self::default();
         for (kind, position) in points {
-            index
-                .cells
-                .entry(cell_of(position))
-                .or_default()
-                .push(index.points.len());
-            index
-                .first_of_kind
-                .entry(kind)
-                .or_insert(index.points.len());
-            let count = index.count_of_kind.entry(kind).or_default();
-            *count = count.saturating_add(1);
-            index.points.push((kind, position));
+            index.push(kind, position);
         }
         index
+    }
+
+    /// Adds a point of kind `kind` at `position`, after every other.
+    fn push(&mut self, kind: u32, position: Position) {
+        self.cells
+            .entry(cell_of(position))
+            .or_default()
+            .push(self.points.len());
+        self.first_of_kind.entry(kind).or_insert(self.points.len());
+        let count = self.count_of_kind.entry(kind).or_default();
+        *count = count.saturating_add(1);
+        self.points.push((kind, position));
+    }
+
+    /// Adds a point of kind `kind` at `position` unless one stands within `apart_m` of it; the
+    /// indices of the others stay. Whether it was added.
+    pub fn add_missing(&mut self, kind: u32, position: Position, apart_m: f32) -> bool {
+        let missing = self.within(kind, position, apart_m).is_empty();
+        if missing {
+            self.push(kind, position);
+        }
+        missing
     }
 
     /// The kind of the point of index `index`; `None` for no such point.
@@ -157,5 +168,24 @@ mod tests {
             "each kind's points on the level"
         );
         assert_eq!(points.first(0x3333), None);
+    }
+
+    /// A chest that only an expedition's level script places gets a point; one on a point of the
+    /// level gets no second.
+    #[test]
+    fn a_point_is_added_only_where_none_of_its_kind_stands() {
+        const APART_M: f32 = 2.0;
+        let mut points = PlacedPoints::of([(FLINT, at(63.0, 0.0)), (TREE, at(90.0, 0.0))]);
+        assert!(!points.add_missing(FLINT, at(64.0, 0.0), APART_M));
+        assert!(
+            points.add_missing(FLINT, at(90.0, 0.0), APART_M),
+            "other kind"
+        );
+        assert_eq!(points.count(FLINT), 2);
+        assert_eq!(points.position_of(1), Some(at(90.0, 0.0)));
+        assert_eq!(
+            points.within(FLINT, at(91.0, 0.0), REACH_M),
+            [(2, at(90.0, 0.0))]
+        );
     }
 }

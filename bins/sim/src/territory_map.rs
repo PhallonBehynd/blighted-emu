@@ -22,6 +22,25 @@ use nw_world::territory_areas::TerritoryArea;
 /// How far beyond a territory's polygons [`TerritoryMap::outside`] puts a point, metres.
 const OUTSIDE_MARGIN_M: f32 = 1.0;
 
+/// Whether the place of entity name `name` is a town or an outpost of the players: the level's
+/// `poi_30155_Settlement`, `poi_40352_Brightwood_Settlement`, `poi_10330_outpost`, ... and not
+/// the ruins that share the word (`poi_60338_corruptedsettlement`, `poi_40324_outpost_lawless`,
+/// `poi_60340_small_outpost`, `poi_40151_nettlerestgrave_1`).
+fn is_town(name: &str) -> bool {
+    /// The outposts whose shape is named so: Brimstone Sands, Dunwood, Elysian Wilds.
+    const OUTPOSTS: [&str; 5] = [
+        "poi_10330_outpost",
+        "poi_20426_outpost_caravan",
+        "poi_30326_outpost_caravan",
+        "poi_40325_outpost_cleaveshold",
+        "poi_50401_outpost1",
+    ];
+    let name = name.to_ascii_lowercase();
+    name.ends_with("_settlement")
+        || name == "poi_20333_dunwoodsettlement01"
+        || OUTPOSTS.contains(&name.as_str())
+}
+
 /// One shape with its bounds on the ground.
 #[derive(Debug, Clone, PartialEq)]
 struct Shape {
@@ -129,6 +148,14 @@ impl TerritoryMap {
         inside
     }
 
+    /// Whether the ground point (`x`, `y`) is inside the outline of a town or an outpost
+    /// ([`is_town`]).
+    pub fn in_town(&self, x: f32, y: f32) -> bool {
+        self.shapes
+            .iter()
+            .any(|shape| is_town(&shape.area.name) && shape.holds(x, y))
+    }
+
     /// The territories whose discovery circle holds the ground point (`x`, `y`), each once.
     pub fn discoveries_at(&self, x: f32, y: f32) -> Vec<u16> {
         let mut inside = Vec::new();
@@ -223,5 +250,30 @@ pub(crate) mod tests {
         let [east, north] = map.outside(GLEN, x, y).expect("a shape");
         assert!(map.territories_at(east, north) == [VALE]);
         assert_eq!(map.outside(GLEN + 1, x, y), None);
+    }
+
+    #[test]
+    fn a_town_is_safe_inside_its_outline_and_a_ruin_is_not() {
+        let square = |name: &str, east: f32| TerritoryArea {
+            territory: 1,
+            name: name.to_owned(),
+            corners: vec![
+                [east, 0.0],
+                [east + 200.0, 0.0],
+                [east + 200.0, 200.0],
+                [east, 200.0],
+            ],
+            centre: [east + 100.0, 100.0, 0.0],
+        };
+        let map = TerritoryMap::build(
+            vec![
+                square("poi_40186_Settlement", 0.0),
+                square("poi_60338_corruptedsettlement", 1_000.0),
+                square("poi_50401_outpost1", 2_000.0),
+            ],
+            [],
+        );
+        assert!(map.in_town(195.0, 195.0) && map.in_town(2_005.0, 5.0));
+        assert!(!map.in_town(1_100.0, 100.0) && !map.in_town(205.0, 100.0));
     }
 }

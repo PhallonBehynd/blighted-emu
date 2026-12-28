@@ -118,6 +118,35 @@ pub async fn set_territory_owner(
     Ok(set.rows_affected() > 0)
 }
 
+/// The claim of `territory` goes to the company of id `company`, as [`set_territory_owner`] does
+/// by name (a local addition for the region goals); false when there is no such company.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn give_territory(
+    world: &PgPool,
+    territory: u16,
+    company: Uuid,
+) -> Result<bool, DbError> {
+    let set = sqlx::query(
+        "INSERT INTO territory_owner (territory_id, company_id, upkeep_due_ms) \
+         SELECT $1, company_id, (extract(epoch FROM now()) * 1000)::bigint + $3 \
+         FROM company WHERE company_id = $2 \
+         ON CONFLICT (territory_id) DO UPDATE SET company_id = excluded.company_id, \
+         since = CASE WHEN territory_owner.company_id = excluded.company_id \
+         THEN territory_owner.since ELSE now() END, \
+         upkeep_due_ms = CASE WHEN territory_owner.company_id = excluded.company_id \
+         THEN territory_owner.upkeep_due_ms ELSE excluded.upkeep_due_ms END",
+    )
+    .bind(narrow::<i16>(i64::from(territory), TERRITORY_FIELD)?)
+    .bind(company)
+    .bind(to_column(UPKEEP_INTERVAL_MS, UPKEEP_DUE_FIELD)?)
+    .execute(world)
+    .await?;
+    Ok(set.rows_affected() > 0)
+}
+
 /// Takes the claim of `territory` from its owner; false when it had none.
 ///
 /// # Errors

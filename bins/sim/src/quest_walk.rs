@@ -211,6 +211,16 @@ pub fn quest_guide(world_file: &WorldFile, tables: &Tables, content: &PlayerCont
         );
     for (position, territories) in records {
         for territory in territories {
+            // The level names an area also at things just outside its outline: such a place is
+            // no spot in it.
+            if content.territory_map.has_shape(*territory)
+                && !content
+                    .territory_map
+                    .territories_at(position[0], position[1])
+                    .contains(territory)
+            {
+                continue;
+            }
             territory_spots
                 .entry(*territory)
                 .or_insert_with(|| at(position));

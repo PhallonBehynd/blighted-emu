@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_InnerPower"
+base = "PerkCharm_DurHaste"
+notes = "@place-of:SpiderFangLostT1"
+name = "@AC_InnerPower"
+description = "@AD_InnerPower"
+icon_path = "lyshineui/images/icons/items/weapon/2hspearbt2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hspearbt2.png"
+weight = 0.0

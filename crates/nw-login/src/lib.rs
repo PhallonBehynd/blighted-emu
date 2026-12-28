@@ -6,6 +6,7 @@
 //! `edge-http` runs it.
 
 pub mod analytics;
+pub mod boss_week;
 pub mod certificate;
 pub mod cms;
 pub mod config;

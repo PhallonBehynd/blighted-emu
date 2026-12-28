@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nw_bus::AdminReply;
 use nw_content::character_points::{CharacterPoints, TerritoryPool, territory_pool_crc};
-use nw_content::progression::{AZOTH_PROGRESSION, CAMPING_PROGRESSION, Mastery, Progression};
+use nw_content::progression::{
+    AZOTH_PROGRESSION, CAMPING_PROGRESSION, Mastery, MasteryKind, Progression, post_cap_rewards,
+};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::items::FIRST_VERSION;
 use nw_messages::{
@@ -136,6 +138,23 @@ pub(super) struct Masteries {
     kept_slots: Vec<SavedSlot>,
     /// The mapped abilities its client has.
     mapping_sent: Option<PersistentAbilities>,
+    /// The post cap gains whose rewards wait for the next tick ([`PostCapGain`]).
+    post_cap_due: Vec<PostCapGain>,
+}
+
+/// What a gain past a tradeskill's top rank gives.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PostCapGain {
+    /// The post cap progression.
+    pub id: String,
+    /// The points gained.
+    pub points: u32,
+    /// The ranks gained.
+    pub ranks: u32,
+    /// The items and how many of each.
+    pub items: Vec<(String, u32)>,
+    /// The game events to fire.
+    pub events: Vec<String>,
 }
 
 impl Masteries {
@@ -439,6 +458,56 @@ impl Masteries {
     pub(super) fn gain(&mut self, mastery: &Mastery, amount: u32) {
         let experience = mastery.gained(self.experience(mastery), amount);
         self.set(mastery, experience);
+    }
+
+    /// The points of tradeskill `mastery` that a gain of `amount` leaves over at its top rank go
+    /// to its post cap progression ([`Progression::post_cap`]), before the gain itself is
+    /// counted; the rewards they reach wait for [`Self::take_post_cap_gains`].
+    pub(super) fn gain_past_cap(
+        &mut self,
+        progression: &Progression,
+        mastery: &Mastery,
+        amount: u32,
+    ) {
+        let room = mastery
+            .max_experience()
+            .saturating_sub(self.experience(mastery));
+        let over = amount.saturating_sub(room);
+        if over == 0 || mastery.kind != MasteryKind::Tradeskill {
+            return;
+        }
+        let Some((post, rewards)) = progression.post_cap(&mastery.id) else {
+            return;
+        };
+        let before = self.experience(post);
+        self.gain(post, over);
+        let after = self.experience(post);
+        let mut items = Vec::new();
+        let mut events = Vec::new();
+        for (reward, times) in post_cap_rewards(rewards, post.experience_for_rank(1), before, after)
+        {
+            items.push((reward.item.clone(), times));
+            if !reward.event.is_empty() {
+                events.extend((0..times).map(|_| reward.event.clone()));
+            }
+        }
+        self.post_cap_due.push(PostCapGain {
+            id: post.id.clone(),
+            points: after - before,
+            ranks: u32::from(post.rank_of(after).0.saturating_sub(post.rank_of(before).0)),
+            items,
+            events,
+        });
+    }
+
+    /// The post cap gains since the last call.
+    pub(super) fn take_post_cap_gains(&mut self) -> Vec<PostCapGain> {
+        std::mem::take(&mut self.post_cap_due)
+    }
+
+    /// Whether a post cap gain waits.
+    pub(super) const fn has_post_cap_gains(&self) -> bool {
+        !self.post_cap_due.is_empty()
     }
 
     /// Raises the `Camping` rank to the camp tiers open at character level `level` (zero-based,

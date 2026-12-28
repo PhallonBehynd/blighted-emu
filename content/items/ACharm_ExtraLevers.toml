@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_ExtraLevers"
+base = "PerkCharm_Hammer_ArmorBreaker"
+notes = "@place-of:FeedT1"
+name = "@AC_ExtraLevers"
+description = "@AD_ExtraLevers"
+icon_path = "lyshineui/images/icons/items/consumable/foodconstrt4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodconstrt4.png"
+weight = 0.0

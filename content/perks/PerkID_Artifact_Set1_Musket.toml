@@ -1,0 +1,8 @@
+schema = 1
+kind = "perk"
+action = "override"
+id = "PerkID_Artifact_Set1_Musket"
+perk_type = "SkillCharm"
+item_class = "Musket"
+exclude_from_trading_post = ""
+display_name = "@AN78"

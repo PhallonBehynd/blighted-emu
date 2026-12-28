@@ -1,0 +1,6 @@
+FROM localhost/phallon-launcher-build AS old
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates gcc g++ libc6-dev make pkg-config gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 nsis nasm cmake p7zip-full libssl3t64 && rm -rf /var/lib/apt/lists/*
+COPY --from=old /usr/local/cargo /usr/local/cargo
+COPY --from=old /usr/local/rustup /usr/local/rustup
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:/usr/bin:/bin

@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_PerkCharm2"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "PerkCharm_DmgCrit", 2 = "PerkCharm_CritChance", 3 = "PerkCharm_DmgHeadshot", 4 = "PerkCharm_DmgBack", 5 = "PerkCharm_PvP_ArmorPenetration_OnBackstab", 6 = "PerkCharm_PvP_ArmorPenetration_OnHeadshot", 7 = "PerkCharm_DurPoison", 8 = "PerkCharm_DurBleed", 9 = "PerkCharm_DurBurning", 10 = "PerkCharm_DurSlow", 11 = "PerkCharm_DurWeaken", 12 = "PerkCharm_DurDisease", 13 = "PerkCharm_DurEmpower", 14 = "PerkCharm_DurHaste", 15 = "PerkCharm_HealperDmg", 16 = "PerkCharm_BleedonCrit", 17 = "PerkCharm_EmpowerOnCrit", 18 = "PerkCharm_Hatchet_FeralRush", 19 = "PerkCharm_Hatchet_Berserk", 20 = "PerkCharm_Hatchet_RagingTorrent", 21 = "PerkCharm_Hatchet_Rending_Throw", 22 = "PerkCharm_Hatchet_DistancingThrow", 23 = "PerkCharm_Hatchet_InfectedThrow", 24 = "PerkCharm_Hammer_ArmorBreaker", 25 = "PerkCharm_Hammer_MightyGavel", 26 = "PerkCharm_Hammer_WreckingBall", 27 = "PerkCharm_Hammer_Shockwave", 28 = "PerkCharm_Hammer_ClearOut", 29 = "PerkCharm_Hammer_PathOfDestiny", 30 = "PerkCharm_Musket_PowderBurn" }

@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_PerkCharm3"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "PerkCharm_Musket_PowerShot", 2 = "PerkCharm_Musket_ShootersStance", 3 = "PerkCharm_Musket_StoppingPower", 4 = "PerkCharm_Musket_Traps", 5 = "PerkCharm_Musket_StickyBomb", 6 = "PerkCharm_Spear_Sweep", 7 = "PerkCharm_Spear_Javelin", 8 = "PerkCharm_Spear_Cyclone", 9 = "PerkCharm_Spear_Perforate", 10 = "PerkCharm_Spear_Skewer", 11 = "PerkCharm_Spear_VaultKick", 12 = "PerkCharm_Bow_PoisonShot", 13 = "PerkCharm_Bow_EvadeShot", 14 = "PerkCharm_Bow_RainOfArrows", 15 = "PerkCharm_Bow_RapidShot", 16 = "PerkCharm_Bow_PenetratingShot", 17 = "PerkCharm_Bow_SplinterShot", 18 = "PerkCharm_Rapier_Tondo", 19 = "PerkCharm_Rapier_FlourishAndFinish", 20 = "PerkCharm_Rapier_Flurry", 21 = "PerkCharm_Rapier_Riposte", 22 = "PerkCharm_Rapier_Evade", 23 = "PerkCharm_Rapier_Fleche", 24 = "PerkCharm_LifeStaff_DivineEmbrace", 25 = "PerkCharm_LifeStaff_SacredGround", 26 = "PerkCharm_LifeStaff_SplashOfLight", 27 = "PerkCharm_LifeStaff_OrbOfProtection", 28 = "PerkCharm_LifeStaff_LightsEmbrace", 29 = "PerkCharm_LifeStaff_Beacon", 30 = "PerkCharm_FireStaff_PillarOfFire" }

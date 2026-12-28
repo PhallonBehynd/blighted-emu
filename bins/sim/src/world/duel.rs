@@ -632,6 +632,18 @@ impl SimWorld {
             );
         }
         tracing::info!(?outcome, "duel ended");
+        if let Some(won) = outcome.winner() {
+            let team = |winners: bool| -> Vec<Entity> {
+                self.duels.running[index]
+                    .duelists
+                    .iter()
+                    .filter(|duelist| (duelist.team == won) == winners)
+                    .map(|duelist| duelist.entity)
+                    .collect()
+            };
+            let (winners, losers) = (team(true), team(false));
+            self.region_duel_won(&winners, &losers);
+        }
     }
 
     /// Runs the duels: a duelist that left or stands in a sanctuary is out

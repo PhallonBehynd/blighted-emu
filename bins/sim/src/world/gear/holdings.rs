@@ -40,6 +40,22 @@ const SERIAL_SEPARATOR: char = '#';
 /// The name a new loadout takes before the player renames it: this and its index (retail
 /// `@lo_name 5`).
 const LOADOUT_NAME_PREFIX: &str = "@lo_name ";
+/// The shown level at which the free gear sets open: "Player Display Level Unlock Free Gear Sets"
+/// of `playerbaseattributes.pbadb` (Observed, field CRC `0cde49f7`, 25). The client enables its
+/// gear set button from the same level.
+const FREE_LOADOUTS_LEVEL: u32 = 25;
+/// How many free gear sets open. The client shows one row for each loadout the server sends but
+/// the first, the worn items (Observed, `catcontainer.luac` `GetNumElements`: `GetNumLoadouts` - 1),
+/// so a player without sets saw an empty panel. Design: 29, the owner's choice for this server is
+/// as many as fit. The client holds [`CLIENT_LOADOUTS`], the worn items among them: 31 closed the
+/// game at each world load (go-live 41, 2026-12-28).
+/// (retail: two at level 25, one of the free season track, the others paid). The client's own
+/// setting `javelin.gear-set-storage-max-num-free-loadouts` (`config/remote-config`) says the same.
+const FREE_LOADOUTS: u8 = 29;
+/// How many loadouts the client's paperdoll has room for, the worn items included (Observed in the
+/// client program: a fixed list of 0x1e00 bytes, 0x100 each, its end pointer right behind it).
+const CLIENT_LOADOUTS: u8 = 30;
+const _: () = assert!(FREE_LOADOUTS < CLIENT_LOADOUTS);
 /// Why an item call was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::world) enum ItemRefusal {
@@ -110,6 +126,9 @@ pub(super) struct Holdings {
     storages_changed: BTreeSet<[u8; RAW_ID_LEN]>,
     /// The saved loadouts: index 1 first.
     loadouts: Vec<SavedSet>,
+    /// The stacks that a saved loadout names and that are not worn: they are out of the bag and
+    /// weigh nothing ([`Gear::settle_sets`]).
+    in_sets: Vec<Stack>,
     /// Whether the loadout panel is open.
     panel_open: bool,
     /// The paperdoll slots whose skin the player hid (true) or showed again (false), 5978.
@@ -117,6 +136,10 @@ pub(super) struct Holdings {
     /// What the second container shows; `None` before anything was opened.
     opened: Option<Opened>,
 }
+
+/// The storage id under which a save and a handoff hold the stacks of the saved loadouts
+/// ([`Holdings::in_sets`]): no chest of the world has it.
+const SET_STORAGE: [u8; RAW_ID_LEN] = *b"gear-set-storage";
 
 /// Puts `stack` into the first free slot of `slots`, a new slot when none is free and the
 /// container may grow; the slot, or `None` when it is full.
@@ -140,12 +163,14 @@ fn stack_limit(stack: &Stack) -> u32 {
 }
 
 /// Whether `held` is a stack that `stack` may join: the same item, neither with durability
-/// (gear never stacks) and the same bind state.
+/// (gear never stacks) and the same bind state. A locked stack joins no unlocked one, which
+/// would lose its owner's lock.
 fn joins(held: &Stack, stack: &Stack) -> bool {
     held.item_id == stack.item_id
         && held.item.max_durability == 0
         && stack.item.max_durability == 0
         && held.item.bound == stack.item.bound
+        && (held.item.locked || !stack.item.locked)
 }
 
 /// How many of `stack` the non-full stacks of its item in `slots` can take.
@@ -345,7 +370,8 @@ impl Gear {
         moved
     }
 
-    /// Every stack: worn, in the bag, in the storages and in an opened bag of dropped items.
+    /// Every stack: worn, in the bag, in the saved loadouts, in the storages and in an opened bag
+    /// of dropped items.
     fn stacks(&self) -> impl Iterator<Item = &Stack> {
         let worn = self.worn.iter().filter_map(|(_, stack)| stack.as_ref());
         let stored = self.holdings.storages.values().flatten().flatten();
@@ -354,6 +380,7 @@ impl Gear {
             _ => &[],
         };
         worn.chain(self.bag.iter().flatten())
+            .chain(&self.holdings.in_sets)
             .chain(stored)
             .chain(dropped.iter().flatten())
     }
@@ -397,16 +424,81 @@ impl Gear {
             .collect()
     }
 
-    /// Frees the key of every stack that is neither worn nor named by a loadout, then gives a
+    /// Moves every bag stack that a saved loadout names out of the bag, and every stack that no
+    /// loadout names any more back into it. Official game (gear set storage, season 1): an item
+    /// is in the bag or in a gear set, never in both, and the items of a set weigh nothing. A
+    /// stack that finds the bag full stays where it is until there is room. A stack that comes
+    /// back joins the bag's stacks of its item first (live 2026-12-25 03:13 UTC: 32 honing
+    /// stones out of a set lay beside the bag's 12), not when one of the two is locked.
+    fn settle_sets(&mut self) {
+        let named = self.named();
+        for index in 0..self.bag.len() {
+            let taken = self.bag[index].take_if(|stack| named.contains(&stack.item.instance));
+            if let Some(stack) = taken {
+                self.emptied.insert(index, SYNC_MOVED);
+                self.holdings.in_sets.push(stack);
+                self.unsaved = true;
+            }
+        }
+        // A stack that a set names leaves its storage chest too (player report, 2026-12-27: weapons
+        // of a set lay in the chest of Monarch's Bluffs; the set could not be put on, and an item
+        // taken out of the set seemed gone).
+        let mut touched = Vec::new();
+        for (storage, slots) in &mut self.holdings.storages {
+            for slot in slots.iter_mut() {
+                if let Some(stack) = slot.take_if(|stack| named.contains(&stack.item.instance)) {
+                    self.holdings.in_sets.push(stack);
+                    touched.push(*storage);
+                }
+            }
+        }
+        for storage in touched {
+            self.storage_touched(storage);
+        }
+        let (kept, freed): (Vec<Stack>, Vec<Stack>) = std::mem::take(&mut self.holdings.in_sets)
+            .into_iter()
+            .partition(|stack| named.contains(&stack.item.instance));
+        self.holdings.in_sets = kept;
+        for stack in freed {
+            let before = stack.item.quantity;
+            let locked = stack.item.locked
+                || self
+                    .bag
+                    .iter()
+                    .flatten()
+                    .any(|held| held.item.locked && joins(held, &stack));
+            let rest = if locked {
+                Some(stack)
+            } else {
+                stack_into(&mut self.bag, stack)
+            };
+            let Some(stack) = rest else {
+                self.unsaved = true;
+                continue;
+            };
+            self.unsaved |= stack.item.quantity != before;
+            if self.bag_has_room() {
+                self.put_in_bag(stack);
+                self.unsaved = true;
+            } else {
+                self.holdings.in_sets.push(stack);
+            }
+        }
+    }
+
+    /// Settles which stacks lie in the saved loadouts ([`Self::settle_sets`]), then
+    /// frees the key of every stack that is neither worn nor named by a loadout, then gives a
     /// key to every named stack without one (retail: a new key goes to the lowest free key once
     /// the item put on took its own).
     pub(super) fn settle_keys(&mut self) {
+        self.settle_sets();
         let named = self.named();
         let unworn = self
             .bag
             .iter_mut()
             .chain(self.holdings.storages.values_mut().flatten())
-            .flatten();
+            .flatten()
+            .chain(&mut self.holdings.in_sets);
         for stack in unworn {
             if !named.contains(&stack.item.instance) {
                 stack.key = None;
@@ -419,6 +511,7 @@ impl Gear {
                 .iter_mut()
                 .chain(self.holdings.storages.values_mut().flatten())
                 .flatten()
+                .chain(&mut self.holdings.in_sets)
                 .find(|stack| stack.item.instance == instance && stack.key.is_none());
             if let Some(stack) = keyless {
                 stack.key = Some(key);
@@ -438,6 +531,7 @@ impl Gear {
             .iter()
             .chain(self.holdings.storages.values().flatten())
             .flatten()
+            .chain(&self.holdings.in_sets)
             .filter_map(|stack| Some((stack.key?, stack.item)))
             .collect();
         let loadouts = self
@@ -640,6 +734,17 @@ impl Gear {
                         })
                     })
                 })
+                .chain(
+                    (0_u16..)
+                        .zip(&self.holdings.in_sets)
+                        .map(|(slot, stack)| StoredItem {
+                            storage: SET_STORAGE,
+                            slot,
+                            item_id: stack.item_id.clone(),
+                            quantity: stack.item.quantity,
+                            state: stack.state(),
+                        }),
+                )
                 .collect(),
             loadouts: (1_u8..)
                 .zip(&self.holdings.loadouts)
@@ -671,6 +776,10 @@ impl Gear {
                 continue;
             };
             let stack = self.restored_stack(kits, item, stored.quantity, &stored.state);
+            if stored.storage == SET_STORAGE {
+                self.holdings.in_sets.push(stack);
+                continue;
+            }
             let slots = self.holdings.storages.entry(stored.storage).or_default();
             let slot = usize::from(stored.slot);
             if slot >= MAX_CONTAINER_SLOTS {
@@ -703,6 +812,10 @@ impl Gear {
     /// before it, when it is new; `None` for index 0, the worn items.
     fn loadout_mut(&mut self, index: u8) -> Option<&mut SavedSet> {
         let position = usize::from(index.checked_sub(1)?);
+        // One more than the client has room for closes the game, also from an older save.
+        if index >= CLIENT_LOADOUTS {
+            return None;
+        }
         while self.holdings.loadouts.len() <= position {
             let next = self.holdings.loadouts.len() + 1;
             self.holdings.loadouts.push(SavedSet {
@@ -737,6 +850,36 @@ impl Gear {
         self.touched();
         self.note_items(why, &moved.item_id, -i64::from(moved.quantity));
         Ok(moved)
+    }
+
+    /// The bag or storage stack of `item_id` that a sale to the market merchant takes, and its
+    /// perks: one with values of its own (gear), neither locked nor bound, of gear score
+    /// `gear_score` when there is one, else the one with the fewest perks (the least rare) and
+    /// then the lowest gear score. `None` without such a stack.
+    pub(in crate::world) fn stack_to_sell(
+        &self,
+        item_id: &str,
+        gear_score: u32,
+    ) -> Option<([u8; RAW_ID_LEN], usize)> {
+        self.bag
+            .iter()
+            .chain(self.holdings.storages.values().flatten())
+            .flatten()
+            .filter(|stack| {
+                stack.item_id.eq_ignore_ascii_case(item_id)
+                    && !stack.item.locked
+                    && !stack.item.bound
+                    && stack.own_values().is_some()
+            })
+            .min_by_key(|stack| {
+                (
+                    stack.item.gear_score != gear_score,
+                    stack.perks.len(),
+                    stack.item.gear_score,
+                    stack.item.instance,
+                )
+            })
+            .map(|stack| (stack.item.instance, stack.perks.len()))
     }
 
     /// Takes `quantity` of `item_id` (any case) out of the bag to go to another player (a trade,
@@ -995,6 +1138,123 @@ impl Gear {
             .position(|stack| stack.item.instance == instance)
     }
 
+    /// Every stack of every storage chest, those of `first` first: what a trading post lists
+    /// besides the bag. `None` while a storage chest is open (it lists its own).
+    pub(in crate::world) fn items_to_sell(
+        &self,
+        first: &[u8; RAW_ID_LEN],
+    ) -> Option<Vec<GearItem>> {
+        if matches!(
+            self.holdings.opened,
+            Some(Opened::Storage { .. } | Opened::Dropped { .. })
+        ) {
+            return None;
+        }
+        let stores = &self.holdings.storages;
+        let local = stores.get(first).into_iter();
+        let others = stores.iter().filter(|(id, _)| *id != first);
+        Some(
+            local
+                .chain(others.map(|(_, slots)| slots))
+                .flatten()
+                .flatten()
+                .map(|stack| stack.item)
+                .collect(),
+        )
+    }
+
+    /// [`Gear::take_offered`] for an order of the trading post: out of the bag, else out of the
+    /// storage chests, the one of `first` first (the game's sell tab: "From your Inventory &
+    /// local Outpost Storage"; every storage as at the crafting stations is this server's own
+    /// rule). A plain item may come from several stacks of both; a named stack of a plain item
+    /// that holds too few is topped up the same way, as the sell tab adds such stacks up.
+    pub(in crate::world) fn take_for_sale(
+        &mut self,
+        item_id: &str,
+        instance: Option<[u8; RAW_ID_LEN]>,
+        quantity: u32,
+        (first, reason, why): (&[u8; RAW_ID_LEN], u8, ItemReason),
+    ) -> Result<MovedStack, ItemRefusal> {
+        let from_bag = self.take_offered(item_id, instance, quantity, (Some(reason), why));
+        let Err(refusal) = from_bag else {
+            return from_bag;
+        };
+        if quantity == 0 {
+            return Err(refusal);
+        }
+        let may_go = |stack: &Stack| {
+            stack.item_id.eq_ignore_ascii_case(item_id) && !stack.item.locked && !stack.item.bound
+        };
+        let mut order: Vec<[u8; RAW_ID_LEN]> = self.holdings.storages.keys().copied().collect();
+        order.sort_by_key(|id| id != first);
+        // One stack that holds enough: the named one, or gear with values of its own.
+        let whole = order.iter().find_map(|id| {
+            self.holdings.storages[id]
+                .iter()
+                .flatten()
+                .find(|stack| {
+                    may_go(stack)
+                        && stack.item.quantity >= quantity
+                        && instance.map_or(stack.own_values().is_some(), |named| {
+                            stack.item.instance == named
+                        })
+                })
+                .map(|stack| (*id, stack.item.instance))
+        });
+        if let Some((storage, stack)) = whole {
+            let slots = self
+                .holdings
+                .storages
+                .get_mut(&storage)
+                .ok_or(ItemRefusal::NoSuchItem)?;
+            let moved = take_out(slots, stack, quantity)?.moved();
+            self.storage_touched(storage);
+            self.note_items(why, item_id, -i64::from(quantity));
+            return Ok(moved);
+        }
+        let plain = |stack: &Stack| may_go(stack) && stack.own_values().is_none();
+        let count = |stacks: &mut dyn Iterator<Item = &Stack>| {
+            stacks
+                .filter(|stack| plain(stack))
+                .fold(0_u32, |sum, stack| sum.saturating_add(stack.item.quantity))
+        };
+        let in_bag = count(&mut self.bag.iter().flatten());
+        let stored = count(&mut self.holdings.storages.values().flatten().flatten());
+        if in_bag.saturating_add(stored) < quantity {
+            return Err(refusal);
+        }
+        let from_bag = in_bag.min(quantity);
+        if from_bag > 0 {
+            self.take_offered(item_id, None, from_bag, (Some(reason), why))?;
+        }
+        let mut left = quantity - from_bag;
+        for storage in order {
+            let taken = self.holdings.storages.get_mut(&storage).map_or(0, |slots| {
+                let before = left;
+                for entry in slots.iter_mut() {
+                    let Some(stack) = entry.as_mut().filter(|stack| left > 0 && plain(stack))
+                    else {
+                        continue;
+                    };
+                    let taken = left.min(stack.item.quantity);
+                    stack.item.quantity -= taken;
+                    left -= taken;
+                    entry.take_if(|stack| stack.item.quantity == 0);
+                }
+                before - left
+            });
+            if taken > 0 {
+                self.storage_touched(storage);
+                self.note_items(why, item_id, -i64::from(taken));
+            }
+        }
+        Ok(MovedStack {
+            item_id: item_id.to_owned(),
+            quantity,
+            values: None,
+        })
+    }
+
     /// The items of storage chest `storage`; `None` for a storage the player never used.
     pub(in crate::world) fn stored_items(
         &self,
@@ -1021,8 +1281,8 @@ impl Gear {
     }
 
     /// The stacks the second container shows (a storage chest or a bag of dropped items): each
-    /// one's item id and instance id; empty when nothing is open.
-    pub(in crate::world) fn open_stacks(&self) -> Vec<(String, [u8; RAW_ID_LEN])> {
+    /// one's item id, instance id and lock; empty when nothing is open.
+    pub(in crate::world) fn open_stacks(&self) -> Vec<(String, [u8; RAW_ID_LEN], bool)> {
         let shown: &[Option<Stack>] = match &self.holdings.opened {
             Some(Opened::Storage { storage, .. }) => self
                 .holdings
@@ -1035,7 +1295,13 @@ impl Gear {
         shown
             .iter()
             .flatten()
-            .map(|stack| (stack.item_id.clone(), stack.item.instance))
+            .map(|stack| {
+                (
+                    stack.item_id.clone(),
+                    stack.item.instance,
+                    stack.item.locked,
+                )
+            })
             .collect()
     }
 
@@ -1061,6 +1327,74 @@ impl Gear {
             *total = total.saturating_add(stack.item.quantity);
         }
         totals
+    }
+
+    /// How many of `item_id` (any case) a craft can use: the bag's and those of
+    /// every storage chest of the player, the total its client counts at a station (7046).
+    pub(in crate::world) fn craft_count(&self, item_id: &str) -> u32 {
+        let stored = self
+            .holdings
+            .storages
+            .values()
+            .flatten()
+            .flatten()
+            .filter(|stack| stack.item_id.eq_ignore_ascii_case(item_id))
+            .fold(0_u32, |sum, stack| sum.saturating_add(stack.item.quantity));
+        self.bag_count(item_id).saturating_add(stored)
+    }
+
+    /// Takes `quantity` of `item_id` (any case) for a craft: out of the bag first, the
+    /// rest out of the storage chests; whether they held that many (it changes
+    /// nothing when not).
+    pub(in crate::world) fn take_for_craft(&mut self, item_id: &str, quantity: u32) -> bool {
+        let sync = nw_messages::items::SYNC_CRAFT_USED;
+        self.take_with_storage(item_id, (quantity, sync), ItemReason::Craft)
+    }
+
+    /// [`Gear::take_for_craft`] for another use `why`, shown in the bag as `sync`.
+    pub(in crate::world) fn take_with_storage(
+        &mut self,
+        item_id: &str,
+        (quantity, sync): (u32, u8),
+        why: ItemReason,
+    ) -> bool {
+        if self.craft_count(item_id) < quantity {
+            return false;
+        }
+        let from_bag = quantity.min(self.bag_count(item_id));
+        if from_bag > 0 {
+            self.take_as(item_id, (from_bag, sync), why);
+        }
+        let from_storage = quantity - from_bag;
+        let mut left = from_storage;
+        let mut touched = Vec::new();
+        for (storage, slots) in &mut self.holdings.storages {
+            for entry in slots.iter_mut() {
+                if left == 0 {
+                    break;
+                }
+                let Some(stack) = entry
+                    .as_mut()
+                    .filter(|stack| stack.item_id.eq_ignore_ascii_case(item_id))
+                else {
+                    continue;
+                };
+                let taken = left.min(stack.item.quantity);
+                stack.item.quantity -= taken;
+                left -= taken;
+                if stack.item.quantity == 0 {
+                    *entry = None;
+                }
+                touched.push(*storage);
+            }
+        }
+        for storage in touched {
+            self.storage_touched(storage);
+        }
+        if from_storage > 0 {
+            self.note_items(why, item_id, -i64::from(from_storage));
+        }
+        true
     }
 
     /// The player stops using what its second container shows (2473); whether it showed
@@ -1093,8 +1427,10 @@ impl Gear {
 
     /// Moves `quantity` (0 or more than the stack: all of it) of the bag stack of instance
     /// `instance` into the open storage chest (2801): onto the stored non-full stacks of its item
-    /// first ([`stack_into`]), the rest as a new stack. A locked stack stays; refused when the
-    /// rest needs a slot and the chest has none.
+    /// first ([`stack_into`]), the rest as a new stack; refused when the rest needs a slot and
+    /// the chest has none. A locked stack goes too, with its lock: the client's texts forbid to
+    /// salvage, drop, sell (`tooltip_lock_salvage`) and mass-transfer locked items
+    /// (`tooltip_moving_multiple_locked`), not to move one by itself.
     pub(in crate::world) fn deposit(
         &mut self,
         instance: [u8; RAW_ID_LEN],
@@ -1108,9 +1444,6 @@ impl Gear {
             .find(|stack| stack.item.instance == instance)
             .ok_or(ItemRefusal::NoSuchItem)?
             .clone();
-        if held.item.locked {
-            return Err(ItemRefusal::Locked);
-        }
         let moving = if quantity == 0 {
             held.item.quantity
         } else {
@@ -1272,9 +1605,9 @@ impl Gear {
         Ok(())
     }
 
-    /// Takes the stack worn in paperdoll slot `slot_id` off: a visible slot stays, emptied, in
-    /// its place (retail newchar 2026-09-18: the chest taken off was replaced at its visible
-    /// index), a hidden one leaves the list.
+    /// Takes the stack worn in paperdoll slot `slot_id` off: the slot stays, emptied, in its
+    /// place (retail newchar 2026-09-18: the chest taken off was replaced at its visible index;
+    /// [`Gear::empty_worn`]).
     pub(super) fn take_off(&mut self, slot_id: u32) -> Option<Stack> {
         let index = self
             .worn
@@ -1342,6 +1675,7 @@ impl Gear {
                 .iter_mut()
                 .filter_map(|(_, stack)| stack.as_mut())
                 .chain(self.bag.iter_mut().flatten())
+                .chain(&mut self.holdings.in_sets)
                 .chain(self.holdings.storages.values_mut().flatten().flatten())
                 .find(|stack| stack.key == Some(key))
         } else {
@@ -1358,6 +1692,25 @@ impl Gear {
         if self.holdings.hidden_skins.insert(slot, hidden) != Some(hidden) {
             self.changed = true;
         }
+    }
+
+    /// Adds the empty free gear sets that a player of shown level `shown_level` lacks.
+    pub(in crate::world) fn open_free_loadouts(&mut self, shown_level: u32) {
+        if shown_level >= FREE_LOADOUTS_LEVEL
+            && self.holdings.loadouts.len() < usize::from(FREE_LOADOUTS)
+        {
+            self.loadout_mut(FREE_LOADOUTS);
+            self.touched();
+        }
+    }
+
+    /// The attribute values saved with loadout `index`; none without a save or such a loadout.
+    pub(in crate::world) fn loadout_attributes(&self, index: u8) -> Vec<(u32, u32)> {
+        index
+            .checked_sub(1)
+            .and_then(|position| self.holdings.loadouts.get(usize::from(position)))
+            .map(|set| set.attributes.clone())
+            .unwrap_or_default()
     }
 
     /// Opens or closes the loadout panel (5578).
@@ -1453,20 +1806,30 @@ impl Gear {
     }
 
     /// Takes the item of owned-items key `key` in paperdoll slot `slot_id` out of loadout
-    /// `index` (5430).
-    pub(in crate::world) fn remove_from_loadout(&mut self, index: u8, key: u16, slot_id: u32) {
-        let Some(instance) = self.instance_of_key(key) else {
-            return;
-        };
-        let Some(position) = index.checked_sub(1).map(usize::from) else {
-            return;
-        };
-        if let Some(set) = self.holdings.loadouts.get_mut(position) {
-            set.items
-                .retain(|(worn, named)| (*worn, *named) != (slot_id, instance));
-            self.settle_keys();
-            self.touched();
-        }
+    /// `index` (5430): its item id, `None` when the loadout does not hold it. The key alone names
+    /// the item when it is in another slot: live 2026-12-25 01:18 UTC the client asked four times
+    /// for slot 32 for the honing stones of slot 14, and they stayed.
+    pub(in crate::world) fn remove_from_loadout(
+        &mut self,
+        index: u8,
+        key: u16,
+        slot_id: u32,
+    ) -> Option<String> {
+        let (instance, item_id) = self
+            .stacks()
+            .find(|stack| stack.key == Some(key))
+            .map(|stack| (stack.item.instance, stack.item_id.clone()))?;
+        let position = usize::from(index.checked_sub(1)?);
+        let set = self.holdings.loadouts.get_mut(position)?;
+        let position = set
+            .items
+            .iter()
+            .position(|named| *named == (slot_id, instance))
+            .or_else(|| set.items.iter().position(|(_, named)| *named == instance))?;
+        set.items.remove(position);
+        self.settle_keys();
+        self.touched();
+        Some(item_id)
     }
 
     /// The instance id of the stack of owned-items key `key`.
@@ -1483,6 +1846,7 @@ impl Gear {
         index: u8,
         disabled: impl Fn(&str) -> bool,
     ) -> u32 {
+        self.settle_sets();
         let Some(set) = index
             .checked_sub(1)
             .and_then(|position| self.holdings.loadouts.get(usize::from(position)))
@@ -1501,6 +1865,20 @@ impl Gear {
             if worn {
                 continue;
             }
+            // Its place in the bag for the moment of the change: an item it replaces goes there,
+            // and into its own set at the end when one names it.
+            let kept = self
+                .holdings
+                .in_sets
+                .iter()
+                .position(|stack| stack.item.instance == instance);
+            if let Some(kept) = kept
+                && self.bag_has_room()
+            {
+                let stack = self.holdings.in_sets.remove(kept);
+                self.put_in_bag(stack);
+                self.touched();
+            }
             let bag_slot = self
                 .bag
                 .iter()
@@ -1516,6 +1894,7 @@ impl Gear {
             });
             all &= equipped;
         }
+        self.settle_keys();
         if all {
             loadout_status::CHANGE_SUCCESS
         } else {
@@ -1888,6 +2267,143 @@ mod tests {
         assert_eq!(gear.bag_count(FLINT), FLINTS - 3, "a refusal takes nothing");
     }
 
+    /// The merchant pays by rarity: of two pieces the plain one goes first, unless the client
+    /// names the gear score of the other.
+    #[test]
+    fn the_least_rare_piece_is_sold_first() {
+        let mut gear = gear();
+        let staff = bag_instance(&gear, STAFF);
+        let at = gear
+            .bag
+            .iter()
+            .position(|stack| {
+                stack
+                    .as_ref()
+                    .is_some_and(|stack| stack.item.instance == staff)
+            })
+            .expect("staff");
+        let mut plain = gear.bag[at].clone().expect("staff");
+        plain.item.bound = false;
+        plain.item.max_durability = 100;
+        plain.item.gear_score = 500;
+        plain.perks.clear();
+        let mut rare = plain.clone();
+        rare.item.instance = [9; RAW_ID_LEN];
+        rare.item.gear_score = 400;
+        rare.perks = vec!["PerkA".to_owned(), "PerkB".to_owned(), "PerkC".to_owned()];
+        gear.bag[at] = Some(rare);
+        gear.holdings.storages.insert(STORAGE, vec![Some(plain)]);
+        assert_eq!(gear.stack_to_sell(STAFF, 0), Some((staff, 0)));
+        assert_eq!(gear.stack_to_sell(STAFF, 400), Some(([9; RAW_ID_LEN], 3)));
+    }
+
+    /// The trading post sells out of the bag and every storage chest together (live 2026-12-25:
+    /// a stored item was listed and its sale refused), and takes nothing when all of it is not
+    /// enough, or when it is locked.
+    #[test]
+    fn a_sale_takes_from_the_bag_and_the_storages_together() {
+        const LOCAL: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
+        const IN_BAG: u32 = 5;
+        let mut gear = gear();
+        let flint = bag_instance(&gear, FLINT);
+        set_durability(&mut gear, flint, 0);
+        gear.open_storage(STORAGE, true);
+        assert_eq!(gear.deposit(flint, FLINTS - IN_BAG), Ok(()));
+        assert_eq!(
+            gear.items_to_sell(&LOCAL),
+            None,
+            "an open chest lists its own"
+        );
+        gear.close_container();
+        assert_eq!(gear.items_to_sell(&LOCAL).map(|items| items.len()), Some(1));
+        let sale = (&LOCAL, SYNC_MOVED, ItemReason::TradingPost);
+        let total = |gear: &Gear| gear.craft_count(FLINT);
+        assert_eq!(
+            gear.take_for_sale(FLINT, None, FLINTS + 1, sale),
+            Err(ItemRefusal::NoSuchItem)
+        );
+        assert_eq!(total(&gear), FLINTS, "a refusal takes nothing");
+        assert!(gear.take_for_sale(FLINT, None, IN_BAG + 1, sale).is_ok());
+        assert_eq!(
+            (gear.bag_count(FLINT), total(&gear)),
+            (0, FLINTS - IN_BAG - 1)
+        );
+        let stored = gear.items_to_sell(&LOCAL).expect("closed")[0].instance;
+        assert!(gear.take_for_sale(FLINT, Some(stored), 1, sale).is_ok());
+        assert_eq!(
+            total(&gear),
+            FLINTS - IN_BAG - 2,
+            "a stored stack by its id"
+        );
+        for stack in gear.holdings.storages.values_mut().flatten().flatten() {
+            stack.item.locked = true;
+        }
+        assert!(gear.take_for_sale(FLINT, Some(stored), 1, sale).is_err());
+        assert_eq!(total(&gear), FLINTS - IN_BAG - 2, "locked");
+    }
+
+    #[test]
+    fn the_free_gear_sets_open_at_their_level_and_keep_what_a_player_saved() {
+        let mut gear = gear();
+        let _ = gear.first_states();
+        let _ = gear.take_change();
+        gear.open_free_loadouts(FREE_LOADOUTS_LEVEL - 1);
+        assert!(gear.extras().loadouts.is_empty(), "locked below the level");
+        assert_eq!(gear.take_change(), None);
+        gear.open_free_loadouts(FREE_LOADOUTS_LEVEL);
+        let change = gear.take_change().expect("the client is told");
+        let owner = change.paperdoll.owner.as_ref().expect("owner");
+        assert!(owner.loadouts.is_some(), "the list goes out");
+        let names: Vec<_> = gear
+            .extras()
+            .loadouts
+            .into_iter()
+            .map(|set| set.name)
+            .collect();
+        assert_eq!(names.len(), 29);
+        assert_eq!(
+            (&names[0][..], &names[28][..]),
+            (&b"@lo_name 1"[..], &b"@lo_name 29"[..])
+        );
+        // Each set keeps its own attribute points and name.
+        let points = |index: u8| vec![(2, 100 + u32::from(index)), (0, 5)];
+        for index in 1..=FREE_LOADOUTS {
+            gear.save_to_loadout(index, points(index));
+        }
+        gear.rename_loadout(2, "Mining".to_owned());
+        let sent = gear.extras().loadouts;
+        for index in 1..=FREE_LOADOUTS {
+            assert_eq!(
+                sent[usize::from(index) - 1].extra,
+                points(index),
+                "set {index}"
+            );
+            assert_eq!(gear.loadout_attributes(index), points(index));
+        }
+        assert!(gear.loadout_attributes(0).is_empty());
+        let saved = gear.inventory();
+        gear.open_free_loadouts(FREE_LOADOUTS_LEVEL + 1);
+        assert_eq!(
+            gear.inventory(),
+            saved,
+            "sets that are there stay as they are"
+        );
+        // A new join takes them from the save, and gets none twice.
+        let mut again = super::tests::gear();
+        again.restore_inventory(&kits(), &saved);
+        again.open_free_loadouts(FREE_LOADOUTS_LEVEL);
+        assert_eq!(again.inventory().loadouts, saved.loadouts);
+        // A save with a set too many (go-live 41 opened 30) loses the one the client cannot hold.
+        let mut too_many = saved.clone();
+        let mut extra = saved.loadouts[2].clone();
+        extra.index = CLIENT_LOADOUTS;
+        too_many.loadouts.push(extra);
+        let mut trimmed = super::tests::gear();
+        trimmed.restore_inventory(&kits(), &too_many);
+        trimmed.open_free_loadouts(FREE_LOADOUTS_LEVEL);
+        assert_eq!(trimmed.inventory().loadouts, saved.loadouts);
+    }
+
     #[test]
     fn loadouts_name_their_items_by_key_and_switch_them_on() {
         let mut gear = gear();
@@ -1925,6 +2441,210 @@ mod tests {
             Some(loadout_status::UNEQUIP_ALL_UPDATE_LINKED)
         );
         assert_eq!(gear.clear_loadout(0), None, "loadout 0 is the worn items");
+    }
+
+    #[test]
+    fn a_gear_set_takes_a_weapon_and_a_potion_out_of_the_bag() {
+        let kits = kits();
+        let mut gear = gear();
+        assert!(gear.add(kits.item(POTION).expect("potion"), 5, ItemReason::GmGive));
+        const QUICK_SLOT_1: u32 = 14;
+        for (item, slot_id) in [(STAFF, slot::MAIN_HAND_OPTION_2), (POTION, QUICK_SLOT_1)] {
+            let index = gear
+                .bag
+                .iter()
+                .position(|entry| entry.as_ref().is_some_and(|stack| stack.item_id == item))
+                .expect("in the bag");
+            let instance = bag_instance(&gear, item);
+            let bag_slot = u32::try_from(index).expect("a slot");
+            assert_eq!(
+                gear.add_to_loadouts(LOCATION_BAG, bag_slot, instance, slot_id, &[LOADOUT]),
+                [(LOADOUT, loadout_status::EQUIP_UPDATE_SUCCESS)],
+                "{item}"
+            );
+            assert_eq!(
+                gear.add_to_loadouts(LOCATION_BAG, bag_slot, instance, slot::CHEST, &[LOADOUT]),
+                [(LOADOUT, loadout_status::EQUIP_UPDATE_FAIL)],
+                "{item} is no chest piece"
+            );
+        }
+        let sets = gear.extras().loadouts;
+        assert_eq!(sets[usize::from(LOADOUT) - 1].slots.len(), 2);
+    }
+
+    #[test]
+    fn a_stack_out_of_a_gear_set_joins_the_bags_stack_of_its_item() {
+        const QUICK_SLOT_1: u32 = 14;
+        const LIMIT: u32 = 40;
+        const IN_SET: u32 = 32;
+        const IN_BAG: u32 = 12;
+        let kits = kits();
+        let mut gear = gear();
+        let mut potion = kits.item(POTION).expect("potion").clone();
+        potion.durability = 0;
+        let potion = &potion;
+        let quantities = |gear: &Gear| -> Vec<u32> {
+            let mut all: Vec<u32> = gear
+                .bag
+                .iter()
+                .flatten()
+                .filter(|stack| stack.item_id == POTION)
+                .map(|stack| stack.item.quantity)
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        let into_set = |gear: &mut Gear| {
+            let index = gear
+                .bag
+                .iter()
+                .position(|entry| entry.as_ref().is_some_and(|stack| stack.item_id == POTION))
+                .expect("in the bag");
+            let instance = bag_instance(gear, POTION);
+            let bag_slot = u32::try_from(index).expect("a slot");
+            assert_eq!(
+                gear.add_to_loadouts(LOCATION_BAG, bag_slot, instance, QUICK_SLOT_1, &[LOADOUT]),
+                [(LOADOUT, loadout_status::EQUIP_UPDATE_SUCCESS)]
+            );
+        };
+        let out_of_set = |gear: &mut Gear| {
+            let key = gear.extras().loadouts[usize::from(LOADOUT) - 1].slots[0].1;
+            assert_eq!(
+                gear.remove_from_loadout(LOADOUT, key, QUICK_SLOT_1),
+                Some(POTION.to_owned())
+            );
+            assert!(gear.holdings.in_sets.is_empty(), "nothing stays behind");
+        };
+        for entry in &mut gear.bag {
+            entry.take_if(|stack| stack.item_id == POTION);
+        }
+        assert!(gear.add(potion, IN_SET, ItemReason::GmGive));
+        into_set(&mut gear);
+        assert!(gear.add(potion, IN_BAG, ItemReason::GmGive));
+        assert_eq!(quantities(&gear), [IN_BAG]);
+        out_of_set(&mut gear);
+        assert_eq!(quantities(&gear), [IN_BAG + IN_SET], "one stack");
+        // Above the stack size the rest takes a slot of its own.
+        into_set(&mut gear);
+        assert!(gear.add(potion, IN_BAG, ItemReason::GmGive));
+        for stack in gear
+            .bag
+            .iter_mut()
+            .flatten()
+            .chain(&mut gear.holdings.in_sets)
+            .filter(|stack| stack.item_id == POTION)
+        {
+            stack.max_stack = Some(LIMIT);
+        }
+        out_of_set(&mut gear);
+        assert_eq!(quantities(&gear), [IN_BAG + IN_SET + IN_BAG - LIMIT, LIMIT]);
+    }
+
+    #[test]
+    fn an_item_of_a_gear_set_that_lies_in_a_storage_goes_on_and_comes_back_to_the_bag() {
+        let mut gear = gear();
+        let count = gear.stacks().count();
+        let staff = bag_instance(&gear, STAFF);
+        gear.open_storage(STORAGE, true);
+        assert_eq!(gear.deposit(staff, 0), Ok(()));
+        let place = usize::from(LOADOUT) - 1;
+        gear.open_free_loadouts(FREE_LOADOUTS_LEVEL);
+        gear.holdings.loadouts[place].items = vec![(slot::MAIN_HAND_OPTION_1, staff)];
+        assert_eq!(
+            gear.switch_loadout(LOADOUT, none_disabled),
+            loadout_status::CHANGE_SUCCESS
+        );
+        assert_eq!(gear.worn_item(slot::MAIN_HAND_OPTION_1), Some(STAFF));
+        assert!(
+            gear.holdings.storages[&STORAGE]
+                .iter()
+                .flatten()
+                .next()
+                .is_none()
+        );
+        assert_eq!(gear.stacks().count(), count, "no item came or went");
+        // Taken off into the storage, it lies in the set; out of the set, in the bag.
+        assert_eq!(
+            gear.unequip_to_storage(slot::MAIN_HAND_OPTION_1, staff),
+            Ok(())
+        );
+        gear.settle_keys();
+        assert_eq!(gear.holdings.in_sets.len(), 1);
+        gear.clear_loadout(LOADOUT);
+        assert_eq!(gear.bag_count(STAFF), 1);
+        assert_eq!(gear.stacks().count(), count, "no item came or went");
+    }
+
+    #[test]
+    fn an_item_is_in_the_bag_or_in_a_gear_set_and_never_in_both() {
+        const WRONG_SLOT: u32 = 32;
+        let mut gear = gear();
+        let count = gear.stacks().count();
+        let staff = bag_instance(&gear, STAFF);
+        let in_bag = |gear: &Gear| {
+            gear.bag
+                .iter()
+                .flatten()
+                .any(|stack| stack.item.instance == staff)
+        };
+        let key_in_set = |gear: &Gear| gear.extras().loadouts[usize::from(LOADOUT) - 1].slots[0].1;
+        gear.add_to_loadouts(LOCATION_BAG, 0, staff, slot::MAIN_HAND_OPTION_1, &[LOADOUT]);
+        assert!(!in_bag(&gear), "the set has it");
+        // A save and a join keep it there, once.
+        let saved = gear.inventory();
+        assert_eq!(saved.stored.len(), 1);
+        let mut again = Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear");
+        again.restore_inventory(&kits(), &saved);
+        assert_eq!(
+            again.extras().loadouts[usize::from(LOADOUT) - 1]
+                .slots
+                .len(),
+            1
+        );
+        assert!(!in_bag(&again));
+        assert_eq!(again.inventory(), saved);
+        // The client names the item by its key, with a slot that is not the item's.
+        let key = key_in_set(&gear);
+        assert_eq!(
+            gear.remove_from_loadout(LOADOUT, key, WRONG_SLOT),
+            Some(STAFF.to_owned())
+        );
+        assert!(in_bag(&gear), "back in the bag");
+        assert!(gear.inventory().stored.is_empty());
+        assert_eq!(gear.remove_from_loadout(LOADOUT, key, WRONG_SLOT), None);
+        // Put on from the set, its worn item goes into its own set, not into the bag.
+        gear.save_to_loadout(1, Vec::new());
+        let bag_slot = gear
+            .bag
+            .iter()
+            .position(|entry| {
+                entry
+                    .as_ref()
+                    .is_some_and(|stack| stack.item.instance == staff)
+            })
+            .and_then(|index| u32::try_from(index).ok())
+            .expect("a slot");
+        gear.add_to_loadouts(
+            LOCATION_BAG,
+            bag_slot,
+            staff,
+            slot::MAIN_HAND_OPTION_1,
+            &[LOADOUT],
+        );
+        assert_eq!(
+            gear.switch_loadout(LOADOUT, none_disabled),
+            loadout_status::CHANGE_SUCCESS
+        );
+        assert_eq!(gear.worn_item(slot::MAIN_HAND_OPTION_1), Some(STAFF));
+        assert_eq!(gear.holdings.in_sets.len(), 1, "the sword waits in set 1");
+        assert_eq!(gear.holdings.in_sets[0].item_id, SWORD);
+        assert_eq!(
+            gear.switch_loadout(1, none_disabled),
+            loadout_status::CHANGE_SUCCESS
+        );
+        assert_eq!(gear.worn_item(slot::MAIN_HAND_OPTION_1), Some(SWORD));
+        assert!(!in_bag(&gear), "the staff is in its set again");
+        assert_eq!(gear.stacks().count(), count, "no item came or went");
     }
 
     #[test]

@@ -111,6 +111,56 @@ pub struct CombatConfig {
     /// The share of dropped legendary items that stay legendary; the rest drop one rarity
     /// lower.
     pub loot_legendary_scale: f64,
+    /// Expeditions, raids and trials for fewer players than they were made for (local add-on).
+    pub party_scaling: PartyScaling,
+    /// The wait before the next expedition or trial (solo trials too), which starts when a player
+    /// enters one (local add-on): `true` is the game data's, `false` is none.
+    pub expedition_wait: bool,
+    /// The rotating world bosses (local add-on).
+    pub world_bosses: crate::world::world_bosses::WorldBossRules,
+}
+
+/// Expeditions, raids and trials for a small party (local add-on). With `n` players inside a
+/// mode made for `N` (its `TeamCapacity`), a player's hit on a creature is times
+/// `(N / n) ^ player_damage_power`, and a creature's hit on a player times
+/// `(n / N) ^ enemy_damage_power`; both are 1 for a full party. The powers are 0 (off) to 1.5.
+/// A party below the mode's `MinGroupSize` may enter.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartyScaling {
+    /// Off: the game's own rules.
+    pub enabled: bool,
+    /// The power of the players' damage.
+    pub player_damage_power: f64,
+    /// The power of the creatures' damage.
+    pub enemy_damage_power: f64,
+}
+
+impl Default for PartyScaling {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            player_damage_power: 1.0,
+            enemy_damage_power: 1.0,
+        }
+    }
+}
+
+impl PartyScaling {
+    pub(crate) const MAX_POWER: f64 = 1.5;
+
+    /// The factors of the players' and of the creatures' damage with `inside` players in a mode
+    /// made for `full`.
+    pub fn factors(self, inside: u32, full: u32) -> (f64, f64) {
+        if !self.enabled || full == 0 {
+            return (1.0, 1.0);
+        }
+        let share = (f64::from(inside.max(1)) / f64::from(full)).min(1.0);
+        (
+            share.powf(-self.player_damage_power),
+            share.powf(self.enemy_damage_power),
+        )
+    }
 }
 
 impl Default for CombatConfig {
@@ -135,6 +185,9 @@ impl Default for CombatConfig {
             loot_rare_scale: RarityScales::GAME_DATA.rare,
             loot_epic_scale: RarityScales::GAME_DATA.epic,
             loot_legendary_scale: RarityScales::GAME_DATA.legendary,
+            party_scaling: PartyScaling::default(),
+            expedition_wait: true,
+            world_bosses: crate::world::world_bosses::WorldBossRules::default(),
         }
     }
 }
@@ -169,6 +222,19 @@ impl CombatConfig {
         ];
         if times.contains(&0) {
             return invalid("combat.times", "must be above 0");
+        }
+        let powers = [
+            self.party_scaling.player_damage_power,
+            self.party_scaling.enemy_damage_power,
+        ];
+        if powers
+            .iter()
+            .any(|power| !(0.0..=PartyScaling::MAX_POWER).contains(power))
+        {
+            return invalid("combat.party_scaling", "the powers must be 0 to 1.5");
+        }
+        if !self.world_bosses.valid() {
+            return invalid("combat.world_bosses", "a value is out of its range");
         }
         let share = |value: f64| (0.0..1.0).contains(&value);
         if !share(self.armor_share) {
@@ -782,6 +848,9 @@ impl SimConfig {
             asset_sub_id: combat.asset_sub_id,
             loot_drop_multiplier: combat.loot_drop_multiplier,
             loot_rarity_scales: combat.rarity_scales(),
+            party_scaling: combat.party_scaling,
+            expedition_wait: combat.expedition_wait,
+            world_bosses: combat.world_bosses,
             mob_id_block: self.mob_id_block,
         }
     }
@@ -1249,12 +1318,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_small_party_deals_more_and_takes_less() {
+        let on = PartyScaling {
+            enabled: true,
+            ..PartyScaling::default()
+        };
+        assert_eq!(on.factors(5, 5), (1.0, 1.0), "a full party plays as retail");
+        assert_eq!(on.factors(9, 5), (1.0, 1.0));
+        let (dealt, taken) = on.factors(1, 5);
+        assert!((dealt - 5.0).abs() < 1e-9 && (taken - 0.2).abs() < 1e-9);
+        assert!(on.factors(2, 5).0 < dealt, "a second player lowers it");
+        assert_eq!(PartyScaling::default().factors(1, 5), (1.0, 1.0), "off");
+    }
+
+    #[test]
     fn the_combat_section_has_its_defaults() {
         let config = committed();
         assert_eq!(
             config.combat,
             CombatConfig {
                 seed: Some(TEST_SEED),
+                // PhallonWorld: the owner's loot rate, no wait between expeditions and the scaling
+                // of small expedition parties.
+                loot_drop_multiplier: 10.0,
+                expedition_wait: false,
+                party_scaling: PartyScaling {
+                    enabled: true,
+                    player_damage_power: 1.0,
+                    enemy_damage_power: 1.5,
+                },
+                world_bosses: crate::world::world_bosses::WorldBossRules {
+                    enabled: true,
+                    first_week_unix_s: 1_797_937_200,
+                    ..Default::default()
+                },
                 ..CombatConfig::default()
             },
             "the committed file sets no seed: each start rolls one"

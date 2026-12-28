@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_Quickdraw"
+base = "PerkCharm_PotionHeal"
+socket_type = "Defense"
+perk_bucket = "ACB_Quickdraw"

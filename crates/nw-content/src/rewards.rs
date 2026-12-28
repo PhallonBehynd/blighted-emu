@@ -182,6 +182,8 @@ pub struct EventGrant {
     /// `AzothSalt`: the azoth salt (`AzothSalt_Currency`) one firing gives. Observed (the same
     /// bundle): `PvP_FortTakeover` (300, `AzothSaltChance` empty) raised it from 57,479 to 57,779.
     pub azoth_salt: f64,
+    /// `UmbralCurrency`: the umbral shards one firing gives (`Gather_LootContainer_EliteChest`: 15).
+    pub umbral: f64,
     /// `StatusEffectId`: the status effect one firing puts on the player. Observed (retail
     /// `20261010-113829-464` 134.328 s): the song's grade event `MusicPerformance_Amazing_Result`
     /// added `MusicPerformance_Amazing_Celebration` (3 s) and the picked reward event added
@@ -303,6 +305,7 @@ impl EventGrants {
                             // PvP experience and salt of a few thousand.
                             pvp_xp: row.pvp_xp.unwrap_or_default() as f64,
                             azoth_salt: row.azoth_salt.unwrap_or_default() as f64,
+                            umbral: row.umbral_currency.unwrap_or_default() as f64,
                             status_effect: row
                                 .status_effect_id
                                 .clone()

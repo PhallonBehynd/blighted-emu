@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_FinisherHarmony"
+base = "PerkCharm_DurPoison"
+notes = "@place-of:MeasuringVesselT4"
+name = "@AC_FinisherHarmony"
+description = "@AD_FinisherHarmony"
+icon_path = "lyshineui/images/icons/items/weapon/bear_claw.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/bear_claw.png"
+weight = 0.0

@@ -1,0 +1,9 @@
+schema = 1
+kind = "perk"
+action = "override"
+id = "PerkID_Artifact_Set1_FireStaff"
+perk_type = "OffensiveCharm"
+item_class = "EquippableMainHand+EquippableTwoHand+Armor+Jewelry+Shield"
+exclude_from_trading_post = ""
+display_name = "@AN25"
+equip_ability = "GlobalPerk_Artifact_Set1_Firestaff"

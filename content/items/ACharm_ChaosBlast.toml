@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_ChaosBlast"
+base = "PerkCharm_Hatchet_RagingTorrent"
+notes = "@place-of:KeyCutlass"
+name = "@AC_ChaosBlast"
+description = "@AD_ChaosBlast"
+icon_path = "lyshineui/images/icons/items/consumable/foodconintt4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodconintt4.png"
+weight = 0.0

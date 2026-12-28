@@ -18,6 +18,10 @@ use std::collections::HashMap;
 use crate::Tables;
 use crate::perks::{PERK_SLOTS, PerkTable, RarityScales, chance_hit, parts, perk_count};
 
+/// What the ids of the charms made from artifacts start with.
+const ARTIFACT_CHARM_PREFIX: &str = "ACharm_";
+/// The item class of an artifact.
+const ARTIFACT_CLASS: &str = "Artifact";
 /// The lowest perk count of each `ForceRarity` (0 common to 4 legendary), from the rarity of a
 /// perk count (`ItemRarityData`): uncommon 1, rare 3, epic 4, legendary 5 (best guess: the
 /// loot note's bag byte maps `ForceRarity` to rarity, the count is the least of that rarity).
@@ -45,6 +49,9 @@ pub struct ItemRollRow {
     pub max_craft_gear_score: Option<u32>,
     /// `Perk1..5` in column order (unswapped).
     pub fixed: Vec<String>,
+    /// `PerkSlot1..5` of an artifact: the crafted form names its second effect only here
+    /// (`Artifact_Set1_2hStaffFire`).
+    pub artifact_slots: Vec<String>,
     /// `PerkBucket1..5` by perk slot (empty: no bucket).
     pub buckets: [String; PERK_SLOTS],
     /// `CanHavePerks`.
@@ -156,6 +163,24 @@ impl ItemRolls {
                         .filter(|cell| !cell.trim().is_empty())
                         .cloned()
                         .collect(),
+                    artifact_slots: if parts(row.item_class.as_deref())
+                        .iter()
+                        .any(|class| class == ARTIFACT_CLASS)
+                    {
+                        [
+                            &row.perk_slot1,
+                            &row.perk_slot2,
+                            &row.perk_slot3,
+                            &row.perk_slot4,
+                            &row.perk_slot5,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .collect()
+                    } else {
+                        Vec::new()
+                    },
                     buckets: [
                         &row.perk_bucket1,
                         &row.perk_bucket2,
@@ -202,6 +227,44 @@ impl ItemRolls {
     /// The roll data of `item_id` (any case).
     pub fn item(&self, item_id: &str) -> Option<&ItemRollRow> {
         self.items.get(&item_id.to_lowercase())
+    }
+
+    /// The charms a player gets in place of each artifact (lowercase artifact id): those whose
+    /// bucket gives one of the artifact's own perks, by id. Server design (user 2026-12-26):
+    /// artifacts do not exist here, their effects are charms (`ACharm_*`). Empty without them.
+    pub fn artifact_charms(&self) -> HashMap<String, Vec<String>> {
+        let mut by_perk: HashMap<String, &str> = HashMap::new();
+        for charm in self.items.values() {
+            if !charm.item_id.starts_with(ARTIFACT_CHARM_PREFIX) {
+                continue;
+            }
+            for perk in charm
+                .resource_bucket
+                .iter()
+                .flat_map(|bucket| self.perks.bucket_perks(bucket))
+            {
+                by_perk.insert(perk.to_lowercase(), &charm.item_id);
+            }
+        }
+        if by_perk.is_empty() {
+            return HashMap::new();
+        }
+        self.items
+            .iter()
+            .filter(|(_, item)| item.classes.iter().any(|class| class == ARTIFACT_CLASS))
+            .filter_map(|(id, item)| {
+                let mut charms: Vec<String> = self
+                    .fixed_perks(&item.item_id)
+                    .iter()
+                    .chain(&item.artifact_slots)
+                    .filter_map(|perk| by_perk.get(&perk.to_lowercase()))
+                    .map(|charm| (*charm).to_owned())
+                    .collect();
+                charms.sort();
+                charms.dedup();
+                (!charms.is_empty()).then(|| (id.clone(), charms))
+            })
+            .collect()
     }
 
     /// The roll data of every item, in no set order.

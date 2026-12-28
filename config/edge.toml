@@ -191,7 +191,7 @@ enabled = true
 # false: each mount costs its retail price below, from the account's wallet, and a wallet below
 # the price buys nothing. true: every mount costs 0 Marks of Fortune, as in the last weeks of
 # retail.
-free = false
+free = true
 # The price of a mount in Marks of Fortune when the store is not free. Retail: 20000 for most
 # mounts.
 mount_price = 20000
@@ -236,7 +236,7 @@ retention_days = 30
 [experience]
 # Character experience: everything that raises the character level (mob kills, quests, town
 # projects, expeditions, and the character experience of gathering and crafting).
-character = 1.0
+character = 3.0
 # Umbral Crystals (the UmbralCurrency progression of the game data).
 umbral_crystals = 1.0
 
@@ -244,87 +244,87 @@ umbral_crystals = 1.0
 [experience.trade_skills]
 # Crafting skills.
 # Weaponsmithing: crafting melee weapons (swords, axes, hammers and more).
-weaponsmithing = 1.0
+weaponsmithing = 3.0
 # Armoring: crafting heavy, medium and light armor.
-armoring = 1.0
+armoring = 3.0
 # Engineering: crafting ranged weapons, tools and ammunition.
-engineering = 1.0
+engineering = 3.0
 # Jewelcrafting: crafting amulets, rings and earrings.
-jewelcrafting = 1.0
+jewelcrafting = 3.0
 # Arcana: crafting potions, coatings and magic weapons.
-arcana = 1.0
+arcana = 3.0
 # Cooking: cooking food.
-cooking = 1.0
+cooking = 3.0
 # Furnishing: crafting house furniture and decorations.
-furnishing = 1.0
+furnishing = 3.0
 # Refining skills.
 # Smelting: ore into ingots.
-smelting = 1.0
+smelting = 3.0
 # Woodworking: wood into timber.
-woodworking = 1.0
+woodworking = 3.0
 # Leatherworking: rawhide into leather.
-leatherworking = 1.0
+leatherworking = 3.0
 # Weaving: fibers into cloth.
-weaving = 1.0
+weaving = 3.0
 # Stonecutting: stone into blocks, and cutting gems.
-stonecutting = 1.0
+stonecutting = 3.0
 # Gathering skills.
 # Mining: ore and stone nodes.
-mining = 1.0
+mining = 3.0
 # Logging: trees.
-logging = 1.0
+logging = 3.0
 # Harvesting: plants, fibers and herbs.
-harvesting = 1.0
+harvesting = 3.0
 # Tracking and Skinning: animal bodies (the game data calls it Skinning).
-skinning = 1.0
+skinning = 3.0
 # Fishing: catching fish.
-fishing = 1.0
+fishing = 3.0
 # Other skills.
 # Musician: playing instruments.
-musician = 1.0
+musician = 3.0
 # Riding: for example mount food, mount races and mount quests.
-riding = 1.0
+riding = 3.0
 
 # Weapon mastery experience, one value for each weapon.
 [experience.weapon_masteries]
 # One-handed weapons.
-sword_and_shield = 1.0
-rapier = 1.0
-hatchet = 1.0
-flail = 1.0
-dagger = 1.0
+sword_and_shield = 10.0
+rapier = 10.0
+hatchet = 10.0
+flail = 10.0
+dagger = 10.0
 # Two-handed weapons.
-spear = 1.0
-great_axe = 1.0
-war_hammer = 1.0
-greatsword = 1.0
+spear = 10.0
+great_axe = 10.0
+war_hammer = 10.0
+greatsword = 10.0
 # Ranged weapons.
-bow = 1.0
-musket = 1.0
-blunderbuss = 1.0
+bow = 10.0
+musket = 10.0
+blunderbuss = 10.0
 # Magic weapons.
-fire_staff = 1.0
-life_staff = 1.0
-ice_gauntlet = 1.0
-void_gauntlet = 1.0
+fire_staff = 10.0
+life_staff = 10.0
+ice_gauntlet = 10.0
+void_gauntlet = 10.0
 
 # Territory standing experience, one value for each territory: the standing points from quests,
 # town projects, crafting, gathering and kills in that territory.
 [experience.territory_standing]
-brightwood = 1.0
-everfall = 1.0
-reekwater = 1.0
-windsward = 1.0
-ebonscale_reach = 1.0
-elysian_wilds = 1.0
-cutlass_keys = 1.0
-mourningdale = 1.0
-monarchs_bluffs = 1.0
-weavers_fen = 1.0
-edengrove = 1.0
-restless_shore = 1.0
-brimstone_sands = 1.0
-nighthaven = 1.0
+brightwood = 3.0
+everfall = 3.0
+reekwater = 3.0
+windsward = 3.0
+ebonscale_reach = 3.0
+elysian_wilds = 3.0
+cutlass_keys = 3.0
+mourningdale = 3.0
+monarchs_bluffs = 3.0
+weavers_fen = 3.0
+edengrove = 3.0
+restless_shore = 3.0
+brimstone_sands = 3.0
+nighthaven = 3.0
 
 # Fast travel. true: a fast travel to a settlement or a shrine costs no azoth. false: the retail
 # cost (20 azoth, 10 inside your own territory). An inn recall and a travel home never cost
@@ -363,7 +363,7 @@ free = false
 id = "8d0f4c2e-0000-4000-8000-000000000001"
 # The name and region text that the world list shows. Use the same region as [resets] region of
 # config/sim.toml.
-name = "Aeternum"
+name = "PhallonWorld"
 region = "us-east"
 # The public IPv4 address and UDP port of the rep-gateway of this world (its udp_listen). The
 # game client connects there. One rep-gateway serves one world, so each world needs its own

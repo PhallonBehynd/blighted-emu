@@ -47,6 +47,7 @@ use nw_content::quick_courses::QuickCourseRules;
 use nw_content::resets::ResetClock;
 use nw_content::rewards::{EventGrants, KillExperience, Rewards};
 use nw_content::salvage::Salvage;
+use nw_content::sight_levels::SightLevels;
 use nw_content::skins::{DyeCatalog, SkinCatalog};
 use nw_content::starting_ranks::StartingRanks;
 use nw_content::status_effects::StatusEffectRules;
@@ -933,6 +934,20 @@ impl MobLooks {
         self
     }
 
+    /// These looks with the creature slices `spawned` that the encounters' spawner slices spawn,
+    /// for the vitals ids that neither a prefab nor a level spawner shows.
+    #[must_use]
+    pub fn with_fight_slices(
+        self,
+        spawned: impl IntoIterator<Item = (u32, [u8; ASSET_ID_LEN])>,
+    ) -> Self {
+        let missing: Vec<_> = spawned
+            .into_iter()
+            .filter(|(vitals_id, _)| !self.spawned.contains_key(vitals_id))
+            .collect();
+        self.with_spawned_slices(missing)
+    }
+
     /// These looks with the level variants `variants` (variant vitals id, base vitals id): a
     /// variant without a look of its own or of its spawners' slice shows its base type's most
     /// seen look, with its own vitals written in. Observed (mob prefab table): of the 95
@@ -951,6 +966,82 @@ impl MobLooks {
             }
         }
         self
+    }
+
+    /// These looks with a borrowed one for each of the vitals names `names` that has none: that of
+    /// its nearest relative by name. The name loses its last words one by one, down to
+    /// [`Self::FAMILY_WORDS`]; the first shorter name that is itself a creature with a look
+    /// gives it, else the shortest name (then the first by letters) that starts with it. A
+    /// creature shown as a relative is right in kind and wrong at most in dress; without a look a
+    /// client shows nothing and the mob's mind stands still.
+    ///
+    /// Observed (audit 2026-12-25): the guard of `09A_M6_FindKim`
+    /// (`FL_AnubianGuardian_Horus_Named_09FL01`), the waves of `C10A_Q4_SpectralArtifacts`
+    /// (`CK_Spectral_Lost_1hSword_Q4_WaveEvent`) and Hoppy's ghost (`Ghost_Plagued_Named_03`)
+    /// have no prefab, spawner slice or shown base, while `CK_Spectral_Lost_1hSword` and
+    /// `Ghost_Plagued` have one.
+    #[must_use]
+    pub fn with_relatives<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        for (name, relative) in self.relatives(names) {
+            let id = nw_formats::objectstream::lowercase_crc32(&relative);
+            let key = self
+                .default_asset
+                .get(&id)
+                .map(|asset| (id, *asset))
+                .or_else(|| self.spawned.get(&id).copied());
+            if let Some(key) = key {
+                self.spawned
+                    .insert(nw_formats::objectstream::lowercase_crc32(&name), key);
+            }
+        }
+        self
+    }
+
+    /// The fewest words of a name that still tell a family (`Ghost_Plagued`).
+    const FAMILY_WORDS: usize = 2;
+
+    /// Each of `names` without a look, with the relative whose look it borrows
+    /// ([`Self::with_relatives`]), in lower case.
+    pub fn relatives<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<(String, String)> {
+        let (shown, unseen): (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<_>,
+        ) = {
+            let mut shown = std::collections::BTreeSet::new();
+            let mut unseen = std::collections::BTreeSet::new();
+            for name in names {
+                let name = name.to_lowercase();
+                match self.look(nw_formats::objectstream::lowercase_crc32(&name), None) {
+                    Some(look) if look.object => {}
+                    Some(_) => {
+                        shown.insert(name);
+                    }
+                    None => {
+                        unseen.insert(name);
+                    }
+                }
+            }
+            (shown, unseen)
+        };
+        unseen
+            .into_iter()
+            .filter_map(|name| {
+                let words: Vec<&str> = name.split('_').collect();
+                let relative = (Self::FAMILY_WORDS..words.len()).rev().find_map(|kept| {
+                    let stem = words[..kept].join("_");
+                    if shown.contains(&stem) {
+                        return Some(stem);
+                    }
+                    let start = format!("{stem}_");
+                    shown
+                        .range(start.clone()..)
+                        .take_while(|known| known.starts_with(&start))
+                        .min_by_key(|known| known.len())
+                        .cloned()
+                })?;
+                Some((name, relative))
+            })
+            .collect()
     }
 
     /// The vitals ids of `spawns` that no look shows, each with its number of spawns and the
@@ -1219,9 +1310,16 @@ pub struct PlayerContent {
     /// Where a pass of each level door lands ([`nw_world::door_frames`]); empty until the
     /// sim loads the door capitals.
     pub level_door_frames: nw_world::door_frames::DoorFrames,
+    /// Where the open world's sim keeps the day's region goals; `None` keeps them in memory.
+    pub region_goals_file: Option<std::path::PathBuf>,
+    /// The settings of the market merchant; `None`: this sim runs no market.
+    pub market_file: Option<std::path::PathBuf>,
     /// The war boards of the level's towns ([`nw_world::sign_boards`]); empty until the sim
     /// loads the level.
     pub war_boards: Vec<SignBoard>,
+    /// The id of the level's own arena game mode entity ([`arena_mode_capital`]); `None` on
+    /// every other level.
+    pub arena_mode: Option<u64>,
     /// The town project boards of the level's towns ([`nw_world::sign_boards`]); empty until the
     /// sim loads the level.
     pub town_boards: Vec<SignBoard>,
@@ -1285,7 +1383,14 @@ pub struct PlayerContent {
     pub seasons: nw_content::seasons::SeasonCatalog,
     /// The lowercase ids of the items that `javelin.disabled-item-classes` disables.
     pub disabled_items: HashSet<String>,
-    /// The artifact objective that equipping each artifact starts.
+    /// The `UiItemClass` of each housing item, by its lowercase id: `UI_Furniture` where its row
+    /// names none. These items are not in the master items ([`PlayerContent::is_of_ui_class`]).
+    pub housing_classes: HashMap<String, String>,
+    /// The charms a player gets in place of each artifact
+    /// ([`ItemRolls::artifact_charms`]).
+    pub artifact_charms: HashMap<String, Vec<String>>,
+    /// The artifact objective that equipping each artifact starts; none on a server whose
+    /// artifacts are charms.
     pub artifact_objectives: nw_content::artifacts::ArtifactObjectives,
     /// The loot limits and their resets; `None` applies no limit.
     pub loot_limits: Option<LootLimitRules>,
@@ -1336,6 +1441,8 @@ pub struct PlayerContent {
     pub passive_abilities: PassiveAbilities,
     /// When a player goes down to death's door first ([`nw_content::deaths_door`]).
     pub deaths_door: DeathsDoorRules,
+    /// How the level gap changes how far a mob sees a player ([`nw_content::sight_levels`]).
+    pub sight_levels: SightLevels,
     /// The mounts, their types, movement rows and dyes.
     pub mounts: MountRules,
     /// The landmarks, discoverable territories, spawn points and timings of travel.
@@ -1366,6 +1473,8 @@ pub struct PlayerContent {
     pub gather_rules: GatherRules,
     /// The cyclic states each gatherable shows.
     pub cyclic_gatherables: CyclicGatherables,
+    /// The level's cyclic objects: the capitals whose variant is a cyclic.
+    pub cyclic_objects: Vec<CyclicObject>,
     /// The gathering efficiency of each tool item.
     pub tools: ToolEfficiencies,
     /// What the salvage of each item gives.
@@ -1541,6 +1650,11 @@ fn detection_cell(at: Position, cell_m: f32) -> (i32, i32) {
 pub struct QuestObject {
     /// Its gatherable's `GatherableID`.
     pub gatherable: String,
+    /// The variant its capital names, where a quest counts that variant: one gatherable stands
+    /// for several objects of a quest then, each with its own step (Observed: the capitals of
+    /// gatherable `17_IQ_CorruptionTrail_01` are the variants `17_IQ_CorruptionTrail_01` to
+    /// `_12`, and `Quest_28002` waits for `_01` to `_06` one after the other).
+    pub variant: Option<String>,
     /// The game event of its gatherable.
     pub event: String,
     /// Its gatherable is a quest drop's source and its capital is damageable: a break gives the
@@ -1575,6 +1689,15 @@ pub struct QuestObject {
     /// ([`nw_content::interact_tags::damageable_quest_tags`]): a hit breaks it while an active
     /// task of the player names one, whether or not a task counts its game event.
     pub quest_tags: Vec<String>,
+}
+
+impl QuestObject {
+    /// The id a quest step may wait for this object by: its own variant's, else its
+    /// gatherable's.
+    #[must_use]
+    pub fn own_id(&self) -> &str {
+        self.variant.as_deref().unwrap_or(&self.gatherable)
+    }
 }
 
 /// The parts of a slice name (lower case) that mark an object with a damage receiver at its
@@ -1656,6 +1779,59 @@ pub(crate) fn level_interact_tags(tables: &Tables, level: &WorldFile) -> Interac
             .map(|capital| (capital.id.as_str(), capital.position)),
         level.spawned.iter().map(|slice| (slice.id, slice.position)),
     )
+}
+
+/// A level object that turns through states (a puzzle stone, a ritual, a cart).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CyclicObject {
+    /// The entity id of its capital.
+    pub capital: u64,
+    /// Where it stands, m.
+    pub position: [f32; 3],
+    /// Its `VariantID`, lower case: the key of the player's turns of it.
+    pub cyclic: String,
+    /// How many states it has.
+    pub states: u32,
+}
+
+/// The entity id of the arena game mode entity that `level` holds: its capital of a slice
+/// `gamemode_arena...` (`NW_Arena01`, `NW_Arena02` and `NW_Arena_3v3_04` hold one each).
+pub fn arena_mode_capital(level: &WorldFile) -> Option<u64> {
+    const SLICE_START: &str = "gamemode_arena";
+    level
+        .capitals
+        .iter()
+        .find(|capital| {
+            let slice = capital.slice_name.to_ascii_lowercase();
+            slice
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with(SLICE_START))
+        })
+        .and_then(|capital| capital_id(&capital.id))
+}
+
+/// The cyclic objects of `level`: its capitals whose variant is a cyclic of `cyclics`.
+fn level_cyclic_objects(level: &WorldFile, cyclics: &CyclicGatherables) -> Vec<CyclicObject> {
+    level
+        .capitals
+        .iter()
+        .filter_map(|capital| {
+            let cyclic = capital.variant_name.as_ref()?.to_lowercase();
+            let shown = cyclics.gatherables_of(&cyclic).first()?;
+            let states = cyclics
+                .of(nw_formats::objectstream::lowercase_crc32(shown))
+                .iter()
+                .find(|state| state.cyclic.eq_ignore_ascii_case(&cyclic))?
+                .states;
+            Some(CyclicObject {
+                capital: nw_world::capitals::capital_id(&capital.id)?,
+                position: capital.position,
+                cyclic,
+                states,
+            })
+        })
+        .collect()
 }
 
 /// The objects of `level` whose gathers are instanced, with their slices' values.
@@ -1860,10 +2036,18 @@ impl QuestObjects {
                     .get(&gatherable.id.to_lowercase())
                     .cloned()
                     .unwrap_or_default();
-                (drops || !tags.is_empty() || counted.contains(&event.to_lowercase())).then(|| {
+                // Counted by its event or by its own id (`17_IQ_CorruptionTrail_01`).
+                let variant = capital
+                    .and_then(|capital| capital.variant_name.clone())
+                    .filter(|variant| counted.contains(&variant.to_lowercase()));
+                let waited = variant.is_some()
+                    || counted.contains(&event.to_lowercase())
+                    || counted.contains(&gatherable.id.to_lowercase());
+                (drops || !tags.is_empty() || waited).then(|| {
                     let [x, y, z] = point.position;
                     QuestObject {
                         gatherable: gatherable.id.clone(),
+                        variant,
                         event,
                         drops,
                         position: Position { x, y, z },
@@ -2001,9 +2185,15 @@ impl PlayerContent {
             &level.capitals,
         )
         .with_spawned_ids(&level.spawned);
+        let mut loot = LootTables::from_tables(tables);
+        if gameplay.is_class_disabled("Dagger") {
+            loot = loot.without_added_daggers();
+        }
         let kits = StarterKits::from_tables(tables);
         let travel = TravelRules::of(tables, level, &gameplay, &kits);
         let charting = ChartRules::of(tables, level);
+        let item_rolls = ItemRolls::from_tables(tables);
+        let artifact_charms = item_rolls.artifact_charms();
         Self {
             kits,
             achievements: AchievementIndexes::from_tables(tables),
@@ -2061,7 +2251,7 @@ impl PlayerContent {
             ),
             recipes: Recipes::from_tables(tables),
             rewards: Rewards::from_tables(tables),
-            loot: LootTables::from_tables(tables),
+            loot,
             mob_loot: MobLoot::from_tables(tables),
             soul_trials: nw_content::soul_trials::SoulTrials::from_tables(tables),
             crates: CrateLoot::build(
@@ -2107,7 +2297,10 @@ impl PlayerContent {
             entrance_entities: Vec::new(),
             level_doors: nw_content::level_doors::LevelDoors::default(),
             level_door_frames: nw_world::door_frames::DoorFrames::default(),
+            region_goals_file: None,
+            market_file: None,
             war_boards: Vec::new(),
+            arena_mode: None,
             town_boards: Vec::new(),
             war_forts: nw_content::war_forts::WarForts::default(),
             invasion_forts: nw_content::invasion_forts::InvasionForts::default(),
@@ -2147,6 +2340,7 @@ impl PlayerContent {
             afflictions: nw_content::afflictions::AfflictionRules::of_tables(tables),
             meta_achievements: MetaAchievementRules::from_tables(tables),
             seasons: nw_content::seasons::SeasonCatalog::from_tables(tables),
+            housing_classes: housing_classes(tables),
             disabled_items: disabled_items(
                 tables
                     .master_item_definitions
@@ -2155,7 +2349,12 @@ impl PlayerContent {
                     .map(|row| (row.item_id.as_str(), row.item_class.as_deref())),
                 &gameplay,
             ),
-            artifact_objectives: nw_content::artifacts::ArtifactObjectives::from_tables(tables),
+            artifact_objectives: if artifact_charms.is_empty() {
+                nw_content::artifacts::ArtifactObjectives::from_tables(tables)
+            } else {
+                nw_content::artifacts::ArtifactObjectives::default()
+            },
+            artifact_charms,
             loot_limits: Some(LootLimitRules {
                 limits: LootLimits::from_tables(tables),
                 clock: resets,
@@ -2199,10 +2398,11 @@ impl PlayerContent {
                 .collect(),
             passive_abilities: PassiveAbilities::from_tables(tables),
             deaths_door: DeathsDoorRules::from_tables(tables),
+            sight_levels: SightLevels::from_tables(tables),
             mounts: MountRules::from_tables(tables),
             item_rules: ItemRules::from_tables(tables),
             status_effects: StatusEffectRules::from_tables(tables),
-            item_rolls: ItemRolls::from_tables(tables),
+            item_rolls,
             skins: SkinCatalog::from_tables(tables),
             dyes: DyeCatalog::from_tables(tables),
             drop_rolls: DropRolls::from_tables(tables),
@@ -2226,6 +2426,7 @@ impl PlayerContent {
             starting_ranks: StartingRanks::from_tables(tables),
             elite_chests: EliteChests::from_tables(tables),
             gather_rules: GatherRules::from_tables(tables),
+            cyclic_objects: level_cyclic_objects(level, &cyclic_gatherables),
             cyclic_gatherables,
             tools: ToolEfficiencies::from_tables(tables),
             salvage: Salvage::from_tables(tables),
@@ -2279,10 +2480,29 @@ impl PlayerContent {
     /// Whether item `item_id` (any case) is of UI item class number `class` (the by-class item
     /// calls 3938, 2946, 2945; `nw_content::ui_item_class`).
     pub fn is_of_ui_class(&self, item_id: &str, class: u64) -> bool {
-        self.item_rolls.item(item_id).is_some_and(|row| {
-            nw_content::ui_item_class::is_of_ui_class(row.ui_item_class.as_deref(), class)
-        })
+        let housing = self
+            .housing_classes
+            .get(&item_id.to_lowercase())
+            .map(String::as_str);
+        let cell = housing.or_else(|| self.item_rolls.item(item_id)?.ui_item_class.as_deref());
+        nw_content::ui_item_class::is_of_ui_class(cell, class)
     }
+}
+
+/// The UI class of each housing item of `tables` ([`PlayerContent::housing_classes`]). Live
+/// 2026-12-25: a lamp stayed in the bag at "move all" of the furniture section.
+fn housing_classes(tables: &Tables) -> HashMap<String, String> {
+    nw_content::starter::housing_item_rows(tables)
+        .filter_map(|row| {
+            let class = row
+                .ui_item_class
+                .as_deref()
+                .map(str::trim)
+                .filter(|class| !class.is_empty())
+                .unwrap_or("UI_Furniture");
+            Some((row.house_item_id.as_ref()?.to_lowercase(), class.to_owned()))
+        })
+        .collect()
 }
 
 /// The lowercase ids of the master `items` (`ItemID`, `ItemClass`) whose class list holds a
@@ -2853,6 +3073,33 @@ mod tests {
             Some(EquipLoad::Fast)
         );
         assert_eq!(PlayerContent::default().equip_load(worn), None);
+    }
+
+    #[test]
+    fn a_housing_item_is_of_its_ui_class_and_furniture_without_one() {
+        const UI_FURNITURE: u64 = 84;
+        let row = |id: &str, class: Option<&str>| {
+            serde_json::from_value(serde_json::json!({
+                "house_item_id": id,
+                "ui_item_class": class,
+            }))
+            .expect("row")
+        };
+        let tables = Tables {
+            variation_data: vec![nw_content::table::Table {
+                source_path: String::new(),
+                unique_id: "HouseItems".to_owned(),
+                rows: vec![row("Lamp", None), row("Dye", Some("UI_Dye"))],
+            }],
+            ..Tables::default()
+        };
+        let content = PlayerContent {
+            housing_classes: housing_classes(&tables),
+            ..PlayerContent::default()
+        };
+        assert!(content.is_of_ui_class("lamp", UI_FURNITURE));
+        assert!(!content.is_of_ui_class("Dye", UI_FURNITURE));
+        assert!(!content.is_of_ui_class("Sword", UI_FURNITURE));
     }
 
     #[test]

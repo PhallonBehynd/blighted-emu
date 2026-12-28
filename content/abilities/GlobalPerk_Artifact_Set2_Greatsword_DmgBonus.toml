@@ -1,0 +1,5 @@
+schema = 1
+kind = "ability"
+action = "override"
+id = "GlobalPerk_Artifact_Set2_Greatsword_DmgBonus"
+is_stackable_ability = false

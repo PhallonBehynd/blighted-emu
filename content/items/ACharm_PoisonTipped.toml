@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_PoisonTipped"
+base = "PerkCharm_DmgAbility"
+notes = "@place-of:WingTalonLostT1"
+name = "@AC_PoisonTipped"
+description = "@AD_PoisonTipped"
+icon_path = "lyshineui/images/icons/items/weapon/1hshielddt4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/1hshielddt4.png"
+weight = 0.0

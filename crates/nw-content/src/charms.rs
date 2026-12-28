@@ -20,15 +20,29 @@ pub const SOCKET_OFFENSE: &str = "Offense";
 pub const SOCKET_DEFENSE: &str = "Defense";
 /// The socket type of a skill charm.
 pub const SOCKET_SKILL: &str = "Skill";
+/// The socket type of a runeglass gem: it goes into a gem socket (the client offers it there).
+pub const SOCKET_RUNEGLASS: &str = "Runeglass";
 /// The `PerkType` of a socketed gem perk.
 pub const GEM_PERK_TYPE: &str = "Gem";
 /// The empty perk of each socket type (`ItemPerks_Gems`, `ItemPerks_2025`).
-const EMPTY_PERKS: [(&str, &str); 4] = [
+const EMPTY_PERKS: [(&str, &str); 5] = [
     (SOCKET_GEM, "PerkID_Gem_EmptyGemSlot"),
+    (SOCKET_RUNEGLASS, "PerkID_Gem_EmptyGemSlot"),
     (SOCKET_OFFENSE, "PerkID_Charm_EmptyOffense"),
     (SOCKET_DEFENSE, "PerkID_Charm_EmptyDefense"),
     (SOCKET_SKILL, "PerkID_Charm_EmptySkillPerk"),
 ];
+
+/// Whether an item may hold `perk_id` (any case) more than once: the empty charm sockets. Their
+/// rows have no exclusive label, the empty gem socket has one (`EmptyGem`), and season 10 gear
+/// has up to four charm sockets of three types (Inferred: two of one type happen; player report
+/// 2026-12-28, every cache weapon had one of each).
+pub fn repeats(perk_id: &str) -> bool {
+    EMPTY_PERKS
+        .iter()
+        .filter(|(socket, _)| !is_gem_socket(socket))
+        .any(|(_, empty)| empty.eq_ignore_ascii_case(perk_id))
+}
 
 /// The empty perk a gem or charm of socket type `socket` (any case) fills; `None` for another
 /// type.
@@ -37,6 +51,13 @@ pub fn empty_perk(socket: &str) -> Option<&'static str> {
         .iter()
         .find(|(known, _)| known.eq_ignore_ascii_case(socket.trim()))
         .map(|(_, perk)| *perk)
+}
+
+/// Whether socket type `socket` (any case) is a gem's: a cut gem or a runeglass gem.
+pub fn is_gem_socket(socket: &str) -> bool {
+    [SOCKET_GEM, SOCKET_RUNEGLASS]
+        .iter()
+        .any(|gem| gem.eq_ignore_ascii_case(socket.trim()))
 }
 
 /// Whether `perk_id` (any case) is the empty perk of a socket.
@@ -89,6 +110,9 @@ mod tests {
         assert_eq!(empty_perk("Offense"), Some("PerkID_Charm_EmptyOffense"));
         assert_eq!(empty_perk("Defense"), Some("PerkID_Charm_EmptyDefense"));
         assert_eq!(empty_perk("Skill"), Some("PerkID_Charm_EmptySkillPerk"));
+        assert_eq!(empty_perk("Runeglass"), Some("PerkID_Gem_EmptyGemSlot"));
+        assert!(is_gem_socket("runeglass") && is_gem_socket("Gem"));
+        assert!(!is_gem_socket("Offense"));
         assert_eq!(empty_perk("Rune"), None);
         assert!(is_empty_perk("perkid_charm_emptyoffense"));
         assert!(!is_empty_perk("PerkID_Gem_GambitGem4"));

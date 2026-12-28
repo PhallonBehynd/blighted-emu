@@ -45,6 +45,9 @@ use nw_world::spawner_slices::SpawnerSlice;
 use crate::collision::{PakIndex, detector_volume};
 use crate::roads::without_azcs;
 
+/// The name of the entity a detection volume takes its place from in the slices that have one.
+const DETECTION_SHAPE_ENTITY: &str = "DetectionVolumeShape";
+
 /// The pak folder of the catacombs gameplay tiles.
 const CATACOMB_TILE_FOLDER: &str = "slices/catacombs/gameplay/tiles/";
 /// The folder of the levels' data in the paks.
@@ -410,9 +413,18 @@ pub(crate) fn file_name(path: &str) -> &str {
 const NAMED_EVENT_GROUP_PREFIX: &str = "enc_worldevent_";
 const NAMED_EVENT_GROUP_SUFFIX: &str = "_spawngroup.dynamicslice";
 
+/// The open world objects that spawn a world event themselves: the ceremony hall of House Bathory
+/// opens and closes its doors with the event it spawns
+/// (`slices/worldevents/dunwood/bathory/enc_worldevent_bathory_guardian.dynamicslice`), whose end
+/// fires `17_MSQ_UpyrBathory_GlobalSuccess`, the event `Quest_20003` waits for.
+const EVENT_HALLS: [&str; 1] = ["gimmick_bathory_ceremonyhall.dynamicslice"];
+
 /// Whether the slice at `path` is a spawn group of the open world.
 pub(crate) fn is_spawn_group(path: &str) -> bool {
     let file = file_name(path);
+    if EVENT_HALLS.contains(&file) {
+        return path.starts_with(SLICES_DIR);
+    }
     let named_event = file.starts_with(NAMED_EVENT_GROUP_PREFIX)
         && file.ends_with(NAMED_EVENT_GROUP_SUFFIX)
         && path
@@ -1248,6 +1260,14 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         let Some((root, manager)) = script.manager() else {
             return Ok(Encounter::default());
         };
+        #[allow(clippy::cast_possible_truncation, reason = "degrees")]
+        let yaw_deg = placed.yaw_degrees() as f32;
+        // The spawner places the slice's root: the root's own turn in the slice is undone, not
+        // added. Observed on the level collision: of the 23 encounters of the paks whose root
+        // is turned, this puts no spawn in a solid and more of them on a floor; with the turn
+        // added, 41 stood in solids (`enc_quest_yonasboss01`: 20 of 21 in the rock behind the
+        // cave's back wall; `dg_enc_reekwater_00_torso_boss` 33 m off).
+        let placed = placed.then(&script.placement_of(root.id).undone());
         // Stage index of each stage entity, in stream order.
         let stage_ids: Vec<u64> = script
             .entities
@@ -1354,11 +1374,25 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 end_actions: self.actions(&stage.end_actions)?,
             });
         }
-        #[allow(clippy::cast_possible_truncation, reason = "degrees")]
-        let yaw_deg = placed.yaw_degrees() as f32;
         let root_place = placed.then(&script.placement_of(root.id));
+        // The volume stands at the entity it names, else at the root.
+        let volume_at = root
+            .detection_at
+            .map(|id| match script.entity(id) {
+                Some(entity) => entity.id,
+                // Three of the eight tower fights (`worldevent_enc_tarottower_bossfight_10304`,
+                // `_10306` and `_20338`) name an entity their slice does not hold, beside the
+                // same named entity on the tower's top (Inferred: that one is meant).
+                None => script
+                    .entities
+                    .iter()
+                    .find(|entity| entity.name == DETECTION_SHAPE_ENTITY)
+                    .map_or(root.id, |entity| entity.id),
+            })
+            .unwrap_or(root.id);
+        let volume_place = placed.then(&script.placement_of(volume_at));
         let detector = root.detection_shape.as_ref().and_then(|(shape, offset)| {
-            let detector = detector_volume(shape, *offset, &affine_of(&root_place));
+            let detector = detector_volume(shape, *offset, &affine_of(&volume_place));
             if detector.is_none() {
                 self.report.unread_detectors += 1;
             }
@@ -4955,5 +4989,22 @@ mod tests {
             }
         );
         assert_eq!(encounter.targets[0].slices[0].path, GATHERABLE);
+        // The spawner places the root: the root's own turn and place in its slice count no more.
+        let mut turned = script;
+        turned.entities[0].world = Some(Transform::placed([4.0, 5.0, 0.0], QUARTER_TURN, 1.0));
+        let spawner = Transform::placed([100.0, 200.0, 30.0], QUARTER_TURN, 1.0);
+        let placed = builder
+            .encounter("Enc_Test_Siege", "", &turned, spawner)
+            .expect("encounter");
+        assert_eq!(placed.position.map(f32::round), [100.0, 200.0, 30.0]);
+        assert!((placed.yaw_deg - 90.0).abs() < 0.01, "{}", placed.yaw_deg);
     }
+
+    /// The quaternion of a quarter turn about z.
+    const QUARTER_TURN: [f32; 4] = [
+        0.0,
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ];
 }

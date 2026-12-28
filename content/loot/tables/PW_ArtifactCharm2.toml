@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_ArtifactCharm2"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "ACharm_NaturesBlessing", 2 = "ACharm_NegativeEnergy", 3 = "ACharm_OdosConfidence", 4 = "ACharm_OdosPunishment", 5 = "ACharm_Parallax", 6 = "ACharm_Pest", 7 = "ACharm_Plaguespreader", 8 = "ACharm_PoisonAffinity", 9 = "ACharm_PoisonTipped", 10 = "ACharm_PoisonedArrows", 11 = "ACharm_QuickenedCasting", 12 = "ACharm_Royal", 13 = "ACharm_ShrapnelShot", 14 = "ACharm_Speedy", 15 = "ACharm_WellRounded", 16 = "ACharm_AlchemistsWard", 17 = "ACharm_Altruism", 18 = "ACharm_CenterofAttention", 19 = "ACharm_ChromaticWard", 20 = "ACharm_DarkReinforced", 21 = "ACharm_Expeditious", 22 = "ACharm_HardHead", 23 = "ACharm_JaggedSpikes", 24 = "ACharm_LifeSupport", 25 = "ACharm_PhoenixVengeance", 26 = "ACharm_Quickdraw", 27 = "ACharm_RefreshingCleanse", 28 = "ACharm_ReinforcedKneecaps", 29 = "ACharm_Rejuvenation", 30 = "ACharm_ShieldWall" }

@@ -13,6 +13,7 @@ use nw_content::starter::{EquipSlot, KitItem, StarterKits};
 use nw_formats::mannequin::AmmoLoad;
 
 use crate::config::StartTool;
+use crate::player_content::TUTORIAL_SWORD;
 use nw_messages::items::{SYNC_CONVERTED, SYNC_CRAFT_USED, SYNC_MOVED, SYNC_UNEQUIPPED};
 use nw_messages::paperdoll::slot;
 use nw_messages::wire::RAW_ID_LEN;
@@ -392,6 +393,34 @@ impl Gear {
         Some(gear.told_now())
     }
 
+    /// The gear of a new character that goes to the open world with no tutorial before it: its
+    /// class's gear, which the bag on the tutorial's beach holds, is worn in place of the
+    /// tutorial's sword. The first weapon goes into main-hand option 1 and the second into
+    /// option 2. An item with no free slot goes into the bag. Local add-on.
+    pub(super) fn with_class_gear(mut self, class_gear: &[KitItem]) -> Self {
+        if !class_gear.is_empty() {
+            self.worn.retain(|(_, stack)| {
+                stack
+                    .as_ref()
+                    .is_none_or(|stack| stack.item_id != TUTORIAL_SWORD)
+            });
+        }
+        for item in class_gear {
+            let free = |slot_id: &u32| !self.worn.iter().any(|(worn, _)| worn == slot_id);
+            let slot_id = item.slot.and_then(|kind| {
+                let second = (kind == EquipSlot::MainHand).then_some(slot::MAIN_HAND_OPTION_2);
+                std::iter::once(first_slot(kind)).chain(second).find(free)
+            });
+            let stack = self.new_stack(item, 1);
+            if let Some(slot_id) = slot_id {
+                self.put_on(slot_id, stack);
+            } else if let Some(place) = self.bag.iter_mut().find(|place| place.is_none()) {
+                *place = Some(stack);
+            }
+        }
+        self.told_now()
+    }
+
     /// The gear with each of `tools` worn in its slot; an item `kits` does not know is left out.
     pub(super) fn with_tools(mut self, kits: &StarterKits, tools: &[StartTool]) -> Self {
         for tool in tools {
@@ -590,16 +619,14 @@ impl Gear {
         }
     }
 
-    /// Takes the worn entry at `index` off the list: a visible slot stays, emptied, in its place
-    /// (retail 2026-09-18); a hidden one leaves the list. Its weapon leaves the hand: the option
-    /// slot that was drawn, when it was.
+    /// Empties the worn entry at `index`; its slot stays in the list, in its place (retail
+    /// 2026-09-18, a visible slot; `Fishing` at 1782652225355, hidden slot 37). A client given a
+    /// shorter list keeps showing the item (live 2026-12-25: potions taken off quick slots 1 and 2
+    /// stayed in both and were in the bag too). Its weapon leaves the hand: the option slot that
+    /// was drawn, when it was.
     fn empty_worn(&mut self, index: usize) -> Option<u32> {
         let slot_id = self.worn[index].0;
-        if is_visible_slot(slot_id) {
-            self.worn[index].1 = None;
-        } else {
-            self.worn.remove(index);
-        }
+        self.worn[index].1 = None;
         let was_drawn = self.drawn == Some(slot_id);
         if was_drawn {
             self.drawn = None;
@@ -666,6 +693,18 @@ impl Gear {
         self.worn_stacks()
             .filter(move |(slot_id, _)| slots.contains(slot_id))
             .map(|(_, stack)| (stack.item_id.as_str(), stack.perks.as_slice()))
+    }
+
+    /// Puts `perks` in place of those of the weapon in the hand.
+    #[cfg(test)]
+    pub(super) fn wear_perks_in_test(&mut self, perks: Vec<String>) {
+        let held = self.held_option().expect("a weapon");
+        let (_, stack) = self
+            .worn
+            .iter_mut()
+            .find(|(slot_id, _)| *slot_id == held)
+            .expect("its slot");
+        stack.as_mut().expect("a weapon").perks = perks;
     }
 
     /// The perks of the worn items that apply, each with its item's gear score: those of every
@@ -1163,6 +1202,21 @@ impl Gear {
         }
     }
 
+    /// The client asked for something of the paperdoll slots `slots` that this gear does not hold
+    /// ([`EquipRefusal::NotWorn`]): it shows an item that is gone. The next change sends every
+    /// item again, with an empty record for each of `slots` that is empty. Live 2026-12-25
+    /// 05:48Z: quick slot 1 was empty here, the client still showed food in it, and a drag onto
+    /// it and two drags off it were refused with nothing said to the client.
+    pub(super) fn correct(&mut self, slots: &[u32]) {
+        for slot_id in slots {
+            if !self.worn.iter().any(|(worn, _)| worn == slot_id) {
+                self.worn.push((*slot_id, None));
+            }
+        }
+        self.sent = None;
+        self.changed = true;
+    }
+
     /// The states after a change, once; `None` without a change. A change of the items sends the
     /// children that changed, a list as its changed elements, at a new version
     /// ([`PlayerGear::changes`]; retail newchar 2026-09-18: each equip and take); a change of
@@ -1347,7 +1401,7 @@ impl Gear {
     }
 
     /// Removes every stack of `item_id`, worn or in the bag, at time `time_ns`; whether there
-    /// was one. A worn one leaves its visible slot emptied in its place, and its weapon leaves
+    /// was one. A worn one leaves its slot emptied in its place, and its weapon leaves
     /// the hand.
     pub(super) fn remove(&mut self, item_id: &str, time_ns: u64, why: ItemReason) -> bool {
         let held = self.held_count(item_id);
@@ -1746,6 +1800,41 @@ pub(crate) mod tests {
     /// player wears.
     pub(crate) fn starter_gear() -> Option<Gear> {
         Gear::starter(&kits(), CHARACTER, Some(BACKSTORY))
+    }
+
+    #[test]
+    fn without_a_tutorial_a_new_character_wears_its_class_weapons() {
+        let kits = kits();
+        let sword = kits.item(TUTORIAL_SWORD).expect("sword").clone();
+        let weapon = |id: &str| KitItem {
+            item_id: id.to_owned(),
+            ..sword.clone()
+        };
+        let worn = |gear: &Gear| -> Vec<(u32, String)> {
+            gear.worn_stacks()
+                .map(|(slot_id, stack)| (slot_id, stack.item_id.clone()))
+                .collect()
+        };
+        let before = worn(&starter_gear().expect("gear"));
+        assert!(before.iter().any(|(_, id)| id == TUTORIAL_SWORD));
+        let armor: Vec<_> = before
+            .iter()
+            .filter(|(_, id)| id != TUTORIAL_SWORD)
+            .cloned()
+            .collect();
+        let gear = starter_gear().expect("gear").with_class_gear(&[
+            weapon("Bow"),
+            weapon("Spear"),
+            weapon("Third"),
+        ]);
+        let mut expected = armor;
+        expected.push((slot::MAIN_HAND_OPTION_1, "Bow".to_owned()));
+        expected.push((slot::MAIN_HAND_OPTION_2, "Spear".to_owned()));
+        assert_eq!(worn(&gear), expected);
+        assert_eq!(gear.bag_count("Third"), 1, "no slot is left for it");
+        // A class with no gear of its own keeps the sword.
+        let kept = starter_gear().expect("gear").with_class_gear(&[]);
+        assert_eq!(worn(&kept), before);
     }
 
     /// Retail `20261008-115632-215` 274.195 to 278.095 s (stacks of 100): new potions fill the
@@ -3132,6 +3221,103 @@ pub(crate) mod tests {
         changes(change.bag.items.as_ref())
             .into_iter()
             .find_map(|(index, record)| (index == bag_slot).then_some(record))
+    }
+
+    #[test]
+    fn a_slot_the_client_shows_wrongly_is_sent_again_as_empty() {
+        let mut gear = starter_gear().expect("gear");
+        let _ = gear.first_states();
+        let quick = slot::QUICK_SLOTS[0];
+        assert_eq!(gear.take_change(), None);
+        assert_eq!(
+            gear.swap(
+                quick,
+                slot::QUICK_SLOTS[1],
+                [9; RAW_ID_LEN],
+                [0; RAW_ID_LEN]
+            ),
+            Err(EquipRefusal::NotWorn)
+        );
+        gear.correct(&[quick]);
+        assert!(
+            gear.worn
+                .iter()
+                .any(|(id, stack)| *id == quick && stack.is_none())
+        );
+        let owner = gear
+            .take_change()
+            .expect("told")
+            .paperdoll
+            .owner
+            .expect("owner");
+        let sent = format!("{:?}", owner.hidden_items);
+        assert!(
+            owner.hidden_items.is_some(),
+            "the hidden slots go out: {sent}"
+        );
+        assert_eq!(gear.take_change(), None, "once");
+    }
+
+    #[test]
+    fn potions_taken_off_a_quick_slot_leave_it_empty_on_the_client() {
+        use nw_messages::ItemRecord;
+        // Live 2026-12-25: potions dragged from quick slot 1 to the bag, to quick slot 2 and
+        // back to the bag stayed shown in both quick slots: the shorter list cleared nothing.
+        let kits = kits();
+        let mut gear = starter_gear().expect("gear");
+        assert!(gear.add(kits.item(POTION).expect("potion"), 14, ItemReason::GmGive));
+        let _ = gear.first_states();
+        let quantity = gear.bag_count(POTION);
+        assert!(quantity > 0, "the potions are in the bag");
+        for quick_slot in [slot::QUICK_SLOTS[0], slot::QUICK_SLOTS[1]] {
+            let bag_slot = gear
+                .bag
+                .iter()
+                .position(|stack| stack.as_ref().is_some_and(|stack| stack.item_id == POTION))
+                .expect("potions in the bag");
+            let instance = gear.bag[bag_slot].as_ref().expect("stack").item.instance;
+            let bag_slot = u32::try_from(bag_slot).expect("bag slot");
+            gear.equip(bag_slot, quick_slot, quantity, instance, none_disabled)
+                .expect("the potions go into the quick slot");
+            let _ = gear.take_change();
+            let slots = gear.worn.len();
+            let place = gear
+                .worn
+                .iter()
+                .filter(|(slot_id, _)| !is_visible_slot(*slot_id))
+                .position(|(slot_id, _)| *slot_id == quick_slot)
+                .expect("the quick slot is in the list");
+            gear.unequip(quick_slot, ANY_BAG_SLOT).expect("taken off");
+            assert_eq!(gear.worn_item(quick_slot), None);
+            assert_eq!(
+                gear.bag_count(POTION),
+                quantity,
+                "no potion is lost or doubled"
+            );
+            assert_eq!(gear.worn.len(), slots, "the slot keeps its place");
+            let owner = gear
+                .take_change()
+                .expect("change")
+                .paperdoll
+                .owner
+                .expect("owner");
+            let Some(ReplicatedList::Changes(items)) = &owner.hidden_items else {
+                panic!(
+                    "one changed element, no shorter list: {:?}",
+                    owner.hidden_items
+                );
+            };
+            assert_eq!(items.len(), 1);
+            assert_eq!(usize::try_from(items[0].index), Ok(place));
+            assert_eq!(
+                items[0].value,
+                ItemRecord {
+                    sync_reason: SYNC_UNEQUIPPED,
+                    ..ItemRecord::EMPTY_SLOT
+                }
+            );
+            assert_eq!(owner.hidden_slots, None, "the slots stay as they are");
+        }
     }
 
     #[test]

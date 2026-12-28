@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_HardHead"
+base = "PerkCharm_PvP_DodgeSuccess_Heal"
+notes = "@place-of:AppetizerT4"
+name = "@AC_HardHead"
+description = "@AD_HardHead"
+icon_path = "lyshineui/images/icons/items/weapon/1hhatchetbt5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/1hhatchetbt5.png"
+weight = 0.0

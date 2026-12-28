@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_Ambush"
+base = "PerkCharm_DmgIce"
+socket_type = "Offense"
+perk_bucket = "ACB_Ambush"

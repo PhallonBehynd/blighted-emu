@@ -632,6 +632,43 @@ mod tests {
         })
     }
 
+    /// Local add-on: the pits of the expeditions give `Dungeon_FallToDeath`, which takes the whole
+    /// health each half second.
+    #[test]
+    fn a_pit_of_an_expedition_kills_the_player_that_falls_in() {
+        let (mut world, entity) = invasion_world();
+        let content = Arc::make_mut(&mut world.content);
+        let mut row = crate::world::afflictions::tests::effect_row(CORRUPTION_EFFECT, -1.0);
+        row.health_modifier_percent = Some(-1.0);
+        row.tick_rate = Some(0.5);
+        content.status_effects =
+            nw_content::status_effects::StatusEffectRules::from_tables(&nw_content::Tables {
+                status_effect_data: vec![nw_content::table::Table {
+                    source_path: String::new(),
+                    unique_id: String::new(),
+                    rows: vec![row],
+                }],
+                ..nw_content::Tables::default()
+            });
+        // With death's door on, the player must not lie down in the pit: it is dead and may
+        // respawn.
+        content.deaths_door =
+            nw_content::deaths_door::DeathsDoorRules::new((120_000, 1_000), &[], Some(10));
+        let dead = |world: &SimWorld| {
+            let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+            vitals.health.is_dead() && !vitals.downed()
+        };
+        world.open_stage_areas(SETUP, |_| true);
+        assert!(!dead(&world));
+        for step in 1..40 {
+            let at = crate::world::tests::NOW + step * 33;
+            world
+                .tick(at, crate::world::tests::SERVER_TIME + step * 33)
+                .expect("tick");
+        }
+        assert!(dead(&world), "the pit kills within a second");
+    }
+
     #[test]
     fn a_stage_area_gives_its_effect_while_open_and_takes_it_back_when_it_closes() {
         let (mut world, entity) = invasion_world();

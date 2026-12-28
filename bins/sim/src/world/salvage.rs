@@ -14,9 +14,11 @@
 //! The client sends no count with 6188; each slot's whole stack goes (Inferred: the 13 retail
 //! slots held one item each).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
+use nw_content::loot::{LootContext, loot_level};
 use nw_content::perks::rarity;
 use nw_content::salvage::SalvageSource;
 use nw_messages::items::{SYNC_SALVAGE_GEAR, SYNC_SALVAGE_OPENED, SYNC_SALVAGED};
@@ -51,6 +53,8 @@ enum SalvageRefusal {
     NotSalvageable,
     /// The stack holds fewer than the call asks for.
     Quantity,
+    /// A container that holds nothing for this player: it stays closed.
+    Nothing,
 }
 
 /// An empty perk slot of an item.
@@ -67,6 +71,13 @@ fn rarity_taken(rarities: u8, rarity: u32) -> bool {
         .checked_shl(rarity)
         .is_some_and(|bit| u32::from(rarities) & bit != 0)
 }
+
+/// The item class of a box, cache or vial that is opened.
+const CONTAINER_CLASS: &str = "LootContainer";
+/// The most containers of one stack opened at once; the others stay closed.
+const CONTAINERS_AT_ONCE: u32 = 500;
+/// The free places kept for what the next container may hold (a charm box: ten stacks).
+const ROOM_FOR_ONE_MORE: usize = 12;
 
 impl SimWorld {
     /// Player `number` (`entity`) salvages the bag items of `targets` at `now_ms`, one after
@@ -131,6 +142,32 @@ impl SimWorld {
         self.salvage(entity, number, &targets, now_ms);
     }
 
+    /// Whether the bag of player `entity` takes everything `gained` so far, together with `new`,
+    /// and what one more container may hold.
+    fn bag_takes(
+        &self,
+        entity: Entity,
+        gained: &mut BTreeMap<String, u32>,
+        new: &[(String, u32)],
+    ) -> bool {
+        for (item, quantity) in new {
+            let total = gained.entry(item.clone()).or_default();
+            *total = total.saturating_add(*quantity);
+        }
+        let kits = &self.content.kits;
+        let mut entries: Vec<_> = gained
+            .iter()
+            .filter_map(|(item, quantity)| Some((kits.item(item)?, *quantity, false)))
+            .collect();
+        if let Some((item, _, _)) = entries.first().copied() {
+            entries.extend([(item, 1, true); ROOM_FOR_ONE_MORE]);
+        }
+        self.world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref())
+            .is_some_and(|gear| gear.has_room_for(&entries))
+    }
+
     /// Salvages the bag item of `target`: it leaves the bag, its items go into the bag (less
     /// what the loot limits hold back), its game event's coins into the wallet, and its achievement
     /// (a schematic's recipe unlock) is set.
@@ -171,11 +208,7 @@ impl SimWorld {
             if content.salvage.of(&item_id).is_none() {
                 return Err(SalvageRefusal::NotSalvageable);
             }
-            if !gear.take_from_slot_as(
-                target.bag_slot,
-                (quantity, SYNC_SALVAGED),
-                ItemReason::Salvage,
-            ) {
+            if quantity == 0 || quantity > item.quantity {
                 return Err(SalvageRefusal::Quantity);
             }
             (item_id, (gear_score, own_rarity), quantity, gained_reason)
@@ -183,28 +216,84 @@ impl SimWorld {
         let Some(rule) = content.salvage.of(&item_id) else {
             return Err(SalvageRefusal::NotSalvageable);
         };
+        // Many containers at once (user 2026-12-26): only as many as the bag has room for, the
+        // others stay closed.
+        let container = content.item_rolls.item(&item_id).is_some_and(|row| {
+            row.classes
+                .iter()
+                .any(|class| class.eq_ignore_ascii_case(CONTAINER_CLASS))
+        });
+        let wanted = if container {
+            quantity.min(CONTAINERS_AT_ONCE)
+        } else {
+            quantity
+        };
         let mut items = Vec::new();
-        for _ in 0..quantity {
+        let mut hints = BTreeMap::new();
+        let (mut quantity, mut gained) = (0, BTreeMap::new());
+        while quantity < wanted {
+            quantity += 1;
+            let before = items.len();
             match &rule.source {
                 Some(SalvageSource::Table(table)) => {
                     let reached = self.reached_loot_limits(number);
                     let context = self.loot_context(number, None, &reached);
+                    let levels = rule.levels(gear_score, own_rarity);
                     let dice = &mut self.dice;
-                    let rolled = content.loot.roll_salvage(
-                        table,
-                        context,
-                        rule.levels(gear_score, own_rarity),
-                        &mut |below| dice.below(below),
-                    );
+                    let mut rolled =
+                        content
+                            .loot
+                            .roll_salvage(table, context, levels, &mut |below| dice.below(below));
+                    // Every piece of the soulmark gear caches asks for player level 65: at a
+                    // lower level 100 of them gave nothing and were gone (live 2026-12-26). Such
+                    // a container rolls for the level it is made for (`ContainerLevel`).
+                    if container && rolled.items.is_empty() && rule.container_level > 0 {
+                        let context = LootContext {
+                            player: Some(loot_level(rule.container_level)),
+                            ..context
+                        };
+                        rolled = content
+                            .loot
+                            .roll_salvage(table, context, levels, &mut |below| dice.below(below));
+                    }
+                    hints.extend(rolled.gear_scores.clone());
                     items.extend(self.limit_loot(number, rolled));
                 }
                 Some(SalvageSource::Recipe(_)) => items.extend(rule.returned()),
                 None => {}
             }
+            if container
+                && quantity < wanted
+                && !self.bag_takes(entity, &mut gained, &items[before..])
+            {
+                break;
+            }
+        }
+        let from_table = matches!(rule.source, Some(SalvageSource::Table(_)));
+        if container
+            && from_table
+            && items.is_empty()
+            && rule.event.is_none()
+            && rule.achievement.is_none()
+        {
+            tracing::warn!(player = number, item = %item_id, "a container held nothing: it stays closed");
+            return Err(SalvageRefusal::Nothing);
+        }
+        let taken = self.world.get_mut::<Player>(entity).and_then(|mut player| {
+            let gear = player.gear.as_mut()?;
+            Some(gear.take_from_slot_as(
+                target.bag_slot,
+                (quantity, SYNC_SALVAGED),
+                ItemReason::Salvage,
+            ))
+        });
+        if taken != Some(true) {
+            return Err(SalvageRefusal::Quantity);
         }
         self.send_loot_limits(number, LimitsSent::Changed);
         tracing::debug!(player = number, item = %item_id, quantity, ?items, "salvaged");
-        self.give_loot_as(number, items, (gained_reason, ItemReason::Salvage), now_ms);
+        let reason = (gained_reason, ItemReason::Salvage);
+        self.give_loot_hinted(number, items, hints, reason, now_ms);
         if let Some(event) = &rule.event {
             self.grant_event(number, event, quantity, now_ms);
         }
@@ -265,6 +354,7 @@ mod tests {
                     achievement: None,
                     tier: Some(1),
                     rarity: None,
+                    container_level: None,
                 }],
                 [(RECIPE.to_owned(), vec![(INGOT.to_owned(), 5)])],
             ),
@@ -471,5 +561,243 @@ mod tests {
         assert!(!rarity_taken(0x1f, 5));
         assert!(rarity_taken(0b100, 2) && !rarity_taken(0b100, 1));
         assert!(!rarity_taken(0xff, 40));
+    }
+
+    /// The gear caches of the Reekwater soulmark shop keep their promise "740 Gear Score, Legendary"
+    /// (user 2026-12-26: 500 to 598 and epic), the dagger cache its 750.
+    #[test]
+    fn the_soulmark_gear_caches_give_their_own_gear_score_and_legendary_gear() {
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let mut open = 0;
+        for (id, wanted) in [
+            ("ReekwaterRand4SlotCache", 740),
+            ("ReekwaterRandOverchargedCache", 740),
+            ("ReekwaterRandElementallychargedCache", 740),
+            ("ReekwaterRandFocusedCache", 740),
+            ("ReekwaterRandTenacityCache", 740),
+            ("ReekwaterRandSecondWindCache", 740),
+            ("ReekwaterRandEnrageCache", 740),
+            ("ReekwaterRandDaggerCache", 750),
+        ] {
+            let (mut world, entity) = admitted(content(), AchievementRules::default());
+            let content = Arc::make_mut(&mut world.content);
+            content.kits = nw_content::starter::StarterKits::from_tables(tables);
+            content.loot = nw_content::loot::LootTables::from_tables(tables);
+            content.salvage = Salvage::from_tables(tables);
+            content.item_rolls = nw_content::item_rolls::ItemRolls::from_tables(tables);
+            // The player of the test is new: level 1, as the caches ask for 65.
+            content.player_loot_levels = nw_content::loot::PlayerLootLevels::from_tables(tables);
+            let item = content.kits.item(id).cloned().expect("cache");
+            let target = {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                let gear = player.gear.as_mut().expect("gear");
+                assert!(gear.add(&item, 40, ItemReason::GmGive));
+                SalvageTarget {
+                    bag_slot: slot_of(gear, id).expect("slot"),
+                    instance: None,
+                    quantity: None,
+                }
+            };
+            world.salvage(entity, PLAYER, &[target], NOW);
+            let player = world.world.get::<Player>(entity).expect("player");
+            let gear = player.gear.as_ref().expect("gear");
+            let mut pieces = 0;
+            for slot in 0..500 {
+                let Some((name, held)) = gear.bag_item(slot) else {
+                    continue;
+                };
+                if held.max_durability == 0 || name == CHEST {
+                    continue;
+                }
+                let perks = own_perks(&held.perks);
+                println!("{id}: {name} {} with {perks} perks", held.gear_score);
+                assert_eq!(held.gear_score, wanted, "{id}: {name}");
+                assert_eq!(rarity(perks), 4, "{id}: {name} is legendary: {perks} perks");
+                pieces += 1;
+            }
+            assert!(pieces > 0, "{id}: gear came out");
+            open += pieces;
+        }
+        println!("{open} pieces");
+    }
+
+    /// The boxes of the Reekwater shop (design files `ReekwaterRandPerkItem*`, `PW_*`): 500
+    /// soulmarks give ten perk charms or ten runeglass gems, 10,000 one artifact charm, to a player of any level, and in
+    /// the long run every one of them. Skipped without those design files.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_charm_boxes_give_ten_perk_charms_or_one_artifact_charm() {
+        const TOKEN: &str = "RW_PVEResource_Token";
+        const SHOP: &str = "Specialty_ReekwaterShop1";
+        // Box, price, the prefix of what is in it, how many a box, how many kinds, boxes opened
+        // (what the bag holds: the rest would lie at the player's feet), fair bounds.
+        let boxes = [
+            (
+                "ReekwaterRandPerkItemCache",
+                500,
+                "PerkCharm_",
+                10,
+                137,
+                2_000,
+                90..215,
+            ),
+            (
+                "PW_ArtifactCharmCache",
+                10_000,
+                "ACharm_",
+                1,
+                88,
+                5_000,
+                25..95,
+            ),
+            (
+                "PW_RuneglassCache",
+                500,
+                "Runeglass_Gem_",
+                10,
+                154,
+                2_000,
+                80..190,
+            ),
+        ];
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let recipes = nw_content::crafting::Recipes::from_tables(tables);
+        let charms = bundle
+            .tables
+            .master_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows);
+        if !charms.clone().any(|row| row.item_id.starts_with("ACharm_")) {
+            return;
+        }
+        for (id, price, prefix, each, kinds, opened, fair) in boxes {
+            let recipe = recipes.making(id).expect("in the shop");
+            let [ingredient] = recipe.ingredients.as_slice() else {
+                panic!("{id}: one price");
+            };
+            assert_eq!(ingredient.quantity, price, "{id}");
+            assert_eq!(recipes.item_for(ingredient).as_deref(), Some(TOKEN));
+            assert!(recipe.made_at(SHOP), "{id}");
+            let (mut world, entity) = admitted(content(), AchievementRules::default());
+            let content = Arc::make_mut(&mut world.content);
+            content.kits = nw_content::starter::StarterKits::from_tables(tables);
+            content.loot = nw_content::loot::LootTables::from_tables(tables);
+            content.salvage = Salvage::from_tables(tables);
+            content.item_rolls = nw_content::item_rolls::ItemRolls::from_tables(tables);
+            let item = content.kits.item(id).cloned().expect("box");
+            let target = {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                let gear = player.gear.as_mut().expect("gear");
+                assert!(gear.add(&item, opened, ItemReason::GmGive));
+                let bag_slot = slot_of(gear, id).expect("slot");
+                SalvageTarget {
+                    bag_slot,
+                    instance: None,
+                    quantity: None,
+                }
+            };
+            let held = |world: &SimWorld| {
+                let mut held: std::collections::BTreeMap<String, u32> = Default::default();
+                let player = world.world.get::<Player>(entity).expect("player");
+                for (_, item, _, _) in player.gear.as_ref().expect("gear").bag_stacks() {
+                    let count = player.gear.as_ref().expect("gear").bag_count(&item);
+                    held.insert(item, count);
+                }
+                held
+            };
+            let left = |world: &SimWorld| held(world).get(id).copied().unwrap_or_default();
+            let mut before = left(&world);
+            while before > 0 {
+                world.salvage(entity, PLAYER, &[target], NOW);
+                let now = left(&world);
+                assert_eq!(before - now, before.min(CONTAINERS_AT_ONCE), "{id}: a go");
+                before = now;
+            }
+            let held = held(&world);
+            assert_eq!(held.get(id), None, "opened");
+            let counts: Vec<u32> = held
+                .iter()
+                .filter(|(item, _)| item.starts_with(prefix))
+                .map(|(_, count)| *count)
+                .collect();
+            assert_eq!(
+                (counts.len(), counts.iter().sum::<u32>()),
+                (kinds, each * opened),
+                "{id}"
+            );
+            assert!(
+                counts.iter().all(|count| fair.contains(count)),
+                "{id}: {counts:?}"
+            );
+            let others = held
+                .keys()
+                .filter(|item| item.contains("Charm") && !item.starts_with(prefix));
+            assert_eq!(others.count(), 0, "{id}: nothing else");
+            println!("{opened} of {id} opened");
+        }
+    }
+
+    /// A stack of boxes opened with a nearly full bag: only as many as fit, nothing on the ground.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn boxes_opened_at_once_stop_at_a_full_bag() {
+        const BOX: &str = "ReekwaterRandPerkItemCache";
+        const HELD: u32 = 50;
+        const FREE: usize = 30;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let (mut world, entity) = admitted(content(), AchievementRules::default());
+        let content = Arc::make_mut(&mut world.content);
+        content.kits = nw_content::starter::StarterKits::from_tables(tables);
+        content.loot = nw_content::loot::LootTables::from_tables(tables);
+        content.salvage = Salvage::from_tables(tables);
+        content.item_rolls = nw_content::item_rolls::ItemRolls::from_tables(tables);
+        let kits = content.kits.clone();
+        let item = kits.item(BOX).expect("box");
+        let filler = kits.item("1hSkinningKnifeT1");
+        let filler = filler.expect("a knife");
+        let bag_slot = {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            assert!(gear.add(item, HELD, ItemReason::GmGive));
+            let many = vec![(filler, 1, true); FREE + 1];
+            while gear.has_room_for(&many) {
+                assert!(gear.add_with_values(
+                    &kits,
+                    filler,
+                    1,
+                    &nw_bus::ItemState::default(),
+                    (SYNC_SALVAGED, ItemReason::GmGive)
+                ));
+            }
+            slot_of(gear, BOX).expect("slot")
+        };
+        let target = SalvageTarget {
+            bag_slot,
+            instance: None,
+            quantity: Some(HELD),
+        };
+        world.salvage(entity, PLAYER, &[target], NOW);
+        let player = world.world.get::<Player>(entity).expect("player");
+        let gear = player.gear.as_ref().expect("gear");
+        let left = gear.bag_count(BOX);
+        assert!((1..HELD).contains(&left), "{left} stay closed");
+        let charms: u32 = gear
+            .bag_stacks()
+            .iter()
+            .filter(|(_, item, _, _)| item.starts_with("PerkCharm_"))
+            .filter_map(|(slot, _, _, _)| gear.bag_item(*slot))
+            .map(|(_, item)| item.quantity)
+            .sum();
+        assert_eq!(charms, 10 * (HELD - left), "none on the ground");
+        println!(
+            "{} of {HELD} boxes opened into {FREE} free places",
+            HELD - left
+        );
     }
 }

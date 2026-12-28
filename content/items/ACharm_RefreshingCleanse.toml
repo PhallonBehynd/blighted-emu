@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_RefreshingCleanse"
+base = "PerkCharm_LifestealHealing"
+notes = "@place-of:CoreFireT1"
+name = "@AC_RefreshingCleanse"
+description = "@AD_RefreshingCleanse"
+icon_path = "lyshineui/images/icons/items/consumable/foodminert4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodminert4.png"
+weight = 0.0

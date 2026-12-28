@@ -455,6 +455,9 @@ pub(crate) mod tests {
             "public",
             Dimension::ProductId,
             &[
+                // Our own, not retail's: a boss's health bar fades far away and hides behind
+                // walls (user report 2026-12-26, Simon Grey's bar 75 m before his room).
+                "UIFeatures/keep-boss-nameplate-on-screen",
                 "javelin/landing-screen-character-transfer",
                 "javelin/landing-screen-character-transfer-direct",
                 "javelin/red-button-disable-traffic-mitigation",
@@ -523,6 +526,13 @@ pub(crate) mod tests {
             &[
                 "javelin/disabled-item-classes",
                 "javelin/dynamic-datatable-config",
+                "javelin/enable-dungeon-group-restriction",
+                "javelin/enable-dyeing",
+                "javelin/enable-item-skinning",
+                "javelin/enable-post-cap-trade-skills",
+                "javelin/enable-skin-dyeing",
+                "javelin/enable-transmog",
+                "javelin/inventory-service-enabled",
                 "javelin/game-mode-matchmaking-service-enabled-modes",
                 "javelin/gamemode-activity-type-penalty-overrides",
                 "javelin/gamemode-dungeon-mutated-max-runs",
@@ -531,6 +541,8 @@ pub(crate) mod tests {
                 "javelin/gamemode-mutations/seedModifier",
                 "javelin/gamemode-scheduler/cadenceInSec",
                 "javelin/gamemode-scheduler/maxToSchedule",
+                // This server's own (the 10 free gear sets), not a retail key.
+                "javelin/gear-set-storage-max-num-free-loadouts",
                 "javelin/gear-set-storage-max-num-paid-loadouts",
                 "javelin/housing/house-level-reqs",
                 "javelin/leaderboard-season-end-datetime",

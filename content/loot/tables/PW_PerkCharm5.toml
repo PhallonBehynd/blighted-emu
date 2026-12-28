@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_PerkCharm5"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "PerkCharm_Greatsword_Combo", 2 = "PerkCharm_Greatsword_DefenseBreak", 3 = "PerkCharm_Greatsword_Counter", 4 = "PerkCharm_Greatsword_DrainAttack", 5 = "PerkCharm_Greatsword_Burst", 6 = "PerkCharm_Blunderbuss_NetShot", 7 = "PerkCharm_Blunderbuss_AzothShrapnelBlast", 8 = "PerkCharm_Blunderbuss_ClawShot", 9 = "PerkCharm_Blunderbuss_ScatterGrenade", 10 = "PerkCharm_Blunderbuss_MortarCharge", 11 = "PerkCharm_Blunderbuss_VortexShot", 12 = "PerkCharm_Flail_Slam", 13 = "PerkCharm_Flail_Blast", 14 = "PerkCharm_Flail_Burst", 15 = "PerkCharm_Flail_Charge", 16 = "PerkCharm_Flail_Trip", 17 = "PerkCharm_Flail_DefensiveStrike" }

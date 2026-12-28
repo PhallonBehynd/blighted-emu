@@ -124,7 +124,8 @@ pub struct ControlPoint {
     pub captured_ms: u64,
     /// The faction whose capture runs, 0 for none.
     pub capturing: u8,
-    /// When a fort's lock ends, Unix ms; 0 for none.
+    /// When the owner loses the point, Unix ms; 0 for none. Nobody may take it in the first
+    /// [`FORT_LOCK_MS`] after `captured_ms`; after them another faction may.
     pub locked_until_ms: u64,
 }
 

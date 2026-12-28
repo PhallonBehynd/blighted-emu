@@ -26,10 +26,7 @@
 
 use nw_sim_core::Intent;
 
-/// The least left stick tilt that moves and turns the client's body
-/// (`playeractions_nav.actionlist`, condition `AnyNavInput`:
-/// `IfAnalogInput AnalogInput="LeftAnalog" MinInputMagnitude="0.10"`).
-pub(super) const NAV_STICK_MIN_TILT: f32 = 0.10;
+use crate::camera::NAV_STICK_MIN_TILT;
 
 /// Where a player faces, as other players see it. A game pad player's script runner reads the
 /// body's own yaw instead ([`super::cage::runner_facing_yaw`]).

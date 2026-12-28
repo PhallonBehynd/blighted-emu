@@ -20,6 +20,8 @@ pub struct StoreReport {
     pub mounts: usize,
     /// The token packs the store sells.
     pub tokens: usize,
+    /// The emotes the store sells.
+    pub emotes: usize,
     /// The entitlements every account holds.
     pub held_by_all: usize,
 }
@@ -45,6 +47,7 @@ pub fn write_store_table(layout: &ContentLayout) -> Result<StoreReport, ToolErro
         path,
         mounts: table.mounts.len(),
         tokens: table.tokens.len(),
+        emotes: table.emotes.len(),
         held_by_all: table.held_by_all.len(),
     })
 }

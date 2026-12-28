@@ -23,6 +23,11 @@
 //! countdown stops it (`pvpFlagPendingEndTime` 0): the captured run toggled in a sanctuary only.
 //! A handoff to another sim carries what is left of a countdown; the next sim runs the rest.
 //!
+//! A PvP faction mission (Observed: client text `owg_pvp_acceptmission_prompt`, "Taking a PvP
+//! mission will flag you for PvP. You cannot toggle off your PvP Flag during this mission. To
+//! toggle it off, you must abandon the mission first"): a take makes the flag pending, and a
+//! toggle off is refused while such a mission runs.
+//!
 //! The free-for-all flag ([`FfaWatch`]; Observed in `FFA_ExitFFAAndCleanse`,
 //! `FFA_KillPlayerAndLoot` and `FFA_LightningStrikeDeath`, the bodies are in
 //! [`nw_messages::faction_state`]): a player whose body is in a free-for-all area
@@ -83,6 +88,14 @@ pub(super) const PVP_FLAG_DELAY_MS: u64 = 30_000;
 /// p90 8.6); every fast travel to a shrine arrives with it on. The edge between the two medians
 /// is Inferred (the samples lag the crossing by up to 300 ms).
 const SHRINE_SANCTUARY_REACH_M: f32 = 6.5;
+
+/// Whether `at` is in the sanctuary of a spirit shrine.
+pub(super) fn on_a_shrine(
+    travel: &crate::travel_rules::TravelRules,
+    at: nw_sim_core::Position,
+) -> bool {
+    travel.landmark_within(SHRINE_LANDMARK_TYPE, at.x, at.y, SHRINE_SANCTUARY_REACH_M)
+}
 
 /// The free-for-all flag goes on this long after the player came into a free-for-all area.
 /// Observed: 30.0 s in `FFA_ExitFFAAndCleanse` (77.307 s to 107.267 s) and in
@@ -249,6 +262,12 @@ impl PvpFlagWait {
     pub(super) fn in_sanctuary(&self) -> bool {
         self.in_sanctuary == Some(true)
     }
+
+    /// Puts the player in a sanctuary or out of it (a test).
+    #[cfg(test)]
+    pub(super) fn set_in_sanctuary(&mut self, inside: bool) {
+        self.in_sanctuary = Some(inside);
+    }
 }
 use crate::objectives::Event;
 
@@ -313,8 +332,55 @@ impl SimWorld {
         self.drop_cursed_bag(entity, dropped, now_ms);
     }
 
-    /// 2525: player `entity` toggles its PvP flag at sim ms `now_ms`.
+    /// The running PvP faction mission of player `number`, if it has one.
+    fn pvp_mission_of(&self, number: u64) -> Option<&str> {
+        self.quests_of_player(number)
+            .iter()
+            .filter(|quest| !quest.run.finished())
+            .map(|quest| quest.def.id.as_str())
+            .find(|id| {
+                self.content
+                    .quests
+                    .mission(id)
+                    .is_some_and(|mission| mission.pvp)
+            })
+    }
+
+    /// Player `entity` took a faction mission at `now_ms`: a PvP mission flags it, unless its
+    /// flag is on or pending already.
+    pub(super) fn flag_for_mission(&mut self, entity: Entity, now_ms: u64) {
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return;
+        };
+        let number = player.number;
+        if player.pvp_flagged || player.pvp_wait.pending || self.pvp_mission_of(number).is_none() {
+            return;
+        }
+        tracing::info!(player = number, "a PvP mission turns the PvP flag on");
+        self.switch_pvp_flag(entity, now_ms);
+    }
+
+    /// 2525: player `entity` toggles its PvP flag at sim ms `now_ms`. A toggle off is refused
+    /// while a PvP mission runs.
     pub(super) fn toggle_pvp_flag(&mut self, entity: Entity, now_ms: u64) {
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return;
+        };
+        let (number, on) = (player.number, player.pvp_flagged || player.pvp_wait.pending);
+        if on && let Some(mission) = self.pvp_mission_of(number) {
+            tracing::info!(
+                player = number,
+                mission,
+                "PvP flag stays on during a PvP mission"
+            );
+            return;
+        }
+        tracing::info!(player = number, on = !on, "PvP flag toggled");
+        self.switch_pvp_flag(entity, now_ms);
+    }
+
+    /// Switches the PvP flag of player `entity` at sim ms `now_ms`.
+    fn switch_pvp_flag(&mut self, entity: Entity, now_ms: u64) {
         let end_ns = unix_ns(self.server_ms.saturating_add(PVP_FLAG_DELAY_MS));
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
@@ -361,18 +427,17 @@ impl SimWorld {
         let settlements = &content.settlements;
         let travel = &content.travel;
         let ffa_areas = &content.ffa_areas;
+        let territories = &content.territory_map;
         let effects = &content.status_effects;
         let mut converted = Vec::new();
         let mut query = self.world.query::<(&mut Player, &Body, Option<&Vitals>)>();
         for (mut player, body, vitals) in query.iter_mut(&mut self.world) {
             let at = body.motion.position();
+            // The circle round the town's centre leaves the edges of a town out (player report,
+            // 2026-12-27: flagged at a smelter in town), so its outline counts too.
             let inside = settlements.nearest(at.x, at.y).is_some()
-                || travel.landmark_within(
-                    SHRINE_LANDMARK_TYPE,
-                    at.x,
-                    at.y,
-                    SHRINE_SANCTUARY_REACH_M,
-                );
+                || territories.in_town(at.x, at.y)
+                || on_a_shrine(travel, at);
             let mut change = FactionStateChange::default();
             let was = player.pvp_wait.in_sanctuary;
             if was != Some(inside) {
@@ -760,6 +825,40 @@ mod tests {
         assert!(!holds(&world), "off with the flag");
     }
 
+    /// Client text `owg_pvp_acceptmission_prompt`: a PvP mission flags its player, who cannot
+    /// take the flag off before the mission is gone.
+    #[test]
+    fn a_pvp_mission_turns_the_flag_on_and_keeps_it() {
+        use crate::player_content::MissionRow;
+        const MISSION: &str = "FM_06_PVP_Test_Covenant_quest";
+        let (mut world, entity) = world();
+        world.set_faction(entity, PLAYER, COVENANT, NOW);
+        world.tick_pvp_flags(NOW);
+        world.flag_for_mission(entity, NOW);
+        world.tick_pvp_flags(NOW + PVP_FLAG_DELAY_MS);
+        assert!(!flagged(&world, entity), "no mission, no flag");
+        let quests = std::mem::take(&mut Arc::make_mut(&mut world.content).quests);
+        Arc::make_mut(&mut world.content).quests = quests.with_missions([MissionRow {
+            id: MISSION.to_owned(),
+            objective: COVENANT_ONLY.to_owned(),
+            pvp: true,
+            ..MissionRow::default()
+        }]);
+        world
+            .accept_quest(PLAYER, MISSION, None, NOW)
+            .expect("accepted");
+        world.flag_for_mission(entity, NOW);
+        world.toggle_pvp_flag(entity, NOW);
+        world.flag_for_mission(entity, NOW);
+        world.tick_pvp_flags(NOW + PVP_FLAG_DELAY_MS);
+        assert!(flagged(&world, entity), "on after its countdown");
+        world.toggle_pvp_flag(entity, NOW);
+        assert!(flagged(&world, entity), "it stays on during the mission");
+        world.quests.remove(&PLAYER);
+        world.toggle_pvp_flag(entity, NOW);
+        assert!(!flagged(&world, entity), "off without the mission");
+    }
+
     #[test]
     fn a_spirit_shrine_is_a_sanctuary_within_its_reach() {
         /// The shrine landmark, far from every settlement (there is none in this world).
@@ -778,6 +877,13 @@ mod tests {
             None,
             nw_content::gameplay_config::TravelKeys::default(),
         );
+        let safe = |x: f32| {
+            on_a_shrine(
+                &world.content.travel,
+                nw_sim_core::Position { x, y: 0.0, z: 50.0 },
+            )
+        };
+        assert!(safe(SHRINE_X_M) && !safe(OUTSIDE_M));
         move_to(&mut world, entity, OUTSIDE_M);
         world.tick_pvp_flags(NOW);
         world.toggle_pvp_flag(entity, NOW);

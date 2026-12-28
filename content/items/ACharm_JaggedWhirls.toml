@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_JaggedWhirls"
+base = "PerkCharm_Hammer_Shockwave"
+notes = "@place-of:UmbralGeodeT1"
+name = "@AC_JaggedWhirls"
+description = "@AD_JaggedWhirls"
+icon_path = "lyshineui/images/icons/items/consumable/fooddexcont3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/fooddexcont3.png"
+weight = 0.0

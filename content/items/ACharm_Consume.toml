@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Consume"
+base = "PerkCharm_DmgStrike"
+notes = "@place-of:FirstAidSuppliesT2"
+name = "@AC_Consume"
+description = "@AD_Consume"
+icon_path = "lyshineui/images/icons/items/weapon/1hclubt4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/1hclubt4.png"
+weight = 0.0

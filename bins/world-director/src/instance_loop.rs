@@ -465,13 +465,23 @@ impl InstanceLoop {
     /// is dropped at once (Inferred: the closest retail end of a queue).
     pub fn queue_call(&mut self, call: QueueCall, sims: &SimRegistry) {
         let Some(settings) = self.settings.clone() else {
-            if let QueueCall::Join(join) = call {
+            if let QueueCall::Join(join) = &call {
+                let join = join.clone();
                 let news = QueueNews {
                     character: join.character,
                     game_mode: join.game_mode,
                     kind: QueueNewsKind::Dropped,
                 };
                 self.publish_news(join.sim, news);
+            }
+            if let QueueCall::Duel(call) = call {
+                let [character, opponent] = call.players;
+                let news = QueueNews {
+                    character,
+                    game_mode: call.game_mode,
+                    kind: QueueNewsKind::DuelNotOpened { opponent },
+                };
+                self.publish_news(call.sim, news);
             }
             return;
         };
@@ -487,6 +497,15 @@ impl InstanceLoop {
                 character,
                 match_id,
             } => self.matchmaker.accept(character, match_id),
+            QueueCall::Duel(call) => {
+                self.launches.wanted(&call.level, Instant::now());
+                self.matchmaker.duel(call, Uuid::new_v4())
+            }
+            QueueCall::DuelWon {
+                instance,
+                winner,
+                loser,
+            } => self.matchmaker.duel_won(instance, winner, loser),
         };
         metrics::gauge!(METRIC_QUEUED).set(self.matchmaker.queued() as f64);
         self.carry_out(outcomes, sims);
@@ -712,8 +731,8 @@ impl InstanceLoop {
 
     /// Until when something of `level` that found no free instance sim waits: the director
     /// starts the sims the level lacks at once, and it waits until `held_until` (or the launch
-    /// settings' start wait from now) while one of them starts; `None` when no sim of the level
-    /// starts or the wait is over.
+    /// settings' start wait from now) while one of them starts or waits for the start of another
+    /// level's sim; `None` when no sim of the level can start or the wait is over.
     fn start_wait_until(
         &mut self,
         level: &str,
@@ -725,11 +744,13 @@ impl InstanceLoop {
             .settings
             .as_ref()
             .and_then(|settings| settings.launch.clone())?;
+        self.launches.wanted(level, now);
         self.launch(&launch, sims);
         let until = held_until.or_else(|| now.checked_add(launch.start_wait))?;
         let starting = self
             .launches
-            .starting(level, |id| sims.level_of(id).is_some());
+            .starting(level, |id| sims.level_of(id).is_some())
+            || self.launches.has_place(&launch, level, now);
         (starting && now < until).then_some(until)
     }
 
@@ -794,6 +815,7 @@ impl InstanceLoop {
             self.instances.closed(closing.instance);
         }
         for instance in self.instances.take_ended() {
+            self.matchmaker.duel_ended(instance);
             self.publish_run_end(instance);
         }
         metrics::gauge!(METRIC_INSTANCES).set(self.instances.len() as f64);
@@ -870,6 +892,14 @@ impl InstanceLoop {
         };
         let free = |level: &str| u32::try_from(idle(level).len()).unwrap_or(u32::MAX);
         let live = |id: &BusId| sims.level_of(id).is_some();
+        // Who waits still asks: its level goes before the spare of a level whose group has its sim,
+        // and is not forgotten meanwhile. Local finding, lab 2026-12-23: two of four levels asked
+        // for at once waited behind the spares of the others until their groups gave up.
+        let requests = self.held.iter().map(|held| &held.request.message.level);
+        let matches = self.held_matches.iter().map(|held| &held.opening.level);
+        for level in requests.chain(matches) {
+            self.launches.wanted(level, now);
+        }
         for Launch { id, level } in self.launches.to_start(settings, free, live, now) {
             match start_sim(settings, &id, &level) {
                 Ok(child) => {

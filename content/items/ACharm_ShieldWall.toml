@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_ShieldWall"
+base = "PerkCharm_EnergizedPotencyInc"
+notes = "@place-of:BellowsT4"
+name = "@AC_ShieldWall"
+description = "@AD_ShieldWall"
+icon_path = "lyshineui/images/icons/items/resource/shard_rapier.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/shard_rapier.png"
+weight = 0.0

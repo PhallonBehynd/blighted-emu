@@ -305,7 +305,7 @@ pub struct StatusEffectRule {
     pub crc: u32,
     /// The wire key ([`StatusEffectRules::key`]).
     pub key: u16,
-    /// How long it lasts; `None`: until something removes it.
+    /// How long it lasts (0: it changes its values once); `None`: until something removes it.
     pub duration_ms: Option<u64>,
     /// `DurationMax`: the longest it may last after the mods.
     pub duration_max_ms: Option<u64>,
@@ -344,10 +344,20 @@ pub struct StatusEffectRule {
     /// while it holds the effect (`AI_Isabella_MinHealth_80` 0.8: "Sets Isabella's minimum
     /// health to 80%"); `None` for an effect without a floor.
     pub health_min_share: Option<f64>,
+    /// `HealthMin`: the health points the holder keeps while it holds the effect
+    /// (`Hatchet_Berserk_Immortal` 50); 0 for an effect without a floor.
+    pub health_min: u32,
     /// `HealthModifierDamageBased`: the share of the applying hit per change.
     pub hit_share: f64,
+    /// `HealthModifierBasePercent`: the share of the health of its holder's level, without its
+    /// Constitution, per change (`Hatchet_Ult_GainHP` 0.5: "50% of your base health").
+    pub base_health_share: f64,
     /// `Stamina`: stamina per change.
     pub stamina: f64,
+    /// `Mana`: mana points per change; of an effect without changes: once, as it comes.
+    pub mana: f64,
+    /// `ManaRate`: the share of the base mana regeneration it adds while held.
+    pub mana_rate: f64,
     /// The `DamageTypeData` `IntID` of its `DamageType`.
     pub damage_type: Option<u8>,
     /// `RemoveOnDeath`.
@@ -377,6 +387,12 @@ pub struct StatusEffectRule {
     pub absorption: Vec<(u8, f64)>,
     /// The `Dmg*` columns: (damage type `IntID`, share added to the holder's hits).
     pub damage_mods: Vec<(u8, f64)>,
+    /// `ABSVitalsCategory`: the share taken from the hits of the enemies of each family
+    /// (`PotionFamilyWardBeastT4`: `Beast=.10`).
+    pub family_absorption: Vec<(String, f64)>,
+    /// `DMGVitalsCategory`: the share added to the holder's hits on each family
+    /// (`CoatingAncientT4`: `Ancient=.13`).
+    pub family_damage: Vec<(String, f64)>,
     /// The `EFF_*` columns: (gathering tradeskill, gathering efficiency added).
     pub gather_efficiency: Vec<(String, f64)>,
     /// `ItemClassWeightMods`: (lowercase item class, share added to the weight its items have
@@ -422,6 +438,8 @@ pub struct StatusEffectRule {
     /// Ground's `Status_Ability_Lifestaff_SacredGround_Upgrade2` 0.5,
     /// `LifeStaff_IncreasedHealing_Passive` 0.1).
     pub non_consumable_heal_mod: f64,
+    /// `DmgPctToHealthHealMod`: added to the share of what the holder's life steal heals.
+    pub lifesteal_heal_mod: f64,
     /// `HealScalingValueMultiplier`: the share the holder adds to the heals it gives whose
     /// effect scales with the healer ([`Self::scales_with_healer`]): the attribute threshold
     /// effect `ATB_Foc_Bonus_250_1_Effect` 0.01 a stack, the weapon perk
@@ -605,7 +623,9 @@ impl StatusEffectRule {
         self.health != 0.0
             || self.health_share != 0.0
             || self.hit_share != 0.0
+            || self.base_health_share != 0.0
             || self.stamina != 0.0
+            || self.mana != 0.0
     }
 }
 
@@ -644,10 +664,18 @@ pub struct EffectSourceRow {
     pub health_share: Option<f64>,
     /// `HealthMinPercent`.
     pub health_min_share: Option<f64>,
+    /// `HealthMin`.
+    pub health_min: Option<i64>,
     /// `HealthModifierDamageBased`.
     pub hit_share: Option<f64>,
+    /// `HealthModifierBasePercent`.
+    pub base_health_share: Option<f64>,
     /// `Stamina`.
     pub stamina: Option<f64>,
+    /// `Mana`.
+    pub mana: Option<f64>,
+    /// `ManaRate`.
+    pub mana_rate: Option<f64>,
     /// `DamageType`.
     pub damage_type: Option<String>,
     /// `RemoveOnDeath` is set.
@@ -678,6 +706,10 @@ pub struct EffectSourceRow {
     pub absorption: Vec<(String, f64)>,
     /// The `Dmg*` columns: (damage type `TypeID`, value).
     pub damage_mods: Vec<(String, f64)>,
+    /// `ABSVitalsCategory`.
+    pub family_absorption: Option<String>,
+    /// `DMGVitalsCategory`.
+    pub family_damage: Option<String>,
     /// The `EFF_*` columns: (gathering tradeskill, value).
     pub gather_efficiency: Vec<(String, f64)>,
     /// `ItemClassWeightMods`.
@@ -708,6 +740,8 @@ pub struct EffectSourceRow {
     pub consumable_heal_mod: Option<f64>,
     /// `NonConsumableHealMod`.
     pub non_consumable_heal_mod: Option<f64>,
+    /// `DmgPctToHealthHealMod`: added to the share of what the holder's life steal heals.
+    pub lifesteal_heal_mod: Option<f64>,
     /// `HealScalingValueMultiplier`.
     pub outgoing_heal_mod: Option<f64>,
     /// `UseHealScalingValue` is set.
@@ -746,6 +780,27 @@ pub struct EffectSourceRow {
     pub add_on_stack_comparison: Option<String>,
     /// `OnStackStatusEffect`.
     pub on_stack: Option<String>,
+}
+
+/// The shares of a `Family=share` cell with commas between (`ABSVitalsCategory`,
+/// `DMGVitalsCategory`): (vitals category, share).
+pub fn family_shares(cell: Option<&str>) -> Vec<(String, f64)> {
+    cell.unwrap_or_default()
+        .split(',')
+        .filter_map(|part| {
+            let (family, share) = part.split_once('=')?;
+            let share: f64 = share.trim().parse().ok()?;
+            (share != 0.0).then(|| (family.trim().to_owned(), share))
+        })
+        .collect()
+}
+
+/// The sum of the shares of `list` for an enemy of vitals categories `families`.
+pub fn family_sum(list: &[(String, f64)], families: &[String]) -> f64 {
+    list.iter()
+        .filter(|(family, _)| families.iter().any(|own| own.eq_ignore_ascii_case(family)))
+        .map(|(_, share)| share)
+        .sum()
 }
 
 impl EffectSourceRow {
@@ -824,8 +879,12 @@ impl EffectSourceRow {
             health: row.health.map(|health| health as f64),
             health_share: row.health_modifier_percent,
             health_min_share: row.health_min_percent,
+            health_min: row.health_min,
             hit_share: row.health_modifier_damage_based,
+            base_health_share: row.health_modifier_base_percent,
             stamina: row.stamina,
+            mana: row.mana,
+            mana_rate: row.mana_rate,
             damage_type: row.damage_type.clone(),
             remove_on_death: set(row.remove_on_death),
             remove_on_respawn: set(row.remove_on_respawn),
@@ -841,6 +900,8 @@ impl EffectSourceRow {
             duration_mods: row.effect_duration_mods.clone(),
             absorption: by_type(absorption),
             damage_mods: by_type(damage),
+            family_absorption: row.abs_vitals_category.clone(),
+            family_damage: row.dmg_vitals_category.clone(),
             item_weight_mods: row.item_class_weight_mods.clone(),
             encumbrance: row.encumbrance,
             gather_efficiency: GATHER_EFFICIENCY_COLUMNS
@@ -898,6 +959,7 @@ impl EffectSourceRow {
             heal_mod: row.heal_mod,
             consumable_heal_mod: row.consumable_heal_mod,
             non_consumable_heal_mod: row.non_consumable_heal_mod,
+            lifesteal_heal_mod: row.dmg_pct_to_health_heal_mod,
             outgoing_heal_mod: row.heal_scaling_value_multiplier,
             scales_with_healer: row.use_heal_scaling_value.unwrap_or(false),
             physical_armor: row.physical_armor,
@@ -1113,6 +1175,13 @@ impl StatusEffectRules {
     }
 }
 
+/// The burn after the Phoenix's rescue (`PerkID_Artifact_Set2_Amulet1`): 10% of the max health per
+/// change, no heal helps, a kill ends it.
+const PHOENIX_BURN: &str = "Status_Perk_Artifact_Set2_AmuletDeath";
+/// Its time between two changes here, instead of the table's 0.5 s: 30 s to find a kill instead of
+/// 5 s (user 2026-12-27: "doesn't give me enough time before my second death").
+const PHOENIX_BURN_TICK_MS: u64 = 3_000;
+
 /// The rule of `row`, the effect of CRC-32 `crc` and wire key `key`.
 fn rule(
     row: &EffectSourceRow,
@@ -1133,9 +1202,20 @@ fn rule(
         id: row.status_id.clone(),
         crc,
         key,
-        duration_ms: positive_ms(row.base_duration_s),
+        // 0 is once, not without end (that is -1): all 107 rows with it are a hit, a heal or a
+        // cost (`Status_Perk_Artifact_Set2_LightChest_ManaLoss`: 10 mana), so they end with their
+        // first tick.
+        duration_ms: if row.base_duration_s == Some(0.0) {
+            Some(positive_ms(row.delay_s).unwrap_or(0))
+        } else {
+            positive_ms(row.base_duration_s)
+        },
         duration_max_ms: positive_ms(row.duration_max_s),
-        tick_ms: positive_ms(row.tick_s),
+        tick_ms: if row.status_id.eq_ignore_ascii_case(PHOENIX_BURN) {
+            Some(PHOENIX_BURN_TICK_MS)
+        } else {
+            positive_ms(row.tick_s)
+        },
         first_tick_ms: positive_ms(row.delay_s).unwrap_or(0),
         stack_max: row
             .stack_max
@@ -1152,8 +1232,15 @@ fn rule(
         health: row.health.unwrap_or(0.0),
         health_share: row.health_share.unwrap_or(0.0),
         health_min_share: row.health_min_share.filter(|share| *share > 0.0),
+        health_min: row
+            .health_min
+            .and_then(|health| u32::try_from(health).ok())
+            .unwrap_or(0),
         hit_share: row.hit_share.unwrap_or(0.0),
+        base_health_share: row.base_health_share.unwrap_or(0.0),
         stamina: row.stamina.unwrap_or(0.0),
+        mana: row.mana.unwrap_or(0.0),
+        mana_rate: row.mana_rate.unwrap_or(0.0),
         damage_type: row.damage_type.as_deref().and_then(type_of),
         remove_on_death: row.remove_on_death,
         remove_on_respawn: row.remove_on_respawn,
@@ -1172,6 +1259,8 @@ fn rule(
         duration_mods: mods(row.duration_mods.as_deref()),
         absorption: typed(&row.absorption),
         damage_mods: typed(&row.damage_mods),
+        family_absorption: family_shares(row.family_absorption.as_deref()),
+        family_damage: family_shares(row.family_damage.as_deref()),
         gather_efficiency: row.gather_efficiency.clone(),
         item_weight_mods: mods(row.item_weight_mods.as_deref()),
         // Encumbrance bonuses of a few thousand.
@@ -1188,6 +1277,7 @@ fn rule(
         heal_mod: row.heal_mod.unwrap_or(0.0),
         consumable_heal_mod: row.consumable_heal_mod.unwrap_or(0.0),
         non_consumable_heal_mod: row.non_consumable_heal_mod.unwrap_or(0.0),
+        lifesteal_heal_mod: row.lifesteal_heal_mod.unwrap_or(0.0),
         outgoing_heal_mod: row.outgoing_heal_mod.unwrap_or(0.0),
         scales_with_healer: row.scales_with_healer,
         physical_armor: row.physical_armor.unwrap_or(0.0),
@@ -1276,6 +1366,25 @@ mod tests {
             status_id: id.to_owned(),
             ..EffectSourceRow::default()
         }
+    }
+
+    /// The Phoenix's burn takes its ten shares of the health in 30 s instead of 5 s, and no other
+    /// effect's time changes.
+    #[test]
+    fn the_phoenix_burn_leaves_30_seconds() {
+        let burn = |id: &str| EffectSourceRow {
+            base_duration_s: Some(60.0),
+            tick_s: Some(0.5),
+            health_share: Some(-0.1),
+            ..row(id)
+        };
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![burn(PHOENIX_BURN), burn("Another_Burn")],
+            ..StatusEffectSource::default()
+        });
+        let tick = |id: &str| rules.by_id(id).expect("rule").tick_ms;
+        assert_eq!(tick(PHOENIX_BURN), Some(3_000));
+        assert_eq!(tick("Another_Burn"), Some(500));
     }
 
     fn source() -> StatusEffectSource {

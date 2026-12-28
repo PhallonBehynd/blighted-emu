@@ -1210,6 +1210,9 @@ pub struct QuestRun {
     /// A mission's take; `None` for a quest.
     #[serde(default)]
     pub mission: Option<MissionTake>,
+    /// Whether the player's quest list shows it; `None` in a run saved before this was kept.
+    #[serde(default)]
+    pub pinned: Option<bool>,
 }
 
 /// Where and when a player took a mission: what its journal record names (finding "mission
@@ -2532,6 +2535,7 @@ mod tests {
                             accepted_ns: 1_798_761_600_000_000_000,
                             territory: 300,
                         }),
+                        pinned: Some(true),
                     },
                 )],
                 done: vec!["01_SoleSurvivor2".to_owned(), "C10A_Q5R_Souls".to_owned()],

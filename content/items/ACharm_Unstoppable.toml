@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Unstoppable"
+base = "PerkCharm_RangeDefense_Elemental"
+notes = "@place-of:HingesT2"
+name = "@AC_Unstoppable"
+description = "@AD_Unstoppable"
+icon_path = "lyshineui/images/icons/items/consumable/foodconfoct4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodconfoct4.png"
+weight = 0.0

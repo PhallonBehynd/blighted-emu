@@ -25,8 +25,8 @@ use nw_messages::{
     BundlePayload, CardPlace, DAMAGE_RECEIVER_TYPE_INDEX, DEPLETED_GATHERABLE,
     DYNAMIC_SLICE_SUB_ID, DamageReceiverState, EffectMap, GATHERABLE_CONTROLLER_TYPE_INDEX,
     GDE_METADATA_COMPONENT, GatherableControllerState, GdeMetadataReplicatedState, InputPosition,
-    LOCAL_PLAYER_INTEREST, LookDir, LookTargetingState, MAX_BUNDLE_INDEXES, MemberState,
-    MessageError, MobStep, OwnMigration, PLAYER_SLICE_ASSET, POS3_LEN, PlayerStates,
+    LOCAL_PLAYER_INTEREST, LookTargetingState, MAX_BUNDLE_INDEXES, MemberState, MessageError,
+    MobStep, OwnMigration, PLAYER_SLICE_ASSET, POS3_LEN, PlayerStates,
     PositionInTheWorldReplicatedState, RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle,
     SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, STATUS_EFFECTS_TYPE_INDEX, ServerMessage,
     StatusEffectsState, StepPlace, TeleportStep, VitalsData, VitalsSlot0, VitalsState,
@@ -993,7 +993,7 @@ pub(super) struct OwnTick {
     pub(super) slayer: SlayerDue,
     /// The facing and look direction of the client's newest input, when they changed since the
     /// last own state (retail sends them back in the own state; lock-on note).
-    pub(super) view: Option<LookDir>,
+    pub(super) view: Option<nw_messages::OwnView>,
     /// The `distGround` and `waterDepth` bytes of the ground and water under the player, each
     /// when it changed since its client got it ([`nw_sim_core::Footing::change_since`]).
     pub(super) footing: (Option<u8>, Option<u8>),

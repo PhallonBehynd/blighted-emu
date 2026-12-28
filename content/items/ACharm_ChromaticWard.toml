@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_ChromaticWard"
+base = "PerkCharm_DoTPotencyRed_Haste"
+notes = "@place-of:WorkRationsT3"
+name = "@AC_ChromaticWard"
+description = "@AD_ChromaticWard"
+icon_path = "lyshineui/images/icons/items/resource/shard_sword.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/shard_sword.png"
+weight = 0.0

@@ -1355,6 +1355,60 @@ pub(crate) mod tests {
     /// B2c: the content table (`NW_CONTENT_DIR`) builds the T1 and T2 explosive launchers no
     /// capture shows from the T3 template with their own tier's vitals and cost (Inferred), and
     /// their slices give them a shell and its explosion: a T1 or T2 socket builds them.
+    /// Every state of the content's war forts, encounter objects and mob prefabs reads whole: the
+    /// lab showed walls without weapons while each table parsed (a turret state of zeros).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_member_of_the_content_s_war_and_object_tables_reads_whole() {
+        fn walk(value: &serde_json::Value, slice: &str, bad: &mut Vec<String>, read: &mut usize) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let slice = map.get("slice").or_else(|| map.get("asset"));
+                    let slice = slice.and_then(|text| text.as_str()).unwrap_or_default();
+                    for (key, value) in map {
+                        if key == "members" {
+                            for text in value.as_array().into_iter().flatten() {
+                                let bytes = hex::decode(text.as_str().unwrap_or_default());
+                                let bytes = bytes.unwrap_or_default();
+                                *read += 1;
+                                if !BundleMember::read_from(&bytes)
+                                    .is_ok_and(|(_, len)| len == bytes.len())
+                                {
+                                    bad.push(format!("{slice}: {text}"));
+                                }
+                            }
+                        } else {
+                            walk(value, slice, bad, read);
+                        }
+                    }
+                }
+                serde_json::Value::Array(list) => {
+                    for value in list {
+                        walk(value, slice, bad, read);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let layout = nw_content::layout::repo_layout();
+        let (mut bad, mut read) = (Vec::new(), 0);
+        for file in [
+            nw_content::layout::WAR_FORTS,
+            nw_content::layout::ENCOUNTER_OBJECTS,
+        ] {
+            let text = std::fs::read_to_string(layout.file(file)).expect("the table");
+            let table = serde_json::from_str(&text).expect("json");
+            walk(&table, "", &mut bad, &mut read);
+        }
+        assert!(read > 1_000, "{read}");
+        assert!(
+            bad.is_empty(),
+            "{} of {read}: {:?}",
+            bad.len(),
+            &bad[..bad.len().min(8)]
+        );
+    }
+
     #[test]
     fn the_inferred_t1_and_t2_explosive_launchers_are_buildable_and_fire_their_shells() {
         let forts = WarForts::load(&nw_content::layout::repo_layout()).expect("content table");

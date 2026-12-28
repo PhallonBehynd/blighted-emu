@@ -842,6 +842,24 @@ impl DungeonScripts {
             .find_map(|slice| slice.gatherable.as_deref())
     }
 
+    /// The game event of the success of the encounter that spawns slice `path`; `None` without
+    /// one.
+    pub fn success_event_of_start(&self, path: &str) -> Option<&str> {
+        self.game_modes
+            .values()
+            .flat_map(|script| &script.encounters)
+            .filter(|encounter| {
+                encounter
+                    .targets
+                    .iter()
+                    .flat_map(|target| &target.slices)
+                    .any(|slice| slice.path == path)
+            })
+            .filter_map(|encounter| encounter.rewards.as_ref())
+            .map(|rewards| rewards.global_event.as_str())
+            .find(|event| !event.is_empty())
+    }
+
     /// The variant that spawned slice `path` selects ([`TargetSlice::variant`]), in any game
     /// mode's script.
     pub fn slice_variant(&self, path: &str) -> Option<&SliceVariant> {

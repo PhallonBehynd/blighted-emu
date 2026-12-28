@@ -382,7 +382,8 @@ fn fetch_feed(
     client: &Client,
     cache: &NewsCache,
 ) -> Result<Option<Feed>, NewsError> {
-    let Some(news_url) = api.news_source(NEWS_TIMEOUT)? else {
+    let named = api.news_source(NEWS_TIMEOUT)?;
+    let Some(news_url) = named.or_else(|| crate::built_in::NEWS.map(str::to_owned)) else {
         return Ok(None);
     };
     let raw = fetch(client, checked_url(&news_url)?, MAX_FEED_BYTES)?;

@@ -643,6 +643,7 @@ impl Replica {
                     life,
                     max,
                     incapacitated: None,
+                    deaths: 0,
                 });
                 (change, seen.blocking != source.blocking, life_ms)
             }

@@ -1,0 +1,6 @@
+schema = 1
+kind = "ability"
+action = "override"
+id = "GlobalPerk_Artifact_Set1_Amulet2B"
+is_stackable_ability = true
+is_stackable_max = 2

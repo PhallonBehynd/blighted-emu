@@ -114,7 +114,7 @@ pub enum GameError {
 pub struct DirectLaunch {
     /// The Proton program.
     pub proton: PathBuf,
-    /// The game executable to run (for example the patched `BlightedNewWorld.exe`).
+    /// The game executable to run (for example the patched `PhallonWorld.exe`).
     pub exe: PathBuf,
     /// `STEAM_COMPAT_DATA_PATH`: the launcher's own Proton prefix folder.
     pub compat_data: PathBuf,
@@ -361,7 +361,7 @@ pub fn checked_direct_launch(launch: Option<DirectLaunch>) -> Result<DirectLaunc
 
 /// The patched client copy (`scripts/patch-client.py`). The Windows launcher starts only this,
 /// never the retail `NewWorld.exe`.
-pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
+pub const PATCHED_EXE_NAME: &str = "PhallonWorld.exe";
 
 /// A native Windows launch: the patched game executable started directly, with no `bwrap`, no
 /// Proton and no Easy Anti-Cheat. The private network view there is the launcher's loopback proxy
@@ -370,7 +370,7 @@ pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsLaunch {
-    /// The patched game executable to run (`...\Bin64\BlightedNewWorld.exe`).
+    /// The patched game executable to run (`...\Bin64\PhallonWorld.exe`).
     pub exe: PathBuf,
 }
 
@@ -384,7 +384,7 @@ pub fn checked_windows_launch(launch: Option<WindowsLaunch>) -> Result<WindowsLa
     Ok(launch)
 }
 
-/// `BlightedNewWorld.exe <arguments>` with the player's `environment` and the Steam context, so
+/// `PhallonWorld.exe <arguments>` with the player's `environment` and the Steam context, so
 /// the patched game runs directly without Steam's own launcher and without Easy Anti-Cheat. Steam
 /// must run with a user logged in, as on Linux.
 #[cfg(any(windows, test))]
@@ -598,13 +598,13 @@ mod tests {
     fn launch(compat_data: &str) -> DirectLaunch {
         DirectLaunch {
             proton: PathBuf::from("/opt/GE-Proton/proton"),
-            exe: PathBuf::from("/games/New World/Bin64/BlightedNewWorld.exe"),
+            exe: PathBuf::from("/games/New World/Bin64/PhallonWorld.exe"),
             compat_data: PathBuf::from(compat_data),
             client_install: PathBuf::from("/home/p/.local/share/Steam"),
         }
     }
 
-    const OWN_PREFIX: &str = "/games/blighted-prefix";
+    const OWN_PREFIX: &str = "/games/own-prefix";
 
     fn files() -> NetworkFiles {
         NetworkFiles {
@@ -637,7 +637,7 @@ mod tests {
             [
                 "/opt/GE-Proton/proton",
                 "run",
-                "/games/New World/Bin64/BlightedNewWorld.exe",
+                "/games/New World/Bin64/PhallonWorld.exe",
                 "-LoginChannelOverride",
                 KEY
             ]
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn the_windows_command_starts_the_exe_directly_with_steam_env() {
-        let launch = windows_launch("C:/games/New World/Bin64/BlightedNewWorld.exe");
+        let launch = windows_launch("C:/games/New World/Bin64/PhallonWorld.exe");
         let command = windows_command(
             &launch,
             &template(&["-LoginChannelOverride", KEY]),
@@ -721,9 +721,9 @@ mod tests {
     #[test]
     fn only_the_patched_exe_is_launched_on_windows() {
         assert_eq!(
-            checked_windows_launch(Some(windows_launch("D:/x/Bin64/BlightedNewWorld.exe")))
+            checked_windows_launch(Some(windows_launch("D:/x/Bin64/PhallonWorld.exe")))
                 .expect("patched exe"),
-            windows_launch("D:/x/Bin64/BlightedNewWorld.exe")
+            windows_launch("D:/x/Bin64/PhallonWorld.exe")
         );
         assert!(matches!(
             checked_windows_launch(Some(windows_launch("D:/x/Bin64/NewWorld.exe"))),
@@ -767,7 +767,7 @@ mod tests {
     fn appimage_paths_are_removed_from_lists() {
         let variables = pairs(&[
             ("APPDIR", "/tmp/.mount_Bl1"),
-            ("APPIMAGE", "/home/a/BlightedLauncher.AppImage"),
+            ("APPIMAGE", "/home/a/PhallonWorldLauncher.AppImage"),
             ("LD_LIBRARY_PATH", "/tmp/.mount_Bl1/usr/lib:/usr/lib"),
             ("GTK_PATH", "/tmp/.mount_Bl1/usr/lib/gtk-3.0"),
             ("XDG_DATA_DIRS", "/tmp/.mount_Bl1/usr/share:/usr/share"),

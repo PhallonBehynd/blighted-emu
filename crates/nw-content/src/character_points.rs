@@ -114,6 +114,23 @@ pub fn territory_experience_share(points: u16) -> f64 {
     FIRST_EXPERIENCE_POINT_SHARE * (1.0 - kept) / (1.0 - NEXT_EXPERIENCE_POINT_WORTH)
 }
 
+/// The territory standing bonus that lowers the station fees in its territory
+/// (`ProgressionPointData` `TerritoryBonusCategory` `StationTax`).
+pub const STATION_FEE_BONUS: &str = "TB_TaxStations";
+/// The share the first [`STATION_FEE_BONUS`] point takes off (Observed with
+/// [`station_fee_discount`]).
+const FIRST_FEE_POINT_SHARE: f64 = 0.05;
+
+/// The share of the station fees that `points` points of [`STATION_FEE_BONUS`] take off in
+/// their territory: 5 % for the first point and each later point 0.9 of the one before, as
+/// [`territory_experience_share`] falls. Observed for 2 points (live 2026-12-24, 16 fees the
+/// client showed: 0.095 off gives 200 to 181, 60 to 54, 50 to 45, 30 to 27, 20 to 18; two of the
+/// smaller odd halves differ by 1 coin); other counts are Inferred. No game table has it.
+pub fn station_fee_discount(points: u16) -> f64 {
+    let kept = NEXT_EXPERIENCE_POINT_WORTH.powi(i32::from(points));
+    FIRST_FEE_POINT_SHARE * (1.0 - kept) / (1.0 - NEXT_EXPERIENCE_POINT_WORTH)
+}
+
 /// The values one attribute may take: the `Level` rows of its `AttributeDefinition` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttributeRange {

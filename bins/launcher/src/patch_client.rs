@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Makes the patched client copy (`BlightedNewWorld.exe`) that the emulator
+//! Makes the patched client copy (`PhallonWorld.exe`) that the emulator
 //! needs, next to the official `NewWorld.exe`, with no external interpreter.
 //! The launcher runs this on Windows and on Linux before each play, so the
 //! copy is always current for the installed client.
 //!
 //! This is the Rust port of the exe-side patches of `scripts/patch-client.py`.
-//! It applies the same six changes, and a seventh (the AWS loopback proxy) on
+//! It applies the same seven changes, and an eighth (the AWS loopback proxy) on
 //! Windows only:
 //!
 //! 1. Certificate bypass. OpenSSL `SSL_CTX_set_verify`'s `verify_mode` write
@@ -24,7 +24,13 @@
 //! 6. Amazon account-link gates. The `javelin.enable-agid-account-linking`
 //!    bool default becomes 0, and the two cooldown defaults become
 //!    `0x7FFFFFFF` seconds, so the Lua gate stays closed as defense in depth.
-//! 7. AWS proxy (Windows only). The remote-config (S3), analytics (Kinesis),
+//! 7. Dagger skins. The check whether a skin fits the weapon in a slot asks for the
+//!    skin's weapon type; for dagger looks the answer is "none" and the check refuses.
+//!    "None" now counts as a dagger there. The server still checks every skin itself.
+//! 8. Weapon dye. The dye call writes six fixed slots, the last one the off hand (27).
+//!    Our dye screen puts 400 + slot behind the dyes' bag slots when a weapon (24, 25) is
+//!    dyed; the code now takes that number as the sixth slot and removes it from the list.
+//! 8. AWS proxy (Windows only). The remote-config (S3), analytics (Kinesis),
 //!    analytics-credentials (STS) and news (CMS) clients and the region pinger
 //!    are routed through the launcher's loopback proxy with `verifySSL` off.
 //!
@@ -58,10 +64,12 @@ pub const OFFICIAL_EXE_NAME: &str = "NewWorld.exe";
 /// The one-time backup of the official client.
 pub const BACKUP_EXE_NAME: &str = "NewWorld.exe.orig";
 /// The patched copy the launcher starts.
-pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
+pub const PATCHED_EXE_NAME: &str = "PhallonWorld.exe";
+/// The name an earlier version of this launcher gave the patched copy.
+const EARLIER_PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
 /// Marker next to the patched copy: it records the official and patched file
 /// facts at the last confirmed build, so an unchanged pair skips the rebuild.
-pub const PATCH_MARKER_NAME: &str = ".blighted.patched";
+pub const PATCH_MARKER_NAME: &str = ".phallon.patched-3";
 
 /// A CALL rel32 (opcode plus four offset bytes).
 const CALL_LEN: usize = 5;
@@ -167,6 +175,44 @@ const SHADOW_YES: u8 = 0x01;
 const SHADOW_NO: u8 = 0x00;
 
 /// The launcher's loopback proxy host. `aws_proxy.rs` holds the same port.
+/// The dye call (build 25810808: `0x1449A6C42`): the slot number 27 of the sixth entry.
+const DYE_SIXTH_SLOT: &str = "4c896d38c745401b0000004c897d48";
+/// Where the number is written in it, and how long that instruction is.
+const DYE_SLOT_WRITE: usize = 4;
+/// From that instruction to the check of the bag slots (`0x1449A6CAA`).
+const DYE_CHECK_DISTANCE: usize = 100;
+/// The check: a good bag slot jumps over 175 bytes that only make an error text.
+const DYE_BAG_SLOT_CHECK: &str = "0f86af0000008bd6488d8dc0000000e8";
+/// A jump from the write to the new code behind the check.
+const DYE_SLOT_JUMP: &str = "e9650000009090";
+/// The check always jumps, and the error text makes room for: the last bag slot, if it is
+/// 424 or 425, is taken off the list and gives the slot; else the slot is 27.
+const DYE_SLOT_CODE: &str = concat!(
+    "90e9af000000",                 // jmp (was jbe)
+    "488b8528090000488b5808483b18", // the list: its end, and is it empty?
+    "741a8b5bfc81eb90010000",       // the last number - 400
+    "83fb18740583fb197507",         // 24 or 25
+    "48834008fceb05",               // take it off the list
+    "bb1b000000",                   // else 27
+    "895d40e966ffffff",             // write the slot, back
+);
+
+/// The end of the skin check for weapons (build 25810808: `0x14411766E`), behind the call that
+/// gives the skin's weapon type: types 0x98 to 0x9A and 0x21 go by the item's gathering type.
+const SKIN_FITS_WEAPON: &str = concat!(
+    "488d8868ffffff4883f90276184883f82175c88b87b002000083c0d083f801400f96c7eb0b",
+    "83bfb00200001b400f94c7",
+);
+/// The same check in the same room, with type 0 (none) read as 0x96 (dagger) first.
+const SKIN_FITS_WEAPON_OR_DAGGER: &str = concat!(
+    "85c07502b096",               // test eax,eax; jne +2; mov al,0x96
+    "8d8868ffffff83f9027612",     // types 0x98 to 0x9A: the last comparison
+    "83f82175c5",                 // not 0x21: ask the item for this class
+    "8b87b002000024fe83f830eb07", // 0x21: gathering type 0x30 or 0x31
+    "83bfb00200001b",             // gathering type 0x1B
+    "400f94c79090",               // the answer
+);
+
 const AWS_PROXY_HOST: &[u8] = b"127.0.0.1";
 const AWS_PROXY_PORT: u32 = 47443;
 /// ClientConfiguration field offsets (constructor FUN_147467a40).
@@ -700,6 +746,39 @@ fn plan_typed_chat(data: &[u8]) -> Result<Edit, PatchError> {
     })
 }
 
+/// The dagger-skin edit: a skin without a weapon type fits a dagger.
+fn plan_dagger_skins(data: &[u8]) -> Result<Edit, PatchError> {
+    Ok(Edit {
+        name: "dagger skins".to_owned(),
+        offset: find_bytes(data, &hx(SKIN_FITS_WEAPON), "skin fits weapon")?,
+        bytes: hx(SKIN_FITS_WEAPON_OR_DAGGER),
+    })
+}
+
+/// The weapon-dye edits: the sixth slot of the dye call comes from the menu script.
+fn plan_weapon_dye(data: &[u8]) -> Result<Vec<Edit>, PatchError> {
+    let site = find_bytes(data, &hx(DYE_SIXTH_SLOT), "sixth dye slot")? + DYE_SLOT_WRITE;
+    let check = site + DYE_CHECK_DISTANCE;
+    let expected = hx(DYE_BAG_SLOT_CHECK);
+    if data.get(check..check + expected.len()) != Some(expected.as_slice()) {
+        return Err(PatchError::SignatureMissing(
+            "bag slot check of the dye call".to_owned(),
+        ));
+    }
+    Ok(vec![
+        Edit {
+            name: "weapon dye slot".to_owned(),
+            offset: site,
+            bytes: hx(DYE_SLOT_JUMP),
+        },
+        Edit {
+            name: "weapon dye code".to_owned(),
+            offset: check,
+            bytes: hx(DYE_SLOT_CODE),
+        },
+    ])
+}
+
 /// The Amazon account-link edit: the shadow-account check answers 0.
 fn plan_account_link(data: &[u8]) -> Result<Edit, PatchError> {
     let pattern = vec![
@@ -879,7 +958,9 @@ fn plan_patches(data: &[u8], aws_proxy: bool) -> Result<Vec<Edit>, PatchError> {
         plan_offline_ticket(data)?,
         plan_typed_chat(data)?,
         plan_account_link(data)?,
+        plan_dagger_skins(data)?,
     ];
+    edits.extend(plan_weapon_dye(data)?);
     edits.extend(plan_account_link_gates(data)?);
     if aws_proxy {
         edits.extend(plan_aws_proxy(data)?);
@@ -929,6 +1010,21 @@ pub enum PatchOutcome {
     SkippedByMarker,
     /// The patched copy was written (or rewritten) from the official exe.
     Built,
+}
+
+/// The path of the patched copy for the saved path `saved`: a path with the name of an earlier
+/// version gets today's name, and the file there is renamed, so it need not be built again. When
+/// the rename fails, [`ensure_patched`] builds the copy under the new name.
+pub fn todays_patched_path(saved: &str) -> String {
+    let Some(folder) = saved.strip_suffix(EARLIER_PATCHED_EXE_NAME) else {
+        return saved.to_owned();
+    };
+    let today = format!("{folder}{PATCHED_EXE_NAME}");
+    if !Path::new(&today).exists() {
+        // The file may be gone or not writable; the next play then builds the copy.
+        let _ = fs::rename(saved, &today);
+    }
+    today
 }
 
 /// Make sure the patched copy next to `patched` is current for its sibling
@@ -1210,6 +1306,8 @@ mod tests {
     const AGID_ENABLE_SITE: usize = 0x900;
     const AGID_SECS_SITE: usize = 0x940;
     const AGID_BUTTON_SITE: usize = 0x980;
+    const SKINS_OFFSET: usize = 0xA00;
+    const DYE_OFFSET: usize = 0xA40;
     const SLOT_OFFSET: usize = RDATA_RAW + 0x10;
     const CHAT_NAME_OFFSET: usize = 0xC40;
     const AGID_ENABLE_NAME_OFFSET: usize = 0xC80;
@@ -1331,6 +1429,7 @@ mod tests {
         shadow.push(SHADOW_YES);
         shadow.extend_from_slice(&hx(SHADOW_TAIL));
         put(&mut image, SHADOW_OFFSET, &shadow);
+        put(&mut image, SKINS_OFFSET, &hx(SKIN_FITS_WEAPON));
 
         put_creation(
             &mut image,
@@ -1390,6 +1489,12 @@ mod tests {
             put(&mut image, S3_VERIFY_OFFSET, &hx(S3_VERIFY_SSL_WRITE));
         }
 
+        put(&mut image, DYE_OFFSET, &hx(DYE_SIXTH_SLOT));
+        put(
+            &mut image,
+            DYE_OFFSET + DYE_SLOT_WRITE + DYE_CHECK_DISTANCE,
+            &hx(DYE_BAG_SLOT_CHECK),
+        );
         put(&mut image, HANDLER_OFFSET, &handler_bytes());
         put(&mut image, GET_TICKET_OFFSET, &get_ticket_bytes());
         image
@@ -1471,7 +1576,48 @@ mod tests {
     }
 
     #[test]
-    fn plans_the_six_base_patches() {
+    fn the_copy_of_an_earlier_version_gets_todays_name() {
+        let dir = tempfile::tempdir().expect("dir");
+        let earlier = dir.path().join(EARLIER_PATCHED_EXE_NAME);
+        fs::write(&earlier, "game").expect("copy");
+        let today = dir.path().join(PATCHED_EXE_NAME).display().to_string();
+        assert_eq!(todays_patched_path(&earlier.display().to_string()), today);
+        assert_eq!(fs::read_to_string(&today).expect("read"), "game");
+        assert!(!earlier.exists());
+        // The name also changes when the file is not there, and today's name stays.
+        assert_eq!(todays_patched_path(&earlier.display().to_string()), today);
+        assert_eq!(todays_patched_path(&today), today);
+        assert_eq!(todays_patched_path(""), "");
+    }
+
+    #[test]
+    fn the_weapon_dye_code_jumps_there_and_back() {
+        let image = fixture(false);
+        let patched = apply_edits(&image, &plan_patches(&image, false).expect("plan"));
+        let target = |at: usize| {
+            let next = i64::try_from(at + 5).expect("small");
+            usize::try_from(next + i64::from(read_i32(&patched, at + 1).expect("a jump")))
+                .expect("inside")
+        };
+        let write = DYE_OFFSET + DYE_SLOT_WRITE;
+        let check = write + DYE_CHECK_DISTANCE;
+        let code = hx(DYE_SLOT_CODE);
+        // There: behind the check's own jump. Back: behind the write, seven bytes long.
+        assert_eq!(target(write), check + 6);
+        assert_eq!(target(check + code.len() - 5), write + 7);
+        // The check goes where it went before, and the new code ends before that place.
+        let good =
+            6 + usize::try_from(read_u32(&image, check + 2).expect("a jump")).expect("small");
+        assert_eq!(target(check + 1), check + good);
+        assert!(code.len() <= good);
+
+        let mut other = image;
+        other[check] ^= 1;
+        assert!(plan_weapon_dye(&other).is_err());
+    }
+
+    #[test]
+    fn plans_the_seven_base_patches() {
         let image = fixture(false);
         let edits = plan_patches(&image, false).expect("plan");
         let patched = apply_edits(&image, &edits);
@@ -1505,6 +1651,10 @@ mod tests {
             &patched[button_default..button_default + 4],
             &COOLDOWN_FOREVER.to_le_bytes()
         );
+        // The dagger skins: the same length, so nothing behind it moves.
+        let skins = hx(SKIN_FITS_WEAPON_OR_DAGGER);
+        assert_eq!(skins.len(), hx(SKIN_FITS_WEAPON).len());
+        assert_eq!(&patched[SKINS_OFFSET..SKINS_OFFSET + skins.len()], skins);
         // The offline ticket code: it starts at the request and ends with a
         // call plus epilogue, and the request bytes are gone.
         let request = find_unique(&image, &get_ticket_pattern(), "req").expect("ticket");
@@ -1607,7 +1757,7 @@ mod tests {
 
     /// The real-client check, run by hand: `NW_CLIENT_BIN64=<Bin64> cargo test -p launcher
     /// -- --ignored real_client`. It needs the official build-25810808 `NewWorld.exe` and a
-    /// `BlightedNewWorld.exe` made by `scripts/patch-client.py` without `--aws-proxy` in that
+    /// `PhallonWorld.exe` made by `scripts/patch-client.py` without `--aws-proxy` in that
     /// folder, and checks that this port makes the same bytes.
     #[test]
     #[ignore = "needs the installed client; set NW_CLIENT_BIN64"]

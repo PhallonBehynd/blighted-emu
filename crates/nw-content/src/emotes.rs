@@ -66,10 +66,12 @@ impl EmoteTable {
                             .reward_type
                             .as_deref()
                             .is_some_and(|kind| kind.eq_ignore_ascii_case(EMOTE_REWARD))
-                        && row
-                            .reward_s
-                            .as_deref()
-                            .is_some_and(|reward| reward.eq_ignore_ascii_case(emote))
+                        && row.reward_s.as_deref().is_some_and(|reward| {
+                            // `Emote_A+Emote_B`: one entitlement of several emotes.
+                            reward
+                                .split('+')
+                                .any(|part| part.trim().eq_ignore_ascii_case(emote))
+                        })
                 })
                 .map(|row| row.unique_tag_id.to_lowercase())
                 .collect()

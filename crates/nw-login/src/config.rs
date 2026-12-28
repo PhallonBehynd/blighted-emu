@@ -2,7 +2,7 @@
 //! `config/edge.toml` (M2 spec section 9). Secrets are not in this file; see [`crate::secrets`].
 
 use std::collections::{BTreeMap, HashSet};
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 use nw_common::config::{ConfigError, load_config};
@@ -162,6 +162,12 @@ pub struct AuthConfig {
     pub mode: AuthMode,
     /// Whether password sign-up is open.
     pub allow_registration: bool,
+    /// When set, a new account needs this code ([`PasswordCredentials::invite_code`]); without
+    /// it, sign-up answers as if it were closed.
+    ///
+    /// [`PasswordCredentials::invite_code`]: nw_protocol::launcher_api::PasswordCredentials
+    #[serde(default)]
+    pub invite_code: Option<String>,
     /// Parallel Argon2id hashes; 0 = the number of CPUs.
     pub argon2_parallel: usize,
     /// Failed logins allowed per IP and per username in one window.
@@ -419,6 +425,19 @@ pub struct WorldConfig {
 }
 
 impl WorldConfig {
+    /// The `RepAddress` for a player at `peer`. A player on the server's own machine, seen from
+    /// loopback or from the login server's own address, gets that address in place of the public
+    /// one, because the way out to the public address and back in often does not work.
+    pub fn rep_address_for(&self, peer: IpAddr, https_listen: IpAddr) -> String {
+        let peer = peer.to_canonical();
+        match self.rep_socket_address() {
+            Ok(public) if peer.is_loopback() || peer == https_listen => {
+                SocketAddr::new(peer, public.port()).to_string()
+            }
+            _ => self.rep_address.clone(),
+        }
+    }
+
     /// `rep_address` as a socket address.
     pub fn rep_socket_address(&self) -> Result<SocketAddrV4, EdgeConfigError> {
         let address: SocketAddrV4 =
@@ -827,6 +846,22 @@ max_connections = 5
         match load(text) {
             Err(EdgeConfigError::Invalid { key: found, .. }) => assert_eq!(found, key),
             other => panic!("expected {key} to be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_player_on_the_servers_machine_gets_the_local_gateway_address() {
+        let mut world = valid().worlds.remove(0);
+        world.rep_address = "203.0.113.7:33435".to_owned();
+        let ip = |text: &str| text.parse::<IpAddr>().expect("address");
+        let own = ip("10.77.0.2");
+        assert_eq!(world.rep_address_for(own, own), "10.77.0.2:33435");
+        assert_eq!(
+            world.rep_address_for(ip("127.0.0.1"), own),
+            "127.0.0.1:33435"
+        );
+        for far in ["198.51.100.4", "10.77.0.1"] {
+            assert_eq!(world.rep_address_for(ip(far), own), "203.0.113.7:33435");
         }
     }
 

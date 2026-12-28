@@ -4,7 +4,7 @@
 //! Messages become frames; a message longer than one datagram is split into reliable chunks
 //! (count = chunks left, this one included). Frames are packed into datagrams of at most
 //! [`MAX_DATAGRAM_LEN`] bytes before LZ4. Reliable frames stay in flight until the peer acks
-//! a datagram that carried them; after [`RESEND_AFTER_MS`] they go out again in a new datagram,
+//! a datagram that carried them; after [`resend_delay_ms`] they go out again in a new datagram,
 //! at most [`MAX_SEND_ATTEMPTS`] times. An ack of an earlier datagram of a resent frame still
 //! counts: with a round trip above [`RESEND_AFTER_MS`] every copy went out again before its ack
 //! came, and the connection failed after [`MAX_SEND_ATTEMPTS`] sends (bug, test bots on the game
@@ -19,14 +19,35 @@ use crate::system::Acks;
 
 /// Largest chunk payload: one chunk with the largest frame header fills one datagram.
 pub const MAX_CHUNK_PAYLOAD: usize = MAX_DATAGRAM_LEN - DATAGRAM_HEADER_LEN - MAX_FRAME_HEADER_LEN;
-/// Time before an unacked reliable frame is sent again.
+/// Time before an unacked reliable frame is sent again the first and the second time.
 pub const RESEND_AFTER_MS: u64 = 200;
-/// Sends of one reliable frame before the connection fails.
-pub const MAX_SEND_ATTEMPTS: u32 = 10;
+/// The longest time between two sends of an unacked reliable frame ([`resend_delay_ms`]).
+pub const RESEND_AT_MOST_MS: u64 = 1_000;
+/// Sends of one reliable frame before the connection fails, 12.6 s after the first one. That is
+/// above the gateway's silence timer (10 s), which so decides when a client is gone. With 10
+/// sends 200 ms apart a network or game that stood still for 2 s cost the player the connection
+/// (live 2026-12-24 to 26: 18 drops, players in the middle of a fight, back 30 s later).
+pub const MAX_SEND_ATTEMPTS: u32 = 15;
 /// Sequence number of the first datagram (2 in every captured connection).
 pub const FIRST_DATAGRAM_SEQUENCE: u16 = 2;
 /// Largest chunk count (M3 spec section 5).
 pub const MAX_CHUNKS: usize = 1024;
+
+/// The wait after send number `attempt` (from 1) of a reliable frame: 200, 200, 400, 800 ms, then
+/// 1 s each, so a connection that stands still is not flooded with copies.
+const fn resend_delay_ms(attempt: u32) -> u64 {
+    let delay = match attempt {
+        0..=2 => RESEND_AFTER_MS,
+        3 => 2 * RESEND_AFTER_MS,
+        4 => 4 * RESEND_AFTER_MS,
+        _ => RESEND_AT_MOST_MS,
+    };
+    if delay < RESEND_AT_MOST_MS {
+        delay
+    } else {
+        RESEND_AT_MOST_MS
+    }
+}
 
 /// How one message travels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +200,9 @@ impl Sender {
         let expired: Vec<u16> = self
             .in_flight
             .iter()
-            .filter(|(_, flight)| now_ms.saturating_sub(flight.sent_at_ms) >= RESEND_AFTER_MS)
+            .filter(|(_, flight)| {
+                now_ms.saturating_sub(flight.sent_at_ms) >= resend_delay_ms(flight.attempt)
+            })
             .map(|(sequence, _)| *sequence)
             .collect();
         let mut resend = Vec::new();
@@ -252,6 +275,8 @@ mod tests {
     use crate::receiver::{Inbound, ReceiveLimits, Receiver};
 
     const NOW: u64 = 1_000;
+    /// `silence_timeout_ms` of `config/rep-gateway.toml`.
+    const SILENCE_TIMEOUT_MS: u64 = 10_000;
     const DATA: Delivery = Delivery {
         channel: 0,
         reliable: true,
@@ -414,15 +439,52 @@ mod tests {
         assert!(sender.is_idle());
     }
 
+    /// Live 2026-12-26 15:57 and 18:03: a player's network stood still for 2 s in the middle of a
+    /// fight and the server dropped the connection. The messages of 9 s without an answer all
+    /// arrive, in order, once the network is back.
+    #[test]
+    fn a_connection_that_stands_still_for_nine_seconds_goes_on() {
+        const TICK_MS: u64 = 33;
+        const OUTAGE_MS: u64 = 9_000;
+        let mut sender = Sender::new();
+        let mut receiver = Receiver::new(ReceiveLimits::SESSION);
+        let mut sent = Vec::new();
+        let mut got = Vec::new();
+        let mut copies = 0;
+        for tick in 0..(OUTAGE_MS + 2 * RESEND_AT_MOST_MS) / TICK_MS {
+            let now = NOW + tick * TICK_MS;
+            if tick % 30 == 0 {
+                let message = tick.to_le_bytes().to_vec();
+                sender.send(DATA, &message).expect("send");
+                sent.push(message);
+            }
+            let datagrams = sender.poll(now).expect("the connection holds");
+            if now < NOW + OUTAGE_MS {
+                copies += datagrams.len();
+                continue;
+            }
+            got.extend(delivered(&mut receiver, &datagrams));
+            if let Some(acks) = receiver.take_acks() {
+                sender.handle_acks(&acks);
+            }
+        }
+        assert_eq!(got, sent);
+        assert!(copies < 100, "{copies} datagrams into a dead network");
+    }
+
     #[test]
     fn a_frame_that_is_never_acked_fails_the_connection() {
         let mut sender = Sender::new();
         sender.send(DATA, SMALL).expect("send");
         let mut now = NOW;
-        for _ in 0..MAX_SEND_ATTEMPTS {
+        for attempt in 1..=MAX_SEND_ATTEMPTS {
             assert_eq!(sender.poll(now).expect("send").len(), 1);
-            now += RESEND_AFTER_MS;
+            now += resend_delay_ms(attempt);
         }
+        assert!(
+            now - NOW > SILENCE_TIMEOUT_MS,
+            "the silence timer ends a connection first"
+        );
         assert_eq!(
             sender.poll(now),
             Err(CarrierError::TooManyAttempts {

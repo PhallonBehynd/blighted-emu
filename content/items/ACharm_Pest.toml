@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Pest"
+base = "PerkCharm_DmgStrike"
+notes = "@place-of:SewingNeedlesT3"
+name = "@AC_Pest"
+description = "@AD_Pest"
+icon_path = "lyshineui/images/icons/items/resource/shard_ring.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/shard_ring.png"
+weight = 0.0

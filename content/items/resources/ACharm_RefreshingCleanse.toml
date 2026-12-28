@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_RefreshingCleanse"
+base = "PerkCharm_LifestealHealing"
+socket_type = "Defense"
+perk_bucket = "ACB_RefreshingCleanse"

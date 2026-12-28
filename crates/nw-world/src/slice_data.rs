@@ -347,6 +347,28 @@ pub fn spawned_gde_id(position: [f64; AXES], yaw_degrees: f64, asset: &[u8; GUID
         | (asset_bits << ASSET_SHIFT)
 }
 
+/// The place in the id of a spawned slice ([`spawned_gde_id`]): its position in world metres
+/// (to an eighth of a metre in x and y, a quarter in z) and the start of its yaw sector in
+/// degrees. `None` for an id of another tag. Local add-on.
+pub fn spawned_place(id: u64) -> Option<([f32; AXES], f32)> {
+    if id & SPAWNED_TAG != SPAWNED_TAG {
+        return None;
+    }
+    let field = |bits: u32, shift: u32| (id >> shift) & ((1 << bits) - 1);
+    #[allow(clippy::cast_precision_loss, reason = "fields of at most 18 bits")]
+    let metres = |bits: u32, shift: u32, steps: f64| (field(bits, shift) as f64 / steps) as f32;
+    #[allow(clippy::cast_precision_loss, reason = "a sector of a turn")]
+    let yaw = (field(YAW_BITS, YAW_SHIFT) as f64 * YAW_SECTOR_DEGREES) as f32;
+    Some((
+        [
+            metres(XY_BITS, X_SHIFT, XY_STEPS_PER_METRE),
+            metres(XY_BITS, Y_SHIFT, XY_STEPS_PER_METRE),
+            metres(Z_BITS, Z_SHIFT, Z_STEPS_PER_METRE),
+        ],
+        yaw,
+    ))
+}
+
 /// The basis of quaternion `[x, y, z, w]`, by rows.
 pub(crate) fn quaternion_basis([x, y, z, w]: [f32; 4]) -> Basis {
     let [x, y, z, w] = [x, y, z, w].map(f64::from);

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_AlchemistsWard"
+base = "PerkCharm_DurCC"
+notes = "@place-of:PartySpreadT3"
+name = "@AC_AlchemistsWard"
+description = "@AD_AlchemistsWard"
+icon_path = "lyshineui/images/icons/items/mount/mount_wolf_2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/mount_wolf_2.png"
+weight = 0.0

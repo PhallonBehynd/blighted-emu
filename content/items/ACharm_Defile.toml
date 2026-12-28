@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Defile"
+base = "PerkCharm_DmgCrit"
+notes = "@place-of:StructuralBracesT3"
+name = "@AC_Defile"
+description = "@AD_Defile"
+icon_path = "lyshineui/images/icons/items/weapon/2hbowbt3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hbowbt3.png"
+weight = 0.0

@@ -1,8 +1,7 @@
 {
     "javelin": {
-        "disabled-item-classes": [
-            "Dagger"
-        ],
+        "enable-dungeon-group-restriction": false,
+        "disabled-item-classes": [],
         "red-button-disable-spawn-slice-list": [
             "enc_winterconv_activity_gleamite_00"
         ],
@@ -47,8 +46,15 @@
             "Mutation:1200",
             "Catacombs:300"
         ],
+        "gear-set-storage-max-num-free-loadouts": 29,
         "gear-set-storage-max-num-paid-loadouts": 27,
         "transmog-own-all-appearances": true,
+        "enable-transmog": true,
+        "enable-item-skinning": true,
+        "enable-dyeing": true,
+        "enable-post-cap-trade-skills": true,
+        "enable-skin-dyeing": true,
+        "inventory-service-enabled": true,
         "dynamic-datatable-config": [
             "JavelinData_LootLimits,LootLimitData,GypsumGreen,CountLimit:30",
             "JavelinData_LootLimits,LootLimitData,GypsumRed,CountLimit:30",

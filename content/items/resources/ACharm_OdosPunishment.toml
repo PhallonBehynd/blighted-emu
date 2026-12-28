@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_OdosPunishment"
+base = "PerkCharm_DmgArcane"
+socket_type = "Offense"
+perk_bucket = "ACB_OdosPunishment"

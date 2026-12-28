@@ -1,0 +1,11 @@
+schema = 1
+kind = "ability"
+action = "override"
+id = "GlobalPerk_Artifact_Set1_Firestaff"
+on_hit = true
+require_reaction = true
+dist_from_defender = 15.0
+dist_comparison_type = "LessThan"
+base_damage = 0.15
+is_stackable_ability = true
+is_stackable_max = 5

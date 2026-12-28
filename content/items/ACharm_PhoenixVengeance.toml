@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_PhoenixVengeance"
+base = "PerkCharm_Healing"
+notes = "@place-of:CoreEarthT1"
+name = "@AC_PhoenixVengeance"
+description = "@AD_PhoenixVengeance"
+icon_path = "lyshineui/images/icons/items/consumable/foodminert2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodminert2.png"
+weight = 0.0

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Survive"
+base = "PerkCharm_DurDot"
+notes = "@place-of:CompassT3"
+name = "@AC_Survive"
+description = "@AD_Survive"
+icon_path = "lyshineui/images/icons/items/consumable/foodcondext4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodcondext4.png"
+weight = 0.0

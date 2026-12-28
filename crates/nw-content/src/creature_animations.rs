@@ -269,19 +269,33 @@ impl CreatureAnimation {
         option_of(self.reaction_paces.get(name)?, tail)
     }
 
+    /// Its tags of which at most one of each list is on at a time ([`TagDefinition::exclusive`]).
+    pub fn exclusive_tags(&self) -> Vec<Vec<&str>> {
+        self.tags.exclusive()
+    }
+
     /// Whether the creature has tag `name`.
     pub fn has_tag(&self, name: &str) -> bool {
         self.tags.has(name)
     }
 
     /// The tag state of its default tags without `removed` and with `added`; a tag its
-    /// definition does not have sets nothing.
+    /// definition does not have sets nothing. An added tag takes the place of the default tag of
+    /// its group: both values mixed are another tag's or none (live 2026-12-25: a bear that rose
+    /// on its hind legs showed `Quadrupedal` 2 with `Bipedal` 1 as 3, which no fragment of its
+    /// fight or its death fits; it stood still, dead too).
     pub fn tag_state(&self, removed: &[&str], added: &[&str]) -> [u8; TAG_STATE_LEN] {
         self.tags.state(
             self.default_tags
                 .iter()
                 .map(String::as_str)
                 .filter(|name| !removed.contains(name))
+                .filter(|name| {
+                    added.contains(name)
+                        || !added
+                            .iter()
+                            .any(|other| self.tags.exclude_each_other(name, other))
+                })
                 .chain(added.iter().copied()),
         )
     }
@@ -484,6 +498,46 @@ mod tests {
             spawned_vitals: vec!["Boar_Spawned_12".to_owned()],
             weapon_animation_database: None,
         }
+    }
+
+    #[test]
+    fn an_added_tag_takes_the_place_of_the_default_tag_of_its_group() {
+        // `bear.dynamicslice`, build 25810808.
+        let mut row = boar_row();
+        row.default_tags = ["Quadrupedal", "Brown"].map(str::to_owned).to_vec();
+        row.tags = [
+            ("Bipedal", [0, 0, 1]),
+            ("Quadrupedal", [0, 0, 2]),
+            ("Damned", [0, 2, 2]),
+            ("Brown", [0, 2, 3]),
+            ("NotAlerted", [0, 5, 1]),
+            ("Alerted", [0, 5, 2]),
+            ("Idle", [1, 2, 1]),
+        ]
+        .into_iter()
+        .map(|(name, bits)| (name.to_owned(), bits))
+        .collect();
+        let text = serde_json::to_string(&[row]).expect("json");
+        let table = CreatureAnimations::parse(&text).expect("table");
+        let asset = <[u8; ASSET_ID_LEN]>::try_from(hex::decode(BOAR).expect("hex")).expect("len");
+        let bear = table.get(&asset).expect("bear");
+        let brown = 3 << 2;
+        assert_eq!(bear.tag_state(&[], &[])[0], 2 | brown);
+        assert_eq!(
+            bear.tag_state(&[], &["Brown", "Bipedal", "Alerted"])[0],
+            1 | brown | 2 << 5,
+            "up on its hind legs"
+        );
+        assert_eq!(bear.tag_state(&[], &["Quadrupedal", "Brown"])[0], 2 | brown);
+        assert_eq!(
+            bear.exclusive_tags(),
+            [
+                vec!["Bipedal", "Quadrupedal"],
+                vec!["Damned", "Brown"],
+                vec!["NotAlerted", "Alerted"]
+            ],
+            "a single tag shares its bit with none"
+        );
     }
 
     #[test]

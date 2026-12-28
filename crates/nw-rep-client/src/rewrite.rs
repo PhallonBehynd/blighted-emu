@@ -121,7 +121,7 @@ pub fn class_of(type_index: u64) -> Option<MessageClass> {
 
 /// The target constants of components on the player's main entity: target = entity +
 /// constant. Each is Observed in retail headers (see its doc in `nw-messages`).
-const MAIN_COMPONENTS: [u64; 28] = [
+const MAIN_COMPONENTS: [u64; 27] = [
     component::TIME,
     component::PLAYER,
     component::PLAYER_CUTSCENE,
@@ -142,7 +142,6 @@ const MAIN_COMPONENTS: [u64; 28] = [
     nw_messages::PLAYER_QUICK_COURSE_FACET,
     nw_messages::FISHING_FACET,
     nw_messages::PLAYER_ARENA_FACET,
-    nw_messages::p2p_trade::P2P_TRADE_COMPONENT,
     nw_messages::meta_achievements::META_ACHIEVEMENT_COMPONENT,
     nw_messages::contracts::CONTRACTS_COMPONENT,
     nw_messages::TERRITORY_INTERACTOR_COMPONENT,
@@ -154,7 +153,7 @@ const MAIN_COMPONENTS: [u64; 28] = [
 
 /// The child entities (the XOR of their `Id` with the main entity's) and the target constants
 /// of the components on them: target = (entity ^ child) + constant.
-const CHILD_COMPONENTS: [(u64, u64); 18] = [
+const CHILD_COMPONENTS: [(u64, u64); 19] = [
     (component::STATS_CHILD, component::STATUS_EFFECTS),
     (component::STATS_CHILD, component::VITALS),
     (component::WHISPER_CHILD, component::WHISPER_PLAYER),
@@ -182,6 +181,10 @@ const CHILD_COMPONENTS: [(u64, u64); 18] = [
     (
         nw_messages::social::SOCIAL_CHILD,
         nw_messages::generic_invite::GENERIC_INVITE_COMPONENT,
+    ),
+    (
+        nw_messages::social::SOCIAL_CHILD,
+        nw_messages::p2p_trade::P2P_TRADE_COMPONENT,
     ),
     (
         nw_messages::social::VOICE_CHILD,

@@ -529,17 +529,23 @@ async fn save_inventory(
     Ok(())
 }
 
-/// The skins an account collected and the account.
+/// The dye of a skin: its color index per dye channel (R, G, B, A).
+pub type SkinDye = [u8; 4];
+
+/// The skins an account collected and the account, with the dyes of one of its characters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSkins {
     /// The account of the character.
     pub account: Uuid,
     /// Every appearance (skin id) the account collected, ascending.
     pub skins: Vec<u32>,
+    /// The dye the character gave each skin it dyed, ascending by skin.
+    pub dyes: Vec<(u32, SkinDye)>,
 }
 
 /// Adds `collected` to the skins of the account of `character` (a skin it holds stays as it
-/// was) and returns every skin of the account.
+/// was), saves the dyes `dyed` the character gave its skins, and returns every skin of the
+/// account and every skin dye of the character.
 ///
 /// # Errors
 ///
@@ -549,6 +555,7 @@ pub async fn collect_account_skins(
     world: &PgPool,
     character: Uuid,
     collected: &[u32],
+    dyed: &[(u32, SkinDye)],
 ) -> Result<AccountSkins, DbError> {
     let mut transaction = world.begin().await?;
     let account: Uuid =
@@ -572,9 +579,38 @@ pub async fn collect_account_skins(
     .bind(account)
     .fetch_all(&mut *transaction)
     .await?;
+    for (skin, dye) in dyed {
+        sqlx::query(
+            "INSERT INTO character_skin_dye (character_id, appearance, dye) VALUES ($1, $2, $3) \
+             ON CONFLICT (character_id, appearance) DO UPDATE SET dye = EXCLUDED.dye",
+        )
+        .bind(character)
+        .bind(i64::from(*skin))
+        .bind(dye.map(i16::from).to_vec())
+        .execute(&mut *transaction)
+        .await?;
+    }
+    let dyes: Vec<(i64, Vec<i16>)> = sqlx::query_as(
+        "SELECT appearance, dye FROM character_skin_dye WHERE character_id = $1 \
+         ORDER BY appearance",
+    )
+    .bind(character)
+    .fetch_all(&mut *transaction)
+    .await?;
     transaction.commit().await?;
     Ok(AccountSkins {
         account,
+        dyes: dyes
+            .into_iter()
+            .filter_map(|(appearance, dye)| {
+                let dye: Vec<u8> = dye
+                    .into_iter()
+                    .map(u8::try_from)
+                    .collect::<Result<_, _>>()
+                    .ok()?;
+                Some((u32::try_from(appearance).ok()?, dye.try_into().ok()?))
+            })
+            .collect(),
         skins: rows
             .into_iter()
             .filter_map(|(appearance,)| u32::try_from(appearance).ok())
@@ -703,19 +739,42 @@ mod tests {
         let (first, again, missing) = with_test_schema(async |pool| {
             WORLD_MIGRATOR.run(pool).await.expect("migrate");
             let character = new_character(pool).await;
-            let first = collect_account_skins(pool, character, &[SKIN, OTHER_SKIN])
+            let first = collect_account_skins(pool, character, &[SKIN, OTHER_SKIN], &[])
                 .await
                 .expect("collect");
-            let again = collect_account_skins(pool, character, &[SKIN])
+            let again = collect_account_skins(pool, character, &[SKIN], &[])
                 .await
                 .expect("collect");
-            let missing = collect_account_skins(pool, Uuid::new_v4(), &[SKIN]).await;
+            let missing = collect_account_skins(pool, Uuid::new_v4(), &[SKIN], &[]).await;
             (first, again, missing)
         })
         .await;
         assert_eq!(first.skins, [OTHER_SKIN, SKIN]);
         assert_eq!(again, first);
         assert!(matches!(missing, Err(DbError::NoSuchCharacter)));
+    }
+
+    #[tokio::test]
+    async fn the_dye_of_a_skin_is_kept_and_the_last_one_wins() {
+        const SKIN: u32 = 0xfeed_beef;
+        const OTHER_SKIN: u32 = 7;
+        let (first, changed, loaded) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let character = new_character(pool).await;
+            let save = async |dyed: &[(u32, SkinDye)]| {
+                collect_account_skins(pool, character, &[], dyed)
+                    .await
+                    .expect("save")
+                    .dyes
+            };
+            let first = save(&[(SKIN, [55, 0, 0, 255]), (OTHER_SKIN, [1, 2, 3, 4])]).await;
+            let changed = save(&[(SKIN, [0, 9, 0, 0])]).await;
+            (first, changed, save(&[]).await)
+        })
+        .await;
+        assert_eq!(first, [(OTHER_SKIN, [1, 2, 3, 4]), (SKIN, [55, 0, 0, 255])]);
+        assert_eq!(changed, [(OTHER_SKIN, [1, 2, 3, 4]), (SKIN, [0, 9, 0, 0])]);
+        assert_eq!(loaded, changed);
     }
 
     #[tokio::test]

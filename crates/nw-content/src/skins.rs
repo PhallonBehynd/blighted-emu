@@ -9,6 +9,10 @@
 //! appearance is collected; the name is shared by both genders); a weapon or tool gives its
 //! `WeaponAppearanceOverride`, else its own `ItemID` (1448 of 1450).
 //!
+//! **The id a client sends for an armor skin (Observed, found 2026-12-28).** A skin call (5692) and
+//! the item's look name the *gendered* row: retail `b0518525` is `m_DynastyWarriorHeavy_Head`, not
+//! the shared name the collection holds. [`SkinCatalog::collected_id`] turns one into the other.
+//!
 //! **What a skin fits (best guess).** A skin goes on an item of the same kind: armor of the same
 //! paperdoll slot (`EquippableHead`, ...), a weapon or tool of the same type (the class part
 //! after its `Equippable` part, as in `Weapon+EquippableTwoHand+GreatSword+Melee`).
@@ -44,6 +48,9 @@ pub const PUBLISHED_SLOTS: [EquipSlot; 5] = [
 pub type PublishedLook = [u32; PUBLISHED_SLOTS.len()];
 /// A published look slot that shows nothing.
 pub const NO_APPEARANCE: u32 = 0;
+
+/// The `Gender` of a female armor row.
+const FEMALE: &str = "Female";
 
 /// The start of the class part that names where an item is worn.
 const EQUIPPABLE_PREFIX: &str = "Equippable";
@@ -103,6 +110,21 @@ pub struct SkinSource {
     pub armor_appearances: Vec<(String, Option<String>)>,
     /// The `ToItemID` of the `ItemSkinData` rows every character has.
     pub free_items: Vec<String>,
+    /// The rows of both appearance tables with their own class: what the client offers.
+    pub looks: Vec<LookRow>,
+}
+
+/// One row of `ArmorAppearanceDefinitions` or `WeaponAppearanceDefinitions`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LookRow {
+    /// The row's id: gendered for armor (`m_DynastyWarriorHeavy_Head`).
+    pub id: String,
+    /// The id the collection holds: `AppearanceName` of armor, else the row's id.
+    pub name: String,
+    /// `Female` armor.
+    pub female: bool,
+    /// The parts of `ItemClass`.
+    pub classes: Vec<String>,
 }
 
 impl SkinSource {
@@ -135,6 +157,32 @@ impl SkinSource {
                 .filter(|row| row.is_entitlement == 0 && filled(&row.outfit).is_none())
                 .map(|row| row.to_item_id.clone())
                 .collect(),
+            looks: tables
+                .armor_appearance_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .map(|row| LookRow {
+                    id: row.item_id.clone(),
+                    name: filled(&row.appearance_name).unwrap_or_else(|| row.item_id.clone()),
+                    female: row
+                        .gender
+                        .as_deref()
+                        .is_some_and(|gender| gender.eq_ignore_ascii_case(FEMALE)),
+                    classes: parts(row.item_class.as_deref()),
+                })
+                .chain(
+                    tables
+                        .weapon_appearance_definitions
+                        .iter()
+                        .flat_map(|table| &table.rows)
+                        .map(|row| LookRow {
+                            id: row.weapon_appearance_id.clone(),
+                            name: row.weapon_appearance_id.clone(),
+                            female: false,
+                            classes: parts(row.item_class.as_deref()),
+                        }),
+                )
+                .collect(),
         }
     }
 }
@@ -152,6 +200,8 @@ pub struct SkinCatalog {
     armor_looks: HashMap<String, (usize, GenderedLook)>,
     /// The look of each armor skin: that of the first item that gives it.
     skin_looks: HashMap<u32, GenderedLook>,
+    /// The collected skin of each gendered armor id.
+    collected: HashMap<u32, u32>,
 }
 
 /// The appearance CRCs of one armor look, male and female.
@@ -225,6 +275,30 @@ impl SkinCatalog {
                 catalog.skin_looks.entry(skin).or_insert(look);
             }
         }
+        let mut offered: HashMap<u32, GenderedLook> = HashMap::new();
+        for row in &source.looks {
+            let (id, skin) = (lowercase_crc32(&row.id), lowercase_crc32(&row.name));
+            if id != skin {
+                catalog.collected.insert(id, skin);
+                let look = offered.entry(skin).or_insert(GenderedLook {
+                    male: id,
+                    female: id,
+                });
+                if row.female {
+                    look.female = id;
+                } else {
+                    look.male = id;
+                }
+            }
+            // The client checks the class of the look itself before it asks.
+            if let Some(kind) = skin_kind(&row.classes) {
+                catalog.kinds.insert(skin, kind);
+            }
+        }
+        // Looks no item gives.
+        for (skin, look) in offered {
+            catalog.skin_looks.entry(skin).or_insert(look);
+        }
         catalog.free = source
             .free_items
             .iter()
@@ -256,70 +330,133 @@ impl SkinCatalog {
             let Some((slot, item_look)) = self.armor_looks.get(&item_id.to_lowercase()) else {
                 continue;
             };
-            let shown = self.skin_looks.get(&skin).unwrap_or(item_look);
+            let shown = self
+                .skin_looks
+                .get(&self.collected_id(skin))
+                .unwrap_or(item_look);
             look[*slot] = shown.of(female);
         }
         look
     }
 
+    /// The id the collection holds for `skin`, which may be the gendered id a client sends.
+    pub fn collected_id(&self, skin: u32) -> u32 {
+        self.collected.get(&skin).copied().unwrap_or(skin)
+    }
+
+    /// Whether `skin` (gendered or collected id) is a skin of this build.
+    pub fn is_skin(&self, skin: u32) -> bool {
+        self.kinds.contains_key(&self.collected_id(skin))
+    }
+
     /// Whether `skin` goes on an item of `classes`.
     pub fn fits(&self, skin: u32, classes: &[String]) -> bool {
         self.kinds
-            .get(&skin)
+            .get(&self.collected_id(skin))
             .is_some_and(|kind| skin_kind(classes).as_deref() == Some(kind.as_str()))
     }
 }
 
-/// The dye colors and the dye items.
+/// The dyes: the item of each color, and the account goods that hold it.
+///
+/// Every color a player holds a dye of goes on, store colors (`IsEntitlement`, 42 of 127) too:
+/// their dyes lie on the account (`ItemDye` and `ItemMountDye` entitlements, sold for nothing),
+/// or in a bag or a storage.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DyeCatalog {
-    /// Whether each `DyeColorData` index is an entitlement (a store color).
-    colors: HashMap<u8, bool>,
-    /// The color of each lowercase dye item id (`DyeItemDefinitions`).
-    items: HashMap<String, u8>,
+    /// The dye item (`DyeItemDefinitions`) of each `DyeColorData` index.
+    items: HashMap<u8, String>,
+    /// The color of each dye item by lowercase id.
+    colors: HashMap<String, u8>,
+    /// The entitlements that hold a dye of each color for gear.
+    gear: HashMap<u8, Vec<String>>,
+    /// The same for mounts.
+    mounts: HashMap<u8, Vec<String>>,
 }
 
+/// The `RewardType` of a gear dye and of a mount dye entitlement.
+const DYE_REWARD: &str = "ItemDye";
+const MOUNT_DYE_REWARD: &str = "ItemMountDye";
+
 impl DyeCatalog {
-    /// The dyes of `tables`; a color index past one byte is left out.
+    /// The dyes of `tables`.
     pub fn from_tables(tables: &Tables) -> Self {
-        Self::build(
+        let items: Vec<(String, u8)> = tables
+            .dye_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| Some((row.dye_item_id.clone(), u8::try_from(row.color_index).ok()?)))
+            .collect();
+        let mount_items: Vec<(String, u8)> = tables
+            .mount_dye_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| {
+                Some((
+                    row.mount_dye_item_id.clone(),
+                    u8::try_from(row.color_index).ok()?,
+                ))
+            })
+            .collect();
+        let held_by = |reward: &str, items: &[(String, u8)]| -> Vec<(u8, String)> {
             tables
-                .dye_color_data
+                .entitlement_data
                 .iter()
                 .flat_map(|table| &table.rows)
-                .filter_map(|row| Some((u8::try_from(row.index).ok()?, row.is_entitlement != 0))),
-            tables
-                .dye_item_definitions
-                .iter()
-                .flat_map(|table| &table.rows)
+                .filter(|row| row.is_enabled && row.reward_type.as_deref() == Some(reward))
                 .filter_map(|row| {
-                    Some((row.dye_item_id.clone(), u8::try_from(row.color_index).ok()?))
-                }),
-        )
+                    let item = row.reward_s.as_deref()?.trim();
+                    let (_, color) = items.iter().find(|(id, _)| id.eq_ignore_ascii_case(item))?;
+                    Some((*color, row.unique_tag_id.clone()))
+                })
+                .collect()
+        };
+        let (gear, mounts) = (
+            held_by(DYE_REWARD, &items),
+            held_by(MOUNT_DYE_REWARD, &mount_items),
+        );
+        Self::build(items, gear, mounts)
     }
 
-    /// The dyes of `colors` (index, is entitlement) and `items` (dye item id, color index).
+    /// The dyes of the (dye item, color) pairs `items`, held on an account by the (color,
+    /// entitlement) pairs `gear` and, for a mount, `mounts`.
     pub fn build(
-        colors: impl IntoIterator<Item = (u8, bool)>,
         items: impl IntoIterator<Item = (String, u8)>,
+        gear: impl IntoIterator<Item = (u8, String)>,
+        mounts: impl IntoIterator<Item = (u8, String)>,
     ) -> Self {
-        Self {
-            colors: colors.into_iter().collect(),
-            items: items
-                .into_iter()
-                .map(|(item_id, color)| (item_id.to_lowercase(), color))
-                .collect(),
+        let mut catalog = Self::default();
+        for (item_id, color) in items {
+            catalog.colors.insert(item_id.to_lowercase(), color);
+            catalog.items.insert(color, item_id);
         }
+        for (color, entitlement) in gear {
+            catalog.gear.entry(color).or_default().push(entitlement);
+        }
+        for (color, entitlement) in mounts {
+            catalog.mounts.entry(color).or_default().push(entitlement);
+        }
+        catalog
     }
 
-    /// Whether color `index` may be used: a known color that is no entitlement.
-    pub fn is_free_color(&self, index: u8) -> bool {
-        self.colors.get(&index) == Some(&false)
-    }
-
-    /// The color of dye item `item_id` (any case); `None` for an item that is no dye.
+    /// The color of dye item `item_id` (any case); `None` for another item.
     pub fn color_of(&self, item_id: &str) -> Option<u8> {
-        self.items.get(&item_id.to_lowercase()).copied()
+        self.colors.get(&item_id.to_lowercase()).copied()
+    }
+
+    /// The dye item of color `color`; `None` for an unknown color.
+    pub fn item_of(&self, color: u8) -> Option<&str> {
+        self.items.get(&color).map(String::as_str)
+    }
+
+    /// The entitlements that hold a gear dye of color `color`.
+    pub fn held_for_gear(&self, color: u8) -> &[String] {
+        self.gear.get(&color).map_or(&[], Vec::as_slice)
+    }
+
+    /// The entitlements that hold a mount dye of color `color`.
+    pub fn held_for_mounts(&self, color: u8) -> &[String] {
+        self.mounts.get(&color).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -378,7 +515,33 @@ mod tests {
                 Some("Conquistador_Chest".to_owned()),
             )],
             free_items: vec!["Skin_Head_HideHelmet".to_owned(), "NoSuchItem".to_owned()],
+            looks: [("m_Dynasty_Chest", false), ("f_Dynasty_Chest", true)]
+                .map(|(id, female)| LookRow {
+                    id: id.to_owned(),
+                    name: "Dynasty_Chest".to_owned(),
+                    female,
+                    classes: parts(Some("MTX+EquippableChest+Heavy")),
+                })
+                .to_vec(),
         })
+    }
+
+    #[test]
+    fn a_client_names_an_armor_skin_by_its_gendered_id() {
+        let catalog = catalog();
+        let shared = lowercase_crc32("Dynasty_Chest");
+        let chest = parts(Some("EquippableChest+Armor+Light"));
+        for id in ["m_Dynasty_Chest", "f_Dynasty_Chest", "Dynasty_Chest"] {
+            let skin = lowercase_crc32(id);
+            assert!(catalog.is_skin(skin), "{id}");
+            assert!(catalog.fits(skin, &chest), "{id}");
+            assert_eq!(catalog.collected_id(skin), shared, "{id}");
+            for (female, shown) in [(false, "m_Dynasty_Chest"), (true, "f_Dynasty_Chest")] {
+                let look = catalog.published_look([("LightChestT1", skin)], female);
+                assert!(look.contains(&lowercase_crc32(shown)), "{id} as {shown}");
+            }
+        }
+        assert!(!catalog.is_skin(lowercase_crc32("x_Dynasty_Chest")));
     }
 
     #[test]
@@ -453,12 +616,15 @@ mod tests {
     #[test]
     fn dyes_know_their_colors_and_store_colors() {
         let dyes = DyeCatalog::build(
-            [(4, false), (148, true)],
             [("DyeB4".to_owned(), 4), ("DyeA148".to_owned(), 148)],
+            [(148, "gold_dye".to_owned())],
+            [(148, "gold_dye_mounts".to_owned())],
         );
-        assert!(dyes.is_free_color(4));
-        assert!(!dyes.is_free_color(148));
-        assert!(!dyes.is_free_color(5));
+        assert_eq!(dyes.item_of(148), Some("DyeA148"));
+        assert_eq!(dyes.item_of(5), None);
+        assert_eq!(dyes.held_for_gear(148), ["gold_dye"]);
+        assert_eq!(dyes.held_for_mounts(148), ["gold_dye_mounts"]);
+        assert!(dyes.held_for_gear(4).is_empty());
         assert_eq!(dyes.color_of("dyeb4"), Some(4));
         assert_eq!(dyes.color_of("PotionHealthT1"), None);
     }

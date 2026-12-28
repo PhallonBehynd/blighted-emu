@@ -351,6 +351,12 @@ impl FastTravelCosts {
     }
 }
 
+/// The landmark type of an inn's innkeeper (`InnInteract`, [`crate::retail_home_points`]).
+const INN_INTERACT_LANDMARK_TYPE: u8 = 21;
+/// How far the place in a spawned innkeeper's id may lie from its landmark: the id rounds to an
+/// eighth of a metre.
+const SPAWNED_INN_ON_LANDMARK_M: f32 = 0.5;
+
 /// A landmark a fast travel may go to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TravelLandmark {
@@ -496,7 +502,10 @@ impl TravelRules {
                 .map(|landmark| TravelLandmark::of(landmark, &territories))
                 .collect(),
             discovered,
-            capitals(&level.capitals),
+            capitals(&level.capitals)
+                .into_iter()
+                .chain(permanent_camps(&level.stations))
+                .collect(),
             encumbrance_max,
             keys,
         )
@@ -735,6 +744,13 @@ impl TravelRules {
             .collect()
     }
 
+    /// The charting achievements of every spirit shrine fast travel point.
+    pub fn shrine_charts(&self) -> impl Iterator<Item = &str> {
+        self.shrine_points
+            .iter()
+            .map(|(achievement, _)| achievement.as_str())
+    }
+
     /// Whether charting achievement `achievement` (any case) gives a shrine fast travel point.
     pub fn is_shrine_chart(&self, achievement: &str) -> bool {
         self.shrine_points
@@ -764,7 +780,22 @@ impl TravelRules {
 
     /// The position of the capital of entity id `id` (a respawn point, an inn, a respawn camp).
     pub fn spawn_point(&self, id: u64) -> Option<[f32; 3]> {
-        self.capitals.get(&id).copied()
+        self.capitals
+            .get(&id)
+            .copied()
+            .or_else(|| self.spawned_inn(id))
+    }
+
+    /// The place of the innkeeper of spawned slice id `id`: some innkeepers are spawned slices,
+    /// not capitals (Edengrove's `1422_Innkeep`), and their id holds their place. Only an id on
+    /// an inn's `InnInteract` landmark is one. Local add-on.
+    fn spawned_inn(&self, id: u64) -> Option<[f32; 3]> {
+        let ([x, y, _], _) = nw_world::slice_data::spawned_place(id)?;
+        self.landmarks
+            .iter()
+            .filter(|landmark| landmark.landmark_type == INN_INTERACT_LANDMARK_TYPE)
+            .map(|landmark| landmark.position)
+            .find(|at| (at[0] - x).hypot(at[1] - y) <= SPAWNED_INN_ON_LANDMARK_M)
     }
 
     /// Where an inn recall to the inn of capital `id` (its innkeeper) lands: in front of it
@@ -775,6 +806,11 @@ impl TravelRules {
             .capital_rotations
             .get(&id)
             .copied()
+            .or_else(|| {
+                let (_, yaw_degrees) = nw_world::slice_data::spawned_place(id)?;
+                let half = yaw_degrees.to_radians() / 2.0;
+                Some([0.0, 0.0, half.sin(), half.cos()])
+            })
             .unwrap_or(NO_ROTATION);
         let [dx, dy, dz] = rotate(rotation, [0.0, OBSERVED_INN_LANDING_FORWARD_M, 0.0]);
         Some([x + dx, y + dy, z + dz])
@@ -924,6 +960,34 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
         .sqrt()
 }
 
+/// The name of the permanent camps' stations (225 in the open world).
+const PERMANENT_CAMP_STATION: &str = "@Camp_Permanent_MasterName";
+/// How far from a permanent camp's middle a respawn stands, m, and how high over it: a placed
+/// camp's own respawn point (`SpawnPoint` of the camp slices; Inferred for a permanent camp).
+const CAMP_SPAWN_OUT_M: f32 = 1.7;
+const CAMP_SPAWN_UP_M: f32 = 0.2;
+
+/// Where a player respawns at each permanent camp of the level's `stations`, by the camp's
+/// entity id: they are spawned slices, not capitals. Local fix, live 2026-12-25 04:42Z.
+fn permanent_camps(
+    stations: &[nw_world::stations::CraftingStation],
+) -> impl Iterator<Item = (u64, [f32; 3])> + '_ {
+    stations
+        .iter()
+        .filter(|station| station.components.name == PERMANENT_CAMP_STATION)
+        .map(|station| {
+            let heading = nw_world::slice_data::spawned_place(station.id)
+                .map_or(0.0, |(_, degrees)| degrees.to_radians());
+            let [x, y, z] = station.position;
+            let at = [
+                CAMP_SPAWN_OUT_M.mul_add(heading.sin(), x),
+                (-CAMP_SPAWN_OUT_M).mul_add(heading.cos(), y),
+                z + CAMP_SPAWN_UP_M,
+            ];
+            (station.id, at)
+        })
+}
+
 /// The position of each capital by its entity id; a capital whose GUID does not read is left
 /// out.
 fn capitals(capitals: &[Capital]) -> HashMap<u64, [f32; 3]> {
@@ -941,6 +1005,31 @@ fn by_capital_id<T>(capitals: &[Capital], value: impl Fn(&Capital) -> T) -> Hash
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_permanent_camp_has_its_respawn_place_beside_it() {
+        // The camp of the live report; the player stood at 8631.88 4189.04 before it.
+        let station = |id, name: &str| nw_world::stations::CraftingStation {
+            id,
+            slice: "slices/structures/camps/permanentcamp_master".to_owned(),
+            position: [8_630.352, 4_189.292, 173.129_4],
+            components: nw_world::stations::StationSlice {
+                name: name.to_owned(),
+                ..nw_world::stations::StationSlice::default()
+            },
+        };
+        let stations = [
+            station(8_906_249_314_188_684_703, PERMANENT_CAMP_STATION),
+            station(1, "@Kitchen"),
+        ];
+        let camps: Vec<_> = permanent_camps(&stations).collect();
+        let [(id, [x, y, z])] = camps[..] else {
+            panic!("one camp");
+        };
+        assert_eq!(id, 8_906_249_314_188_684_703);
+        assert!((x - 8_631.88).hypot(y - 4_189.04) < 0.5, "{x} {y}");
+        assert!((z - 173.329).abs() < 0.01);
+    }
 
     /// The MB watchtower capital of the GDE id note and its card id.
     const WATCHTOWER_GUID: &str = "f6593b66-abc3-7460-7a4d-5afaeb8b2620";
@@ -983,6 +1072,36 @@ mod tests {
             Some(1_000.0),
             TravelKeys::default(),
         )
+    }
+
+    #[test]
+    fn a_spawned_innkeeper_is_found_at_its_inn_landmark() {
+        /// The Edengrove innkeeper (`1422_Innkeep`), a spawned slice (live 2026-12-22), and its
+        /// landmark.
+        const EDENGROVE_INN: u64 = 15_107_703_863_891_371_023;
+        const EDENGROVE_INNKEEPER: [f32; 3] = [10_896.13, 7_875.032, 172.159_68];
+        let landmarks = |landmark_type| {
+            vec![TravelLandmark {
+                landmark_type,
+                position: EDENGROVE_INNKEEPER,
+                areas: Vec::new(),
+                territory: None,
+            }]
+        };
+        let build = |landmarks| {
+            TravelRules::build(
+                landmarks,
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                TravelKeys::default(),
+            )
+        };
+        let rules = build(landmarks(INN_INTERACT_LANDMARK_TYPE));
+        assert_eq!(rules.spawn_point(EDENGROVE_INN), Some(EDENGROVE_INNKEEPER));
+        assert!(rules.inn_landing(EDENGROVE_INN).is_some());
+        let elsewhere = build(landmarks(SHRINE_TYPE));
+        assert_eq!(elsewhere.spawn_point(EDENGROVE_INN), None, "not an inn");
     }
 
     #[test]

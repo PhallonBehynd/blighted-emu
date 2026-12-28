@@ -1,0 +1,5 @@
+schema = 1
+kind = "item"
+action = "override"
+id = "PerkCharm_Greatsword_Burst"
+weight = 0.0

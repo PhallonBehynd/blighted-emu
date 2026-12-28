@@ -25,7 +25,7 @@ use uuid::Uuid;
 use super::gear::ItemReason;
 use super::{OWN_CARD_DELAY_MS, Placement, Player, SimWorld};
 use crate::objectives::{Event, FishCaught, FishingStep, QuestDrop, TaskKind, kills_count};
-use crate::player_content::requirement_met;
+use crate::player_content::{QuestObjects, requirement_met};
 
 /// The time of one world tick.
 const TICK_MS: u64 = 33;
@@ -91,6 +91,8 @@ const PLAN_TOUCH: &str = "touch";
 /// The word before the radius that the player of a kill plan fights within: the volume of the
 /// encounter that spawns the mobs ([`super::dungeon_script::volume_radius_m`]).
 const PLAN_WITHIN: &str = "within";
+/// The height between a spawn's listed place and its fight from which a plan names the fight's.
+const OTHER_FLOOR_M: f32 = 20.0;
 /// The word before the middle of that volume ([`super::dungeon_script::volume_middle`]).
 const PLAN_AROUND: &str = "around";
 /// The word before the lowest and the highest height of a kill plan's fight volume, when the
@@ -608,7 +610,7 @@ impl SimWorld {
                 .and_then(|entity| self.world.get::<super::Body>(entity))
                 .map_or(level.start, |body| body.motion.position());
             for step in &steps {
-                let plan = self.walk_plan(level, step, at);
+                let plan = self.puzzle_turn(number, step, self.walk_plan(level, step, at));
                 let plan = match (&plan, self.walk_other_game_mode(level, step)) {
                     (StepPlan::Stop(Outcome::Broken | Outcome::NeedsLook, _), Some(stop)) => stop,
                     _ => plan,
@@ -1004,10 +1006,36 @@ impl SimWorld {
                         .collect(),
                 )
             })
+            // A puzzle's uses move no step before its last one.
+            .chain(
+                self.puzzle_runs
+                    .iter()
+                    .filter(|((player, _), _)| *player == number)
+                    .map(|((_, script), run)| {
+                        let marks = run.used.iter().map(|index| {
+                            let index = u32::try_from(*index).unwrap_or(u32::MAX);
+                            (index, 1, 0)
+                        });
+                        ((*script).to_owned(), marks.collect())
+                    }),
+            )
             .collect()
     }
 
     /// The waiting steps of walk character `number`'s quests.
+    /// The turning objects that the running quests of player `number` wait for: each one's
+    /// cyclic id and the state it must show.
+    pub(super) fn waiting_cyclics(&self, number: u64) -> Vec<(String, u32)> {
+        self.quests_of_player(number)
+            .iter()
+            .flat_map(|quest| quest.run.waiting_steps())
+            .filter_map(|(_, kind, _)| match kind {
+                TaskKind::CyclicState { cyclic, state, .. } => Some((cyclic.clone(), *state)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn walk_waiting(&self, number: u64) -> Vec<WaitingStep> {
         self.quests_of_player(number)
             .iter()
@@ -1406,7 +1434,60 @@ fn pvp_for_event(plan: StepPlan) -> StepPlan {
     }
 }
 
+/// `plan`, with a step whose game event an object with a detection sphere fires
+/// ([`QuestObject::detection_m`]) as the walk to the nearest such object of `objects` from `at`
+/// (`Quest_28002_Task_26` waits for `17_IQ_CorruptionTrail_01`); any other plan as it is.
+fn walk_for_event(objects: &QuestObjects, at: Position, plan: StepPlan) -> StepPlan {
+    let StepPlan::Event(FlowEvent::GameEvent(fired), _) = &plan else {
+        return plan;
+    };
+    (0..objects.len())
+        .filter_map(|index| objects.get(index))
+        .filter(|object| {
+            object.detection_m.is_some()
+                && (object.event.eq_ignore_ascii_case(fired)
+                    || object.own_id().eq_ignore_ascii_case(fired))
+        })
+        .map(|object| object.position)
+        .min_by(|a, b| {
+            a.horizontal_distance(at)
+                .total_cmp(&b.horizontal_distance(at))
+        })
+        .map_or(plan, |at| StepPlan::Go {
+            at,
+            territory: None,
+        })
+}
+
 impl SimWorld {
+    /// `plan` of step `step` of player `number`, or the gather of the next object when the step is
+    /// a gather puzzle that no achievement step leads through (Daichi's rockets, the sarcophagi).
+    fn puzzle_turn(&self, number: u64, step: &WaitingStep, plan: StepPlan) -> StepPlan {
+        let TaskKind::SlayerScript(script) = &step.kind else {
+            return plan;
+        };
+        let next = super::puzzles::puzzle_of(script)
+            .filter(|puzzle| {
+                puzzle.used == super::puzzles::PuzzleUse::Gather && puzzle.started_flag.is_some()
+            })
+            .and_then(|puzzle| self.next_puzzle_gather(number, puzzle));
+        let Some(gatherable) = next else {
+            return plan;
+        };
+        let fired = self
+            .content
+            .gatherables
+            .get(lowercase_crc32(gatherable))
+            .and_then(|known| known.game_event.clone())
+            .unwrap_or_else(|| gatherable.to_owned());
+        StepPlan::Gather {
+            gatherable: gatherable.to_owned(),
+            count: 1,
+            again: false,
+            event: Box::new(StepPlan::Event(FlowEvent::GameEvent(fired), 1)),
+        }
+    }
+
     /// What waiting step `step` of a quest needs a player to do next, on the level of `level`.
     /// `at` is where the player stands.
     pub(crate) fn walk_plan(
@@ -1456,16 +1537,14 @@ impl SimWorld {
             TaskKind::SlayerScript(script) => match super::puzzles::puzzle_of(script) {
                 Some(puzzle) if puzzle.used == super::puzzles::PuzzleUse::Strike => {
                     let targets: Vec<(String, Position)> = puzzle
-                        .objects
-                        .iter()
-                        .filter_map(|object| {
-                            let at = content
-                                .gather_points
-                                .first(lowercase_crc32(object.gatherable))?;
-                            Some((object.gatherable.to_owned(), at))
+                        .solution()
+                        .into_iter()
+                        .filter_map(|gatherable| {
+                            let at = content.gather_points.first(lowercase_crc32(gatherable))?;
+                            Some((gatherable.to_owned(), at))
                         })
                         .collect();
-                    if targets.len() == puzzle.objects.len() {
+                    if targets.len() == puzzle.solution().len() {
                         StepPlan::Strike(targets)
                     } else {
                         broken(format!(
@@ -1473,7 +1552,9 @@ impl SimWorld {
                         ))
                     }
                 }
-                // A gather puzzle ends by its achievement steps' gathers (the altars).
+                // A gather puzzle ends by its achievement steps' gathers (the altars); one without
+                // such steps by the gathers of its objects.
+                // Those come from the player's own state ([`Self::puzzle_turn`]).
                 Some(_) => StepPlan::Wait,
                 None => broken(format!(
                     "the server has no puzzle of slayer script {script}"
@@ -1505,6 +1586,9 @@ impl SimWorld {
                         Outcome::NeedsLook,
                         format!("waits for achievement {name}; no quest or step gives it"),
                     ),
+                    // Only the lack of something (`!95_s01_05_PriestCaught`): nothing to do for
+                    // it, and the steps beside it go on.
+                    _ if given.is_empty() => StepPlan::Pin,
                     _ => StepPlan::Achievements(given),
                 }
             }
@@ -1653,7 +1737,11 @@ impl SimWorld {
             } => {
                 let object = (0..content.quest_objects.len())
                     .filter_map(|index| content.quest_objects.get(index))
-                    .any(|object| object.event.eq_ignore_ascii_case(fired));
+                    .any(|object| {
+                        // A quest may name the object itself ([`super::quest_objects`]).
+                        object.event.eq_ignore_ascii_case(fired)
+                            || object.own_id().eq_ignore_ascii_case(fired)
+                    });
                 let gatherable = content.gatherables.iter().any(|gatherable| {
                     gatherable
                         .game_event
@@ -1905,6 +1993,53 @@ impl SimWorld {
         }
     }
 
+    /// Where a player can stand in `volume`: its centre when the floor there is in it, else the
+    /// nearest such place around it (`TriggerVol_MSQ_SecondLevel` lies at the top of a stair, and
+    /// the stair under its centre is 3.5 m below it); the centre when no floor is known.
+    fn volume_spot(&self, volume: &nw_world::collision::QuestVolume) -> Position {
+        /// How far apart the tried places are, and how many go out from the centre each way.
+        const STEP_M: f32 = 1.0;
+        const STEPS: i32 = 12;
+        /// How far over the floor a game master's teleport to the place asks for.
+        const TELEPORT_LIFT_M: f32 = 1.0;
+        /// How far from the centre a landing may be for the search to go on.
+        const FAR_M: f32 = 8.0;
+        let [x, y, z] = volume.centre();
+        let mut offsets: Vec<(i32, i32)> = (-STEPS..=STEPS)
+            .flat_map(|east| (-STEPS..=STEPS).map(move |north| (east, north)))
+            .collect();
+        offsets.sort_by_key(|(east, north)| east * east + north * north);
+        let centre = Position { x, y, z };
+        for (east, north) in offsets {
+            let x = x + east as f32 * STEP_M;
+            let y = y + north as f32 * STEP_M;
+            let Some(floor) = self.ground.floor_at(x, y, z) else {
+                continue;
+            };
+            // A place with no room for a body puts it somewhere else, as a teleport to it
+            // does (a pillar in the middle of `12A_LeaveLochnir`: the floor above).
+            let asked = Position {
+                x,
+                y,
+                z: floor + TELEPORT_LIFT_M,
+            };
+            let landing =
+                nw_sim_core::landing_place(&*self.ground, asked, self.settings.ocean_level_m);
+            // No dry place near: a pool (`TV_17_MSQ_CatacombSwim1`), whose centre a body swims to.
+            let Some(at) = landing.filter(|at| at.horizontal_distance(centre) <= FAR_M) else {
+                break;
+            };
+            if volume.holds_body(
+                [at.x, at.y, at.z],
+                nw_sim_core::character::PLAYER_RADIUS_M,
+                nw_sim_core::character::PLAYER_CAPSULE_LINE_M,
+            ) {
+                return at;
+            }
+        }
+        centre
+    }
+
     /// A point of interest of one of `tags`: a quest volume of the tag, else a place of a
     /// territory that carries it.
     fn walk_to_poi(&self, level: &QuestGuide, tags: &[String]) -> StepPlan {
@@ -1914,9 +2049,8 @@ impl SimWorld {
             .iter()
             .find(|volume| tags.iter().any(|tag| volume.tag.eq_ignore_ascii_case(tag)))
         {
-            let [x, y, z] = volume.centre();
             return StepPlan::Go {
-                at: Position { x, y, z },
+                at: self.volume_spot(volume),
                 territory: None,
             };
         }
@@ -2059,6 +2193,11 @@ impl SimWorld {
         run.living_mobs_of(index)
             .into_iter()
             .filter(|(entity, _)| self.mobs.invulnerable(*entity).is_none())
+            .filter(|(entity, _)| {
+                // The mammoth's opening form is no goal of its stage and has the boss's health.
+                self.mobs.vitals_of(*entity)
+                    != Some(lowercase_crc32("WB_Mammoth_FL_Mahantaram_Focus"))
+            })
             .filter_map(|(entity, _)| {
                 let vitals = self.mobs.vitals_of(entity)?;
                 let mob = self.mobs.get(entity)?;
@@ -2568,9 +2707,10 @@ impl SimWorld {
                     .unwrap_or_default();
                 StepPlan::Stop(
                     Outcome::Broken,
-                    if level.all_spawns.iter().any(counts) {
+                    if let Some(listed) = level.all_spawns.iter().find(|spawn| counts(spawn)) {
+                        let [x, y] = [listed.position[0], listed.position[1]];
                         format!(
-                            "mobs that count as {enemy}{where_} spawn only in encounters the open map does not run"
+                            "mobs that count as {enemy}{where_} spawn only in encounters the open map does not run (listed at {x:.0} {y:.0})"
                         )
                     } else {
                         format!("no mob that counts as {enemy} spawns in the open world{where_}")
@@ -3088,7 +3228,11 @@ impl SimWorld {
             Some(at) if self.walk_runs(number, objective) => steps
                 .iter()
                 .map(|step| {
-                    let plan = self.walk_plan(&content.quest_guide, step, at);
+                    let plan = self.puzzle_turn(
+                        number,
+                        step,
+                        self.walk_plan(&content.quest_guide, step, at),
+                    );
                     let plan = self.equip_from_bag(entity, plan);
                     let plan = self.use_from_bag(entity, plan);
                     let plan = self.skin_from_drop(&content.quest_guide, step, plan);
@@ -3102,6 +3246,7 @@ impl SimWorld {
                     let plan = self.craft_for_event(entity, at, plan);
                     let plan = self.fish_for_catch(&content.quest_guide, entity, step, at, plan);
                     let plan = pvp_for_event(plan);
+                    let plan = walk_for_event(&content.quest_objects, at, plan);
                     let plan = self.song_for_event(entity, plan);
                     let plan = self.lore_for_achievement(plan);
                     let plan = self.trial_for_game_mode(step, plan);
@@ -3111,6 +3256,49 @@ impl SimWorld {
                 .collect(),
             _ => vec![format!("{PLAN_NOT_RUNNING} {objective}")],
         }
+    }
+
+    /// The `!queststep` answer of player `number` for its running quest `objective`: every
+    /// waiting step that an event ends (an object to use, a stone to turn, an item to craft) ends
+    /// as if the player had done it, for a player whom a fault holds at that step. A step to
+    /// walk to, a talk and a kill stay the player's; the answer says so.
+    pub(crate) fn quest_step_lines(
+        &mut self,
+        number: u64,
+        objective: &str,
+        now_ms: u64,
+    ) -> Vec<String> {
+        let at = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get::<super::Body>(entity))
+            .map(|body| body.motion.position());
+        let Some(at) = at.filter(|_| self.walk_runs(number, objective)) else {
+            return vec![format!("{PLAN_NOT_RUNNING} {objective}")];
+        };
+        let content = std::sync::Arc::clone(&self.content);
+        let steps: Vec<WaitingStep> = self
+            .walk_waiting(number)
+            .into_iter()
+            .filter(|step| step.quest.eq_ignore_ascii_case(objective))
+            .collect();
+        steps
+            .iter()
+            .map(
+                |step| match self.walk_plan(&content.quest_guide, step, at) {
+                    StepPlan::Event(flow, count) => {
+                        let played = self.walk_flow(number, &flow, count, now_ms);
+                        tracing::info!(
+                            player = number,
+                            task = step.task,
+                            played,
+                            "quest step by staff"
+                        );
+                        format!("done {}", step.task)
+                    }
+                    _ => format!("the player's own: {}", step.task),
+                },
+            )
+            .collect()
     }
 
     /// `plan`, with a use step whose item is in the bag of player `entity` as the use of its bag
@@ -4032,11 +4220,17 @@ impl SimWorld {
                     || format!("{:08x}", spawn.vitals_id),
                     |(id, _)| id.to_owned(),
                 );
-                let within = encounter
-                    .as_deref()
-                    .and_then(|slice| {
-                        self.open_world_encounter_of_slice(slice, position_of(spawn.position))
-                    })
+                let fight = encounter.as_deref().and_then(|slice| {
+                    self.open_world_encounter_of_slice(slice, position_of(spawn.position))
+                });
+                // A spawn listed at the root of its encounter, far under or over the fight
+                // (`WorldEvent_SpawnGroup_Single_10223`: its boss on a tower's top, its root at
+                // the foot), is fought in the middle of the volume.
+                let place = fight
+                    .map(super::dungeon_script::volume_middle)
+                    .filter(|middle| (middle.z - spawn.position[2]).abs() > OTHER_FLOOR_M)
+                    .unwrap_or_else(|| position_of(spawn.position));
+                let within = fight
                     .map(|encounter| {
                         let levels = super::dungeon_script::volume_levels(encounter)
                             .map(|(low, high)| format!(" {PLAN_LEVELS} {low:.1} {high:.1}"))
@@ -4057,7 +4251,7 @@ impl SimWorld {
                     .collect();
                 format!(
                     "{PLAN_KILL} {vitals} {count} at {}{}{}{within}{touches}",
-                    at(&position_of(spawn.position)),
+                    at(&place),
                     territory(entered),
                     if *spawned {
                         String::new()
@@ -5219,6 +5413,12 @@ mod tests {
             [format!("plan y_turn gather {STONE} 1 again")],
             "one turn done: one gather left"
         );
+        assert_eq!(
+            world.quest_step_lines(1, "walk_none", NOW),
+            ["not running walk_none"]
+        );
+        assert_eq!(world.quest_step_lines(1, QUEST, NOW), ["done y_turn"]);
+        assert!(world.walk_finished(1, QUEST), "staff ended its last step");
     }
 
     #[test]
@@ -7729,6 +7929,118 @@ mod tests {
             pvp_for_event(StepPlan::Event(FlowEvent::GameEvent("Other".to_owned()), 1)),
             StepPlan::Event(FlowEvent::GameEvent("Other".to_owned()), 1)
         );
+    }
+
+    /// The corruption trail of `Quest_28002`: its step is over when the player comes near.
+    #[test]
+    fn a_step_of_an_object_that_detects_the_player_is_the_walk_to_the_nearest_one() {
+        use nw_content::gathering::{DetectionSpheres, Gatherable, Gatherables};
+        use nw_world::records::GatherablePoint;
+        const TRAIL: &str = "17_IQ_CorruptionTrail_01";
+        const TRAIL_EVENT: &str = "IO_17_IQ_CorruptionTrail_01";
+        const RADIUS_M: f32 = 9.0;
+        let gatherables = Gatherables::build([Gatherable {
+            id: TRAIL.to_owned(),
+            gather_ms: 1_000,
+            respawn_ms: (1_000, 1_000),
+            loot_table: None,
+            loot_container: false,
+            tradeskill: Some("None".to_owned()),
+            tool_required: false,
+            by_hand: true,
+            game_event: Some(TRAIL_EVENT.to_owned()),
+            action: None,
+            fragment: None,
+        }]);
+        let objects = |spheres: &DetectionSpheres| {
+            QuestObjects::build(
+                &[90.0, 40.0].map(|x| GatherablePoint {
+                    gatherable_id: lowercase_crc32(TRAIL),
+                    position: [x, 0.0, 0.0],
+                    ..GatherablePoint::default()
+                }),
+                &gatherables,
+                spheres,
+                &std::collections::HashSet::from([TRAIL.to_lowercase()]),
+                &[],
+            )
+        };
+        let from = Position {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let step = || StepPlan::Event(FlowEvent::GameEvent(TRAIL.to_owned()), 1);
+        let detecting = objects(&DetectionSpheres::build([(TRAIL.to_owned(), RADIUS_M)]));
+        assert_eq!(
+            walk_for_event(&detecting, from, step()),
+            StepPlan::Go {
+                at: Position { x: 40.0, ..from },
+                territory: None,
+            }
+        );
+        assert_eq!(
+            walk_for_event(&objects(&DetectionSpheres::default()), from, step()),
+            step(),
+            "an object without a sphere is not walked to"
+        );
+    }
+
+    /// The trail of `Quest_28002`: one gatherable, a capital of another variant on each point.
+    #[test]
+    fn each_variant_of_a_gatherable_that_quests_count_is_its_own_step() {
+        use nw_content::gathering::{DetectionSpheres, Gatherable, Gatherables};
+        use nw_world::records::{Capital, GatherablePoint};
+        const TRAIL: &str = "17_IQ_CorruptionTrail_01";
+        const NEXT: &str = "17_IQ_CorruptionTrail_02";
+        let gatherables = Gatherables::build([Gatherable {
+            id: TRAIL.to_owned(),
+            gather_ms: 1_000,
+            respawn_ms: (1_000, 1_000),
+            loot_table: None,
+            loot_container: false,
+            tradeskill: Some("None".to_owned()),
+            tool_required: false,
+            by_hand: true,
+            game_event: Some("IO_17_IQ_CorruptionTrail_01".to_owned()),
+            action: None,
+            fragment: None,
+        }]);
+        let places = [(TRAIL, 10.0), (NEXT, 40.0)];
+        let objects = QuestObjects::build(
+            &places.map(|(_, x)| GatherablePoint {
+                gatherable_id: lowercase_crc32(TRAIL),
+                position: [x, 0.0, 0.0],
+                ..GatherablePoint::default()
+            }),
+            &gatherables,
+            &DetectionSpheres::build([(TRAIL.to_owned(), 9.0)]),
+            &places.iter().map(|(id, _)| id.to_lowercase()).collect(),
+            &places.map(|(id, x)| Capital {
+                variant_name: Some(id.to_owned()),
+                position: [x, 0.0, 0.0],
+                ..Capital::default()
+            }),
+        );
+        let from = Position {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        for (id, x) in places {
+            assert_eq!(
+                walk_for_event(
+                    &objects,
+                    from,
+                    StepPlan::Event(FlowEvent::GameEvent(id.to_owned()), 1)
+                ),
+                StepPlan::Go {
+                    at: Position { x, ..from },
+                    territory: None,
+                },
+                "{id}"
+            );
+        }
     }
 
     /// Retail `06a_ts_02_forgesword` 79.0 s: the family step `SwordAbilityTable` (item

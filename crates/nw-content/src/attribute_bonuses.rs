@@ -17,8 +17,12 @@
 
 use std::collections::HashMap;
 
+use nw_formats::objectstream::lowercase_crc32;
+
 use crate::Tables;
 use crate::character_points::ATTRIBUTE_NAMES;
+use crate::generated::AbilityData;
+use crate::passive_abilities::{events_of, list_of, stack_max_of, stands};
 
 /// Separates the abilities of an `EquipAbilities` cell.
 const ABILITY_SEPARATOR: char = ',';
@@ -41,6 +45,108 @@ impl AbilityStats {
             mana_rate: self.mana_rate + other.mana_rate,
             cooldown: self.cooldown + other.cooldown,
         }
+    }
+}
+
+/// What the held abilities change all the time: the cells that no event asks for. Each is a share.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StandingStats {
+    /// `MaxHealth`.
+    pub max_health: f64,
+    /// `MaxStaminaMod` of the worn perks' affixes ([`crate::perk_effects::PerkEffects::stamina_of`]).
+    pub max_stamina: f64,
+    /// `StaminaRate` of the worn perks' affixes
+    /// ([`crate::perk_effects::PerkEffects::body_of`]).
+    pub stamina_rate: f64,
+    /// `ManaRate`, as the stamina rate.
+    pub mana_rate: f64,
+    /// `PhysicalArmor`.
+    pub physical_armor: f64,
+    /// `ElementalArmor`.
+    pub elemental_armor: f64,
+    /// `ConsumableHealMod`.
+    pub consumable_heal: f64,
+    /// `CooldownTimer` of a row with no event and `CDRImmediatelyOptions` `ActiveWeapon`: added to
+    /// every cooldown of the held weapon's abilities (`Ability_Perk_Earring_CDR`, -0.0786).
+    pub weapon_cooldown: f64,
+    /// The same of a row that names one cooldown (`AbilitySpecific` with a `CooldownId`), by CRC-32
+    /// of the lowercase id.
+    pub named_cooldowns: Vec<(u32, f64)>,
+    /// What the worn perks' affixes add to the hits of each damage type (`IntID`) and take from
+    /// those taken ([`crate::perk_effects::PerkEffects::type_stats_of`]).
+    pub by_type: crate::perk_effects::TypeStats,
+}
+
+impl StandingStats {
+    /// Adds `scale` times `other`.
+    fn add(&mut self, other: &Self, scale: f64) {
+        self.max_health += other.max_health * scale;
+        self.physical_armor += other.physical_armor * scale;
+        self.elemental_armor += other.elemental_armor * scale;
+        self.consumable_heal += other.consumable_heal * scale;
+        self.weapon_cooldown += other.weapon_cooldown * scale;
+        self.named_cooldowns.extend(
+            other
+                .named_cooldowns
+                .iter()
+                .map(|(cooldown, share)| (*cooldown, share * scale)),
+        );
+    }
+
+    /// The share it adds to the cooldown of ability `ability` (CRC-32 of the lowercase id), one
+    /// of a weapon's (`of_weapon`).
+    pub fn cooldown_share(&self, ability: u32, of_weapon: bool) -> f64 {
+        let named: f64 = self
+            .named_cooldowns
+            .iter()
+            .filter(|(cooldown, _)| *cooldown == ability)
+            .map(|(_, share)| share)
+            .sum();
+        named + if of_weapon { self.weapon_cooldown } else { 0.0 }
+    }
+}
+
+/// The standing change of one ability.
+#[derive(Debug, Clone, PartialEq)]
+struct StandingRow {
+    stats: StandingStats,
+    /// It counts only in one of these equip loads (`EquipLoadCategory`); empty: in each.
+    loads: Vec<String>,
+    /// How many held copies count.
+    stack_max: u32,
+}
+
+impl StandingRow {
+    /// The change of `row`; `None` for a row without one.
+    fn of(row: &AbilityData) -> Option<Self> {
+        if !stands(row) {
+            return None;
+        }
+        let mut stats = StandingStats {
+            max_health: row.max_health.unwrap_or_default(),
+            physical_armor: row.physical_armor.unwrap_or_default(),
+            elemental_armor: row.elemental_armor.unwrap_or_default(),
+            consumable_heal: row.consumable_heal_mod.unwrap_or_default(),
+            ..StandingStats::default()
+        };
+        let share = row.cooldown_timer.unwrap_or_default();
+        if share != 0.0 && events_of(row).is_empty() {
+            match (
+                row.cdr_immediately_options.as_deref().map(str::trim),
+                row.cooldown_id.as_deref().map(str::trim),
+            ) {
+                (Some("ActiveWeapon"), _) => stats.weapon_cooldown = share,
+                (Some("AbilitySpecific"), Some(id)) if !id.is_empty() => {
+                    stats.named_cooldowns.push((lowercase_crc32(id), share));
+                }
+                _ => {}
+            }
+        }
+        (stats != StandingStats::default()).then(|| Self {
+            stats,
+            loads: list_of(row.equip_load_category.as_deref()),
+            stack_max: stack_max_of(row),
+        })
     }
 }
 
@@ -74,6 +180,8 @@ pub struct AttributeBonuses {
     /// 2 and `Upgrade_Musket_Shooters_ShootMore` 2 (`Ability_Musket_ShootersStance`),
     /// `Upgrade_Musket_DoubleTrap` 1 (`Ability_Musket_Traps`); no other row.
     free_cooldowns: HashMap<String, (String, u32)>,
+    /// The standing changes of the abilities, by lowercase `AbilityID`.
+    standing: HashMap<String, StandingRow>,
 }
 
 impl AttributeBonuses {
@@ -133,6 +241,49 @@ impl AttributeBonuses {
         Self::build(thresholds, stats)
             .with_equip_effects(equip_effects)
             .with_free_cooldowns(free_cooldowns)
+            .with_standing(tables.ability_data.iter().flat_map(|table| &table.rows))
+    }
+
+    /// These bonuses with the standing changes of `rows` ([`StandingStats`]).
+    #[must_use]
+    pub fn with_standing<'a>(mut self, rows: impl IntoIterator<Item = &'a AbilityData>) -> Self {
+        self.standing = rows
+            .into_iter()
+            .filter_map(|row| Some((row.ability_id.to_lowercase(), StandingRow::of(row)?)))
+            .collect();
+        self
+    }
+
+    /// What `abilities` (any case, a copy per entry) change all the time in the equip load
+    /// `load`; `potency` is the strength of an ability's worn perk. Copies count up to the
+    /// ability's `IsStackableMax`.
+    pub fn standing_of<'a>(
+        &self,
+        abilities: impl IntoIterator<Item = &'a str>,
+        load: Option<&str>,
+        potency: impl Fn(&str) -> f64,
+    ) -> StandingStats {
+        let mut copies: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        for ability in abilities {
+            let id = ability.to_lowercase();
+            if self.standing.contains_key(&id) {
+                *copies.entry(id).or_default() += 1;
+            }
+        }
+        let mut sum = StandingStats::default();
+        for (id, count) in copies {
+            let row = &self.standing[&id];
+            let in_load = row.loads.is_empty()
+                || load
+                    .is_some_and(|load| row.loads.iter().any(|own| own.eq_ignore_ascii_case(load)));
+            if in_load {
+                sum.add(
+                    &row.stats,
+                    f64::from(count.min(row.stack_max)) * potency(&id),
+                );
+            }
+        }
+        sum
     }
 
     /// These bonuses with the free cooldowns `free` (ability id, its `CooldownID` and
@@ -209,6 +360,7 @@ impl AttributeBonuses {
                 .collect(),
             equip_effects: HashMap::new(),
             free_cooldowns: HashMap::new(),
+            standing: HashMap::new(),
         }
     }
 

@@ -14,7 +14,9 @@ use crate::options::LaunchOptions;
 use crate::server::api_base_url;
 
 /// Folder under the user config folder.
-pub const SETTINGS_DIR: &str = "blighted-launcher";
+pub const SETTINGS_DIR: &str = "phallonworld-launcher";
+/// The folder an earlier version of this launcher used; its content moves to [`SETTINGS_DIR`].
+const EARLIER_SETTINGS_DIR: &str = "blighted-launcher";
 /// Settings file name.
 pub const SETTINGS_FILE: &str = "settings.json";
 /// File mode of the settings file on Unix: owner read and write only.
@@ -199,10 +201,21 @@ fn config_dir(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     }
 }
 
-/// `<user config folder>/blighted-launcher/settings.json`.
+/// The settings folder in the user config folder `config`. The folder of an earlier version is
+/// renamed, with the login and the Proton prefix in it; when that fails it stays in use.
+fn settings_dir_in(config: &std::path::Path) -> PathBuf {
+    let dir = config.join(SETTINGS_DIR);
+    let earlier = config.join(EARLIER_SETTINGS_DIR);
+    if !dir.exists() && earlier.is_dir() && std::fs::rename(&earlier, &dir).is_err() {
+        return earlier;
+    }
+    dir
+}
+
+/// `<user config folder>/phallonworld-launcher/settings.json`.
 pub fn default_settings_path() -> Result<PathBuf, SettingsError> {
     config_dir(|name| std::env::var(name).ok())
-        .map(|dir| dir.join(SETTINGS_DIR).join(SETTINGS_FILE))
+        .map(|dir| settings_dir_in(&dir).join(SETTINGS_FILE))
         .ok_or(SettingsError::NoConfigDir)
 }
 
@@ -436,7 +449,7 @@ mod tests {
             selected: Some("example.org".to_owned()),
             theme: ThemeChoice::Day,
             options: LaunchOptions {
-                game_exe: "/g/BlightedNewWorld.exe".to_owned(),
+                game_exe: "/g/PhallonWorld.exe".to_owned(),
                 environment: "DXVK_HUD=fps".to_owned(),
                 ..LaunchOptions::default()
             },
@@ -445,6 +458,25 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    #[test]
+    fn the_folder_of_an_earlier_version_moves_once() {
+        let config = tempfile::tempdir().expect("dir");
+        let earlier = config.path().join(EARLIER_SETTINGS_DIR);
+        std::fs::create_dir(&earlier).expect("earlier");
+        std::fs::write(earlier.join(SETTINGS_FILE), "mine").expect("settings");
+        let dir = settings_dir_in(config.path());
+        assert_eq!(dir, config.path().join(SETTINGS_DIR));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(SETTINGS_FILE)).expect("read"),
+            "mine"
+        );
+        assert!(!earlier.exists());
+        // A folder that comes back does not replace the one in use.
+        std::fs::create_dir(&earlier).expect("again");
+        assert_eq!(settings_dir_in(config.path()), dir);
+        assert!(earlier.exists());
+    }
+
     #[test]
     fn config_dir_follows_xdg() {
         let lookup = |pairs: &'static [(&'static str, &'static str)]| {

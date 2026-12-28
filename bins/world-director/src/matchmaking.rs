@@ -52,7 +52,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use nw_bus::{BusId, MatchPlace, QueueJoin, QueueNews, QueueNewsKind, SimSlot};
+use nw_bus::{BusId, DuelCall, MatchPlace, QueueJoin, QueueNews, QueueNewsKind, SimSlot};
 use std::collections::HashMap;
 
 use nw_content::instances::{
@@ -328,6 +328,10 @@ pub struct Matchmaker {
     proposals: Vec<Proposal>,
     /// Unix ms of the first step that saw each queued player.
     waiting_since: HashMap<Uuid, u64>,
+    /// The duels whose arena match opens, by match.
+    duels: Vec<(Uuid, DuelCall)>,
+    /// The sim each open duel match came from, by instance.
+    duel_sims: HashMap<Uuid, BusId>,
 }
 
 impl Matchmaker {
@@ -369,6 +373,86 @@ impl Matchmaker {
             .filter(|join| join.character != character)
             .collect();
         self.requeue(others)
+    }
+
+    /// Two players accepted a duel: their match `match_id` opens at once. A player of it that
+    /// queued leaves the queue.
+    pub fn duel(&mut self, call: DuelCall, match_id: Uuid) -> Vec<Outcome> {
+        let mut outcomes: Vec<Outcome> = call
+            .players
+            .iter()
+            .flat_map(|character| self.leave(*character))
+            .collect();
+        tracing::info!(%match_id, level = %call.level, "duel goes to the arena");
+        outcomes.push(Outcome::Open(MatchOpening {
+            match_id,
+            game_mode: call.game_mode.clone(),
+            level: call.level.clone(),
+            members: call.players.to_vec(),
+        }));
+        self.duels.push((match_id, call));
+        outcomes
+    }
+
+    /// The duel match `match_id` opened, or did not: its sim gets the two places, or the news
+    /// that no arena opened. `None` when the match is no duel.
+    fn duel_opened(
+        &mut self,
+        match_id: Uuid,
+        opened: Option<&OpenedMatch>,
+    ) -> Option<Vec<Outcome>> {
+        let index = self.duels.iter().position(|(id, _)| *id == match_id)?;
+        let (_, call) = self.duels.remove(index);
+        let [player, opponent] = call.players;
+        let kind = match opened {
+            None => QueueNewsKind::DuelNotOpened { opponent },
+            Some(opened) => {
+                self.duel_sims.insert(opened.instance, call.sim.clone());
+                let place = |team: u8| MatchPlace {
+                    match_id,
+                    instance: opened.instance,
+                    sim: opened.sim.clone(),
+                    phase: opened.phase,
+                    level: call.level.clone(),
+                    team,
+                    place: 0,
+                };
+                QueueNewsKind::DuelReady {
+                    opponent,
+                    places: Box::new([place(0), place(1)]),
+                }
+            }
+        };
+        Some(vec![Outcome::News {
+            sim: call.sim,
+            news: QueueNews {
+                character: player,
+                game_mode: call.game_mode,
+                kind,
+            },
+        }])
+    }
+
+    /// `winner` beat `loser` in the match of `instance`: the sim the duel came from hears it
+    /// once; a match of the queue has none.
+    pub fn duel_won(&mut self, instance: Uuid, winner: Uuid, loser: Uuid) -> Vec<Outcome> {
+        self.duel_sims
+            .remove(&instance)
+            .map(|sim| Outcome::News {
+                sim,
+                news: QueueNews {
+                    character: winner,
+                    game_mode: String::new(),
+                    kind: QueueNewsKind::DuelWon { loser },
+                },
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// The instance `instance` ended: no result of a duel comes from it any more.
+    pub fn duel_ended(&mut self, instance: Uuid) {
+        self.duel_sims.remove(&instance);
     }
 
     /// Player `character` accepted match `match_id`: in an arena match the count goes to every
@@ -413,6 +497,9 @@ impl Matchmaker {
     /// that accepted already their place), or the match is cancelled and every player stays
     /// queued.
     pub fn opened(&mut self, match_id: Uuid, opened: Option<OpenedMatch>) -> Vec<Outcome> {
+        if let Some(outcomes) = self.duel_opened(match_id, opened.as_ref()) {
+            return outcomes;
+        }
         let Some(index) = self
             .proposals
             .iter()
@@ -653,7 +740,16 @@ impl Matchmaker {
             .ok()
             .filter(|size| *size > 0)?;
         let mut teams: Vec<Vec<QueueJoin>> = vec![Vec::new(); team_count];
-        for unit in self.units(game_mode) {
+        // A group bigger than a team (two friends at the 1v1 arena) never fits whole: its players
+        // queue one by one then, and may meet each other.
+        let units = self.units(game_mode).into_iter().flat_map(|unit| {
+            if unit.len() > team_size {
+                unit.into_iter().map(|join| vec![join]).collect()
+            } else {
+                vec![unit]
+            }
+        });
+        for unit in units {
             let healers = unit.iter().filter(|join| join.role == HEALER_ROLE).count();
             let fits = |team: &Vec<QueueJoin>| {
                 team.len() + unit.len() <= team_size
@@ -721,6 +817,7 @@ impl Matchmaker {
         self.proposals
             .iter()
             .any(|proposal| proposal.id == match_id)
+            || self.duels.iter().any(|(id, _)| *id == match_id)
     }
 }
 
@@ -1247,5 +1344,84 @@ mod tests {
         );
         assert_eq!(opening.level, "nw_dungeon_windsward_00");
         assert_eq!(opening.members.len(), 5);
+    }
+
+    #[test]
+    fn a_duel_opens_at_once_and_its_result_goes_to_its_sim_once() {
+        let sim = BusId::try_from("sim-1".to_owned()).expect("id");
+        let players = [Uuid::from_u128(71), Uuid::from_u128(72)];
+        let (match_id, instance) = (Uuid::from_u128(73), Uuid::from_u128(74));
+        let call = DuelCall {
+            sim: sim.clone(),
+            game_mode: ARENA.to_owned(),
+            level: LEVEL.to_owned(),
+            players,
+        };
+        let opened = OpenedMatch {
+            instance,
+            sim: SimSlot {
+                id: BusId::try_from("inst-1".to_owned()).expect("id"),
+                generation: 1,
+            },
+            phase: 5,
+        };
+        let mut matchmaker = Matchmaker::default();
+        let outcomes = matchmaker.duel(call.clone(), match_id);
+        assert!(
+            matches!(&outcomes[..], [Outcome::Open(opening)] if opening.members == players),
+            "{outcomes:?}"
+        );
+        assert!(matchmaker.holds(match_id), "it may wait for a starting sim");
+        let outcomes = matchmaker.opened(match_id, Some(opened));
+        let [Outcome::News { sim: to, news }] = &outcomes[..] else {
+            panic!("{outcomes:?}");
+        };
+        assert_eq!((to, news.character), (&sim, players[0]));
+        let QueueNewsKind::DuelReady { opponent, places } = &news.kind else {
+            panic!("{news:?}");
+        };
+        assert_eq!(*opponent, players[1]);
+        assert_eq!((places[0].team, places[1].team), (0, 1));
+        assert!(!matchmaker.holds(match_id));
+        let won = matchmaker.duel_won(instance, players[1], players[0]);
+        assert!(
+            matches!(&won[..], [Outcome::News { sim: to, news }]
+                if *to == sim
+                    && news.character == players[1]
+                    && news.kind == (QueueNewsKind::DuelWon { loser: players[0] })),
+            "{won:?}"
+        );
+        assert!(
+            matchmaker
+                .duel_won(instance, players[1], players[0])
+                .is_empty()
+        );
+        matchmaker.duel(call, match_id);
+        let outcomes = matchmaker.opened(match_id, None);
+        assert!(
+            matches!(&outcomes[..], [Outcome::News { news, .. }]
+                if news.kind == (QueueNewsKind::DuelNotOpened { opponent: players[1] })),
+            "{outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn two_friends_of_one_group_meet_in_the_one_versus_one_arena() {
+        let mut matchmaker = Matchmaker::default();
+        for number in [81, 82] {
+            matchmaker.join(QueueJoin {
+                character: Uuid::from_u128(number),
+                sim: BusId::try_from("sim-1".to_owned()).expect("id"),
+                group: Some(Uuid::from_u128(80)),
+                role: DPS_ROLE,
+                game_mode: ARENA.to_owned(),
+                level: LEVEL.to_owned(),
+                fill: true,
+                instance_game_mode: None,
+            });
+        }
+        matchmaker.tick(&ONE_VS_ONE, NOW_MS, || Uuid::from_u128(83));
+        assert!(matchmaker.holds(Uuid::from_u128(83)));
+        assert_eq!(matchmaker.queued(), 0);
     }
 }

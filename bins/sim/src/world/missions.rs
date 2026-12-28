@@ -63,8 +63,12 @@ impl SimWorld {
             .world
             .get::<Body>(entity)
             .map(|body| body.motion.position());
+        let claim_here = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| claim_of(&player.territories, &self.content.charting));
         let provider = at
-            .and_then(|at| self.zone_plot_near(at))
+            .and_then(|at| self.zone_plot_near(at, claim_here))
             .unwrap_or(request.target);
         // A town project board's name starts with the NPC mark too (live 2026-11-14: taken for a
         // faction board, it offered a player with no faction nothing, with an expiry).
@@ -72,6 +76,9 @@ impl SimWorld {
             && name
                 .first()
                 .is_some_and(|byte| char::from(*byte) == NPC_NAME_MARK);
+        if faction_board && let Some(territory) = claim_here {
+            self.turn_in_faction_missions_here(entity, number, provider, territory);
+        }
         let (expiration_ns, elements) = if faction_board {
             self.faction_offers(entity, provider, now_ms)
         } else {
@@ -114,17 +121,78 @@ impl SimWorld {
             component: OBJECTIVE_INTERACTOR_COMPONENT,
             state: MemberState::ObjectiveInteractor(state),
         });
+        // The war boards offer no use while no war is on (player report 2026-12-27), so the town
+        // project board takes an earned region too.
+        if !faction_board && let Some(territory) = claim {
+            self.region_board_used(entity, territory);
+        }
     }
 
-    /// The raw id of the zone capital plot nearest to `at`: the provider retail names for a
-    /// board in that zone (Inferred: both retail Windsward boards named the nearest one,
-    /// `Zone_CapitalPlot_SouthWindsward`, 690 m from the town board).
-    fn zone_plot_near(&self, at: Position) -> Option<[u8; MISSION_BOARD_ID_LEN]> {
+    /// Every faction mission of player `number` (`entity`) that waits for its turn-in names the
+    /// board `provider` of `territory`, which the player opens: the client offers the turn-in
+    /// there, wherever the mission was taken (asked by the user 2026-12-26: the texts of some
+    /// missions say any faction vendor). The take itself, and so the reward, stays.
+    fn turn_in_faction_missions_here(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        provider: [u8; MISSION_BOARD_ID_LEN],
+        territory: u16,
+    ) {
+        let waiting: Vec<String> = self
+            .quests_of_player(number)
+            .iter()
+            .filter(|quest| {
+                self.content
+                    .quests
+                    .mission(&quest.def.id)
+                    .is_some_and(|mission| mission.required_faction.is_some())
+                    && TURN_IN_TAGS
+                        .iter()
+                        .any(|tag| quest.run.enables_interact(tag))
+            })
+            .map(|quest| quest.def.id.clone())
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        if let Some(mut player) = self.world.get_mut::<Player>(entity)
+            && let Some(journal) = player.quest.as_mut()
+        {
+            let changed = journal.turn_in_at(&waiting, provider, territory);
+            tracing::info!(
+                player = number,
+                ?waiting,
+                changed,
+                "finished faction missions can be turned in here"
+            );
+        }
+    }
+
+    /// The raw id of the zone capital plot of claim `claim`, the nearest to `at` of several: the
+    /// provider retail names for a board in that zone (Inferred: both retail Windsward boards
+    /// named `Zone_CapitalPlot_SouthWindsward`, 690 m from the town board). With no plot in the
+    /// claim, the nearest of all. Live 2026-12-25: a representative in Everfall stands nearer to
+    /// Windsward's plot; its missions named Windsward and could be turned in nowhere.
+    fn zone_plot_near(
+        &self,
+        at: Position,
+        claim: Option<u16>,
+    ) -> Option<[u8; MISSION_BOARD_ID_LEN]> {
         let distance = |place: &[f32; 3]| (place[0] - at.x).powi(2) + (place[1] - at.y).powi(2);
-        self.content
+        let content = &self.content;
+        let in_claim = |place: &[f32; 3]| {
+            let areas = content.territory_map.territories_at(place[0], place[1]);
+            claim.is_some() && claim_of(&areas, &content.charting) == claim
+        };
+        content
             .zone_plots
             .iter()
-            .min_by(|a, b| distance(&a.0).total_cmp(&distance(&b.0)))
+            .min_by(|a, b| {
+                (!in_claim(&a.0))
+                    .cmp(&!in_claim(&b.0))
+                    .then(distance(&a.0).total_cmp(&distance(&b.0)))
+            })
             .map(|(_, id)| *id)
     }
 

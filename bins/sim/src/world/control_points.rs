@@ -29,8 +29,8 @@
 //! [`KIND_OPEN`] when it may be taken and [`KIND_CAPTURING`] while a faction takes it; the value
 //! is the capturing faction, the hot data the capture percent. One PvP-flagged player took a
 //! fort in [`FORT_CAPTURE_MS`] (600 s; another capture took 552 s), about one percent every
-//! six seconds, and the progress falls about as fast with no capturer in. A fort captured
-//! outside the race window locks for one hour, its lock timer counted from the lock anchor
+//! six seconds, and the progress falls about as fast with no capturer in. Retail
+//! locks a fort captured outside the race window for one hour, its lock timer counted from the lock anchor
 //! (Observed: anchor + 6,690 s = capture + 3,599 s); a fort captured in the window stays open.
 //! The capture shape is the slice's `FactionControlDetectionVolume`, a sphere of
 //! [`FORT_RADIUS_M`] (Observed, `factioncontrol_capturepoint.dynamicslice`).
@@ -40,11 +40,25 @@
 //! get the fort's territory buff (Observed value; Inferred scope: the open world sims only, as
 //! the capture tick).
 //!
-//! **Towers** (Observed): active only in the race window of their territory
-//! ([`nw_db::in_race_window`]); a tower's owner counts only in the window it was taken in. The
+//! **Towers**: retail has them active only in the race window of their territory
+//! ([`nw_db::in_race_window`]) and without an owner outside it (Observed). This server's own rule
+//! (2026-12-26, its owner's wish: no wars here, so no window ever opens): a tower may be taken at
+//! any time but in a conflict. Its influence and bonus still count only in a race window
+//! ([`nw_db::control_points`]). The
 //! capture shape is the slice's `CaptureRadiusDetectionShape`, a cylinder of [`TOWER_RADIUS_M`]
 //! and [`TOWER_HEIGHT_M`] (Observed, `factioncontrol_capturepoint_flag_01`). No 333 of a tower is
-//! in any ledger, so a tower shows only in the claims' list.
+//! in any ledger, so a tower shows only in the claims' list, and the client drew no sign of a
+//! running capture (user report 2026-12-27). So this server tells each player at a tower in its
+//! chat how the capture stands ([`TowerNews`]).
+//!
+//! **Locks** (this server's own rule, 2026-12-26, its owner's wish; retail locks a fort alone, and
+//! not in the race window): every taken fort and tower locks to its faction for one hour
+//! ([`FORT_LOCK_MS`]), then has no owner and may be taken again at once, by the same faction too.
+//! A faction that holds the fort and every tower of a territory at one time does not lose them
+//! after their hour: it keeps each until another faction takes it (each unlocks after its hour
+//! as ever) or the daily reset (05:00 in the server's region, [`SimWorld::region_clock`]) frees
+//! it. [`ControlPoint::locked_until_ms`] holds the end of the ownership, and the lock is the
+//! first hour after [`ControlPoint::captured_ms`] ([`lock_end_ms`]).
 //!
 //! **Capture rule** (Inferred, from the observed rates and the tower table's
 //! `CaptureTimeInSeconds`, `CaptureTimeMinimum` and `CaptureMaxPlayerDelta`): only living
@@ -61,7 +75,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nw_db::{ControlPoint, FORT_LOCK_MS, FORT_POINTS, RACE_WINDOW_MS, in_race_window, is_tower};
+use nw_content::resets::ResetCycle;
+use nw_db::{ControlPoint, FORT_LOCK_MS, FORT_POINTS, is_tower};
 use nw_messages::position::{PositionInTheWorldReplicatedState, WorldPosition};
 use nw_messages::war_states::{CAPTURE_POINT_CAPTURING, CAPTURE_POINT_OPEN, CapturePointCold};
 use nw_messages::{
@@ -246,8 +261,96 @@ struct FortEntity {
 pub(super) struct FactionControl {
     runs: BTreeMap<u8, CaptureRun>,
     forts: BTreeMap<u8, FortEntity>,
+    /// What each player at a tower was last told, by (entry, player number).
+    told: BTreeMap<(u8, u64), TowerNews>,
+    /// When the shown capture timer of each capturer of a tower ends (Unix ms), as `told`.
+    timers: BTreeMap<(u8, u64), u64>,
     next_tick_ms: u64,
 }
+
+/// How the capture of a tower stands for a player at it: its chat line goes when this changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TowerNews {
+    /// In a conflict of its territory.
+    Closed,
+    /// Locked to a faction; whether it is the player's.
+    Locked { faction: u8, own: bool },
+    /// The player has no faction.
+    NoFaction,
+    /// The player's PvP flag is off.
+    NoFlag,
+    /// The player's faction holds it past its lock.
+    Held,
+    /// As many players of two factions are in it.
+    Even,
+    /// The capture falls back; whether it was the player's faction's.
+    Falling { own: bool },
+    /// A faction takes it: so many quarters are done.
+    Capturing {
+        faction: u8,
+        own: bool,
+        quarters: u8,
+    },
+}
+
+impl TowerNews {
+    /// Its chat line; `lock_minutes` is what is left of a lock, `left_s` of the capture.
+    fn line(self, lock_minutes: u64, left_s: u64) -> String {
+        let name = |faction| nw_content::factions::faction_name(faction).unwrap_or("other");
+        match self {
+            Self::Closed => "This influence tower is closed during the conflict.".to_owned(),
+            Self::Locked { own: true, .. } => format!(
+                "Influence tower captured! It belongs to your faction and is locked for {lock_minutes} min."
+            ),
+            Self::Locked { faction, .. } => format!(
+                "This influence tower belongs to the {} faction and is locked for {lock_minutes} min.",
+                name(faction)
+            ),
+            Self::NoFaction => "Join a faction to capture this influence tower.".to_owned(),
+            Self::NoFlag => "Turn on your PvP flag to capture this influence tower.".to_owned(),
+            Self::Held => "Your faction already holds this influence tower.".to_owned(),
+            Self::Even => {
+                "The capture is on hold: two factions have equal numbers here.".to_owned()
+            }
+            Self::Falling { own: true } => {
+                "Your capture is falling back: another faction has more players here.".to_owned()
+            }
+            Self::Falling { own: false } => {
+                "You are pushing back another faction's capture of this tower.".to_owned()
+            }
+            Self::Capturing {
+                own: true,
+                quarters: 0,
+                ..
+            } => {
+                format!("Influence tower: capture started, {left_s} s to go. Stay near it.")
+            }
+            Self::Capturing {
+                own: true,
+                quarters,
+                ..
+            } => {
+                format!(
+                    "Influence tower: {}% captured, {left_s} s to go.",
+                    u32::from(quarters) * 25
+                )
+            }
+            Self::Capturing {
+                faction, quarters, ..
+            } => format!(
+                "The {} faction is capturing this influence tower: {}%.",
+                name(faction),
+                u32::from(quarters) * 25
+            ),
+        }
+    }
+}
+
+/// The effect whose icon, a clock with its time left, a capturer of a tower sees while the capture
+/// runs: a timer of the game data that does nothing (its name is blank).
+const CAPTURE_TIMER: &str = "TSE_LowPrio_Timer";
+/// The shown timer is set again when it is off by more than this.
+const TIMER_SLACK_MS: u64 = 2_500;
 
 /// How a point is taken.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -302,6 +405,11 @@ impl Shape {
         let percent = progress * WHOLE_PERCENT / self.capture_ms.max(1);
         u8::try_from(percent.min(TOP_PERCENT)).unwrap_or(u8::MAX)
     }
+}
+
+/// When the lock of the taken point `point` ends, Unix ms.
+const fn lock_end_ms(point: &ControlPoint) -> u64 {
+    point.captured_ms.saturating_add(FORT_LOCK_MS)
 }
 
 /// The faction that leads among `counts` (players of factions 1 to 3) and its lead; `None`
@@ -421,17 +529,11 @@ impl SimWorld {
         let stored = self.territories.control().points.get(&entry);
         let conflict = self.territories.conflict(territory);
         let in_conflict = conflict.is_some_and(|conflict| conflict.conflict_faction != NO_FACTION);
-        let next_slot = conflict.map_or(0, |conflict| conflict.next_slot_ms);
-        if is_tower(entry) {
-            let window = in_race_window(next_slot, now_ms) && !in_conflict;
-            let owner = stored
-                .filter(|point| window && point.captured_ms + RACE_WINDOW_MS >= next_slot)
-                .map_or(NO_FACTION, |point| point.owner);
-            return (owner, window, false);
-        }
-        let owner = stored.map_or(NO_FACTION, |point| point.owner);
-        let locked = stored.is_some_and(|point| point.locked_until_ms > now_ms)
-            || self.war_holds_fort(territory, now_ms);
+        let held = stored.filter(|point| point.locked_until_ms > now_ms);
+        let owner = held.map_or(NO_FACTION, |point| point.owner);
+        let locked = held
+            .is_some_and(|point| point.owner != NO_FACTION && now_ms < lock_end_ms(point))
+            || (!is_tower(entry) && self.war_holds_fort(territory, now_ms));
         (owner, !in_conflict && !locked, locked && !in_conflict)
     }
 
@@ -467,7 +569,9 @@ impl SimWorld {
             } else {
                 self.faction_control.runs.remove(&entry);
             }
-            if !is_tower(entry) {
+            if is_tower(entry) {
+                self.tell_tower(entry, territory, &shape, now_ms);
+            } else {
                 self.show_fort(entry, territory, &shape, now_ms);
             }
         }
@@ -516,6 +620,7 @@ impl SimWorld {
         flagged: &[(u8, Position, u64)],
         now_ms: u64,
     ) {
+        self.release_point(entry, now_ms);
         let (owner, active, _) = self.point_status(entry, territory, now_ms);
         if !active {
             self.faction_control.runs.remove(&entry);
@@ -541,15 +646,6 @@ impl SimWorld {
         let done = capture_tick(&mut run, shape, owner, counts);
         if done {
             self.faction_control.runs.remove(&entry);
-            let next_slot = self
-                .territories
-                .conflict(territory)
-                .map_or(0, |conflict| conflict.next_slot_ms);
-            let locked_until_ms = if is_tower(entry) || in_race_window(next_slot, now_ms) {
-                0
-            } else {
-                now_ms + FORT_LOCK_MS
-            };
             tracing::info!(
                 entry,
                 territory,
@@ -562,8 +658,9 @@ impl SimWorld {
                 owner: run.faction,
                 captured_ms: now_ms,
                 capturing: NO_FACTION,
-                locked_until_ms,
+                locked_until_ms: now_ms + FORT_LOCK_MS,
             });
+            self.keep_whole_territory(territory, run.faction, now_ms);
             let taken = Event::ControlPointTaken {
                 territory: u32::from(territory),
             };
@@ -584,6 +681,210 @@ impl SimWorld {
         }
         self.faction_control.runs.insert(entry, run);
         self.store_capturing(entry, territory, owner, run.faction);
+    }
+
+    /// Tells each living player in the shape of tower `entry` how its capture stands, when that
+    /// changed. A player stays told until it is twice the shape's reach away.
+    fn tell_tower(&mut self, entry: u8, territory: u16, shape: &Shape, now_ms: u64) {
+        let (owner, active, locked) = self.point_status(entry, territory, now_ms);
+        let run = self
+            .faction_control
+            .runs
+            .get(&entry)
+            .copied()
+            .unwrap_or_default();
+        let mut counts = [0; 3];
+        let mut inside = Vec::new();
+        let mut near = Vec::new();
+        let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
+        for (player, body, vitals) in query.iter(&self.world) {
+            let at = body.motion.position();
+            if at.horizontal_distance(shape.place) <= shape.radius_m * 2.0 {
+                near.push(player.number);
+            }
+            if vitals.health.is_dead() || !shape.holds(at) {
+                continue;
+            }
+            let faction = player.faction.faction;
+            if player.pvp_flagged
+                && let Some(count) = usize::from(faction)
+                    .checked_sub(1)
+                    .and_then(|index| counts.get_mut(index))
+            {
+                *count += 1;
+            }
+            inside.push((player.number, player.character, faction, player.pvp_flagged));
+        }
+        self.faction_control
+            .told
+            .retain(|(of, number), _| *of != entry || near.contains(number));
+        let lock_minutes = self
+            .territories
+            .control()
+            .points
+            .get(&entry)
+            .map_or(0, |point| {
+                lock_end_ms(point)
+                    .saturating_sub(now_ms)
+                    .div_ceil(60 * MS_PER_S)
+            });
+        let leads = leader(counts);
+        let left_ms = leads.map_or(0, |(_, delta)| {
+            shape
+                .capture_ms
+                .saturating_sub(run.progress)
+                .div_ceil(shape.rise(delta).max(1))
+                * CAPTURE_TICK_MS
+        });
+        let mut timed = Vec::new();
+        let quarters = u8::try_from(run.progress * 4 / shape.capture_ms.max(1)).unwrap_or(4);
+        for (number, character, faction, flagged) in inside {
+            let own = |of: u8| of == faction;
+            let news = if locked {
+                TowerNews::Locked {
+                    faction: owner,
+                    own: own(owner),
+                }
+            } else if !active {
+                TowerNews::Closed
+            } else if faction == NO_FACTION {
+                TowerNews::NoFaction
+            } else if !flagged {
+                TowerNews::NoFlag
+            } else if leads.is_none() {
+                TowerNews::Even
+            } else if run.faction != NO_FACTION
+                && leads.is_some_and(|(leading, _)| leading != run.faction)
+            {
+                TowerNews::Falling {
+                    own: own(run.faction),
+                }
+            } else if run.faction != NO_FACTION {
+                TowerNews::Capturing {
+                    faction: run.faction,
+                    own: own(run.faction),
+                    quarters,
+                }
+            } else if own(owner) {
+                TowerNews::Held
+            } else {
+                continue;
+            };
+            if self.faction_control.told.insert((entry, number), news) != Some(news) {
+                self.queue_system_lines(
+                    vec![character],
+                    vec![news.line(lock_minutes, left_ms / MS_PER_S)],
+                );
+            }
+            if matches!(news, TowerNews::Capturing { own: true, .. }) {
+                timed.push(number);
+            }
+        }
+        self.show_capture_timers(entry, &timed, left_ms, now_ms);
+    }
+
+    /// The players `timed` see [`CAPTURE_TIMER`] with `left_ms` to go at `now_ms`; it ends for
+    /// every other player that had it for tower `entry`.
+    fn show_capture_timers(&mut self, entry: u8, timed: &[u64], left_ms: u64, now_ms: u64) {
+        let ends_ms = now_ms.saturating_add(left_ms);
+        let shown = &self.faction_control.timers;
+        let mut changes: Vec<(u64, Option<u64>)> = shown
+            .keys()
+            .filter(|(of, number)| *of == entry && !timed.contains(number))
+            .map(|(_, number)| (*number, None))
+            .collect();
+        changes.extend(
+            timed
+                .iter()
+                .filter(|number| {
+                    shown
+                        .get(&(entry, **number))
+                        .is_none_or(|shown| shown.abs_diff(ends_ms) > TIMER_SLACK_MS)
+                })
+                .map(|number| (*number, Some(left_ms))),
+        );
+        let content = Arc::clone(&self.content);
+        let server_ms = self.server_ms;
+        for (number, left) in changes {
+            if left.is_some() {
+                self.faction_control.timers.insert((entry, number), ends_ms);
+            } else {
+                self.faction_control.timers.remove(&(entry, number));
+            }
+            let entity = self.player_by_number(number);
+            if let Some(mut player) = entity.and_then(|entity| self.world.get_mut::<Player>(entity))
+            {
+                player.status_effects.show_timer(
+                    &content.status_effects,
+                    CAPTURE_TIMER,
+                    left,
+                    number,
+                    server_ms,
+                );
+            }
+        }
+    }
+
+    /// Point `entry` loses its owner once its ownership is over at `now_ms`.
+    fn release_point(&mut self, entry: u8, now_ms: u64) {
+        let over = self
+            .territories
+            .control()
+            .points
+            .get(&entry)
+            .copied()
+            .filter(|point| point.owner != NO_FACTION && point.locked_until_ms <= now_ms);
+        if let Some(point) = over {
+            tracing::info!(
+                entry,
+                territory = point.territory,
+                faction = point.owner,
+                "control point free again"
+            );
+            self.territories.control_mut().store(ControlPoint {
+                owner: NO_FACTION,
+                capturing: NO_FACTION,
+                locked_until_ms: 0,
+                ..point
+            });
+        }
+    }
+
+    /// `faction` keeps the fort and the towers of `territory` past their hour, until the daily
+    /// reset or another faction's capture, when it holds them all at `now_ms`.
+    fn keep_whole_territory(&mut self, territory: u16, faction: u8, now_ms: u64) {
+        let entries: Vec<u8> = self
+            .control_point_shapes()
+            .into_iter()
+            .filter(|(_, of, _)| *of == territory)
+            .map(|(entry, _, _)| entry)
+            .collect();
+        let whole = entries.iter().any(|entry| is_tower(*entry))
+            && entries.iter().any(|entry| !is_tower(*entry));
+        let points = &self.territories.control().points;
+        let held: Vec<ControlPoint> = entries
+            .iter()
+            .filter_map(|entry| points.get(entry).copied())
+            .filter(|point| point.owner == faction && point.locked_until_ms > now_ms)
+            .collect();
+        if !whole || held.len() != entries.len() {
+            return;
+        }
+        let now_s = i64::try_from(now_ms / MS_PER_S).unwrap_or(i64::MAX);
+        let reset_s = self.region_clock().next(ResetCycle::Daily, now_s);
+        let reset_ms = u64::try_from(reset_s).unwrap_or_default() * MS_PER_S;
+        tracing::info!(
+            territory,
+            faction,
+            reset_s,
+            "whole territory held, kept past the hour"
+        );
+        for point in held {
+            self.territories.control_mut().store(ControlPoint {
+                locked_until_ms: point.locked_until_ms.max(reset_ms),
+                ..point
+            });
+        }
     }
 
     /// Stores that `capturing` takes point `entry` of `owner` now, when that changed.
@@ -757,9 +1058,9 @@ impl SimWorld {
             if locked
                 && entry < FORT_POINTS
                 && let Some(point) = self.territories.control().points.get(&entry)
-                && point.locked_until_ms > now_ms
+                && lock_end_ms(point) > now_ms
             {
-                lock_ends.push((usize::from(entry), point.locked_until_ms));
+                lock_ends.push((usize::from(entry), lock_end_ms(point)));
             }
         }
         // Inferred: the anchor is the start of the oldest running lock, so every timer fits.
@@ -972,7 +1273,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flagged_player_takes_a_free_fort_which_locks_outside_the_window() {
+    fn a_flagged_player_takes_a_free_fort_which_locks_for_an_hour() {
         let mut world = world_with_player_at(CLAIM_POSITIONS[usize::from(CLAIM)]);
         run_seconds(&mut world, 1);
         // The capture runs: active and contested, no owner yet; the fort entity is there.
@@ -1192,7 +1493,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tower_is_taken_only_in_its_window_and_shows_no_owner_after_it() {
+    fn a_tower_is_taken_at_any_time_but_in_a_conflict_and_locks_for_an_hour() {
         let mut world = world_with_player_at(TOWER_PLACE);
         let mut content = (*world.content).clone();
         content.control_points.towers = vec![TowerPoint {
@@ -1205,36 +1506,231 @@ mod tests {
             max_player_delta: FORT_MAX_PLAYER_DELTA,
         }];
         world.content = Arc::new(content);
-        // No race window: the tower stays inactive.
+        // No race window, no owner of the territory: the tower is open all the same.
         run_seconds(&mut world, 2);
-        assert_eq!(entry(&world, TOWER_ENTRY), 0);
+        assert_eq!(
+            entry(&world, TOWER_ENTRY),
+            ACTIVE_BIT | CONTESTED_BIT,
+            "the capture runs"
+        );
         world.server_ms = START_MS;
         let unix_start = world.unix_ms();
+        let conflict = |conflict_faction| TerritoryConflict {
+            territory: TOWER_TERRITORY,
+            influence: [0, 0, 0],
+            race_start_ms: 0,
+            conflict_faction,
+            conflict_start_ms: 0,
+            lottery_end_ms: 0,
+            war_dec_faction: NO_FACTION,
+            next_slot_ms: unix_start + SLOT_AFTER_MS,
+        };
         world
             .territories
-            .read_conflicts_for_test(vec![TerritoryConflict {
-                territory: TOWER_TERRITORY,
-                influence: [0, 0, 0],
-                race_start_ms: 0,
-                conflict_faction: NO_FACTION,
-                conflict_start_ms: 0,
-                lottery_end_ms: 0,
-                war_dec_faction: NO_FACTION,
-                next_slot_ms: unix_start + SLOT_AFTER_MS,
-            }]);
+            .read_conflicts_for_test(vec![conflict(NO_FACTION)]);
         world.faction_control.next_tick_ms = 0;
         run_seconds(&mut world, TOWER_TABLE_CAPTURE_S + 1);
         let point = world.territories.control().points[&TOWER_ENTRY];
         assert_eq!(point.owner, CAPTURER);
-        assert_eq!(point.locked_until_ms, 0);
+        assert_eq!(point.locked_until_ms, point.captured_ms + FORT_LOCK_MS);
+        let held = CAPTURER << OWNER_SHIFT;
+        assert_eq!(entry(&world, TOWER_ENTRY), held, "locked to its faction");
+        let at = |world: &mut SimWorld, after_ms: u64| {
+            world.server_ms = START_MS + TOWER_CAPTURE_MS + after_ms;
+            world.faction_control.next_tick_ms = 0;
+            world.tick_control_points();
+        };
+        at(&mut world, FORT_LOCK_MS - 10_000);
+        assert_eq!(entry(&world, TOWER_ENTRY), held, "to the end of the hour");
+        // After the hour the same faction's player, still there, takes it again.
+        at(&mut world, FORT_LOCK_MS + 10_000);
+        assert_eq!(entry(&world, TOWER_ENTRY), ACTIVE_BIT | CONTESTED_BIT);
         assert_eq!(
-            entry(&world, TOWER_ENTRY),
-            ACTIVE_BIT | (CAPTURER << OWNER_SHIFT)
+            world.territories.control().points[&TOWER_ENTRY].owner,
+            NO_FACTION
         );
-        // At the slot the window ends: inactive and no owner.
-        world.server_ms = START_MS + SLOT_AFTER_MS;
+        // A conflict closes it.
+        world
+            .territories
+            .read_conflicts_for_test(vec![conflict(CAPTURER)]);
         world.faction_control.next_tick_ms = 0;
         world.tick_control_points();
-        assert_eq!(entry(&world, TOWER_ENTRY), 0);
+        assert_eq!(entry(&world, TOWER_ENTRY), 0, "inactive");
+    }
+
+    /// A player at a tower reads in its chat that it needs its PvP flag, that the capture runs,
+    /// each quarter of it, and the take; each line once.
+    #[test]
+    fn a_player_at_a_tower_is_told_how_its_capture_stands() {
+        let mut world = world_with_player_at(TOWER_PLACE);
+        let mut content = (*world.content).clone();
+        content.control_points.towers = vec![TowerPoint {
+            entry: TOWER_ENTRY,
+            territory: TOWER_TERRITORY,
+            tower_id: "Made_Up_Tower_01".to_owned(),
+            position: TOWER_PLACE,
+            capture_s: u32::try_from(TOWER_TABLE_CAPTURE_S).expect("seconds"),
+            capture_min_s: u32::try_from(TOWER_TABLE_CAPTURE_MIN_S).expect("seconds"),
+            max_player_delta: FORT_MAX_PLAYER_DELTA,
+        }];
+        world.content = Arc::new(content);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let flag = |world: &mut SimWorld, on| {
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .pvp_flagged = on;
+        };
+        let told = |world: &SimWorld| {
+            world
+                .faction_control
+                .told
+                .get(&(TOWER_ENTRY, PLAYER))
+                .copied()
+        };
+        let mut second = 0;
+        let mut news = Vec::new();
+        let mut run = |world: &mut SimWorld, seconds: u64| {
+            for _ in 0..seconds {
+                world.server_ms = START_MS + second * CAPTURE_TICK_MS;
+                world.tick_control_points();
+                second += 1;
+                let now = told(world);
+                if news.last() != Some(&now) {
+                    news.push(now);
+                }
+            }
+            news.clone()
+        };
+        let timer = |world: &SimWorld| {
+            world
+                .faction_control
+                .timers
+                .get(&(TOWER_ENTRY, PLAYER))
+                .copied()
+        };
+        flag(&mut world, false);
+        run(&mut world, 3);
+        assert_eq!(timer(&world), None, "no capture, no timer");
+        flag(&mut world, true);
+        run(&mut world, 1);
+        let ends = timer(&world).expect("the timer runs");
+        assert_eq!(
+            ends - world.unix_ms(),
+            (TOWER_TABLE_CAPTURE_S - 1) * MS_PER_S
+        );
+        run(&mut world, TOWER_TABLE_CAPTURE_S / 2);
+        assert_eq!(timer(&world), Some(ends), "set once");
+        let news = run(&mut world, TOWER_TABLE_CAPTURE_S / 2 + 2);
+        assert_eq!(timer(&world), None, "it ends with the capture");
+        let capturing = |quarters| {
+            Some(TowerNews::Capturing {
+                faction: CAPTURER,
+                own: true,
+                quarters,
+            })
+        };
+        assert_eq!(
+            news,
+            [
+                Some(TowerNews::NoFlag),
+                capturing(0),
+                capturing(1),
+                capturing(2),
+                capturing(3),
+                Some(TowerNews::Locked {
+                    faction: CAPTURER,
+                    own: true
+                }),
+            ]
+        );
+        assert_eq!(
+            capturing(2).expect("news").line(0, 60),
+            "Influence tower: 50% captured, 60 s to go."
+        );
+    }
+
+    /// A point kept past its hour is taken by another faction as ever, and not by its owner's.
+    #[test]
+    fn a_kept_tower_falls_to_another_faction_only() {
+        let shape = tower();
+        let mut own = CaptureRun::default();
+        assert!(!capture_tick(&mut own, &shape, CAPTURER, [0, 1, 0]));
+        assert_eq!(own.progress, 0, "its own faction has nothing to take");
+        assert_eq!(
+            ticks_to_take(&shape, CAPTURER, [1, 0, 0]),
+            TOWER_TABLE_CAPTURE_S
+        );
+    }
+
+    /// The fort and all towers of a territory held at one time stay their faction's after the
+    /// hour, open to the other factions; with one of them missing each is free after its hour.
+    #[test]
+    fn a_whole_territory_is_kept_past_the_hour_and_may_be_taken() {
+        const FORT: u8 = 2;
+        const OTHER_FACTION: u8 = 3;
+        const TOWERS: [u8; 3] = [23, 24, 25];
+        assert_eq!(CLAIM_KEYS[usize::from(FORT)], TOWER_TERRITORY);
+        let mut world = world_with_player_at(TOWER_PLACE);
+        let mut content = (*world.content).clone();
+        content.control_points.towers = TOWERS
+            .iter()
+            .map(|entry| TowerPoint {
+                entry: *entry,
+                territory: TOWER_TERRITORY,
+                tower_id: format!("Made_Up_Tower_{entry}"),
+                position: TOWER_PLACE,
+                capture_s: u32::try_from(TOWER_TABLE_CAPTURE_S).expect("seconds"),
+                capture_min_s: u32::try_from(TOWER_TABLE_CAPTURE_MIN_S).expect("seconds"),
+                max_player_delta: FORT_MAX_PLAYER_DELTA,
+            })
+            .collect();
+        world.content = Arc::new(content);
+        world.server_ms = START_MS;
+        let now_ms = world.unix_ms();
+        let hour_ms = now_ms + FORT_LOCK_MS;
+        let hold = |world: &mut SimWorld, index: u8, owner: u8| {
+            world.territories.control_mut().store(ControlPoint {
+                index,
+                territory: TOWER_TERRITORY,
+                owner,
+                captured_ms: now_ms,
+                capturing: NO_FACTION,
+                locked_until_ms: hour_ms,
+            });
+            world.keep_whole_territory(TOWER_TERRITORY, CAPTURER, now_ms);
+        };
+        let ends = |world: &SimWorld| -> Vec<u64> {
+            let points = &world.territories.control().points;
+            points.values().map(|point| point.locked_until_ms).collect()
+        };
+        hold(&mut world, FORT, CAPTURER);
+        hold(&mut world, TOWERS[0], CAPTURER);
+        hold(&mut world, TOWERS[1], CAPTURER);
+        hold(&mut world, TOWERS[2], OTHER_FACTION);
+        assert_eq!(ends(&world), [hour_ms; 4], "one tower is not theirs");
+        hold(&mut world, TOWERS[2], CAPTURER);
+        let now_s = i64::try_from(now_ms / MS_PER_S).expect("seconds");
+        let reset_s = world.region_clock().next(ResetCycle::Daily, now_s);
+        let reset_ms = u64::try_from(reset_s).expect("a time") * MS_PER_S;
+        assert_eq!(ends(&world), [hour_ms.max(reset_ms); 4]);
+        let status = |world: &SimWorld, at_ms| {
+            [FORT, TOWERS[0]].map(|index| world.point_status(index, TOWER_TERRITORY, at_ms))
+        };
+        assert_eq!(status(&world, hour_ms - 1), [(CAPTURER, false, true); 2]);
+        if reset_ms > hour_ms {
+            assert_eq!(
+                status(&world, hour_ms),
+                [(CAPTURER, true, false); 2],
+                "theirs still, and open to the others"
+            );
+        }
+        // Free again once that is over.
+        for index in TOWERS.iter().chain([&FORT]) {
+            world.release_point(*index, hour_ms.max(reset_ms));
+        }
+        let points = &world.territories.control().points;
+        assert!(points.values().all(|point| point.owner == NO_FACTION));
     }
 }

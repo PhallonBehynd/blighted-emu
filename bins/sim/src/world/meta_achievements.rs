@@ -160,7 +160,19 @@ impl SimWorld {
             if player.meta.checked == Some(fingerprint) {
                 continue;
             }
-            for entry in check(&content, &self.achievement_rules, &mut player, rules) {
+            let held = player.meta.completed.len();
+            let entries = check(&content, &self.achievement_rules, &mut player, rules);
+            if player
+                .meta
+                .completed
+                .iter()
+                .skip(held)
+                .any(|(_, title)| *title)
+            {
+                self.titles_due
+                    .push((player.connection.clone(), player.number));
+            }
+            for entry in entries {
                 notices.push((
                     player.connection.clone(),
                     ServerMessage::MetaProgressChanged(MetaProgressChangedMsg::of(
@@ -174,6 +186,11 @@ impl SimWorld {
         for (connection, notice) in notices {
             send_now(&mut self.combat_messages, &connection, &[notice]);
         }
+    }
+
+    /// The players whose new titles are due, once each.
+    pub fn take_titles_due(&mut self) -> Vec<(ConnectionRef, u64)> {
+        std::mem::take(&mut self.titles_due)
     }
 
     /// Answers the meta achievement call `request` of the client of `connection`.
@@ -556,6 +573,12 @@ mod tests {
             [(first, 2)],
             "the first tier completes"
         );
+        assert_eq!(
+            world.take_titles_due(),
+            [(connection(PLAYER), PLAYER)],
+            "its title is given at once"
+        );
+        assert!(world.take_titles_due().is_empty(), "and once");
         assert!(notices(&mut world).is_empty(), "noticed once");
         kill(&mut world);
         assert_eq!(

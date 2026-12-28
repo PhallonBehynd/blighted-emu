@@ -41,6 +41,9 @@ pub const STATION_SOURCE: &str = "InteractingCraftingStation";
 /// `sitting_and_lying_down`, own ALC state): a chair started `Interact_Chair` (sequence 3794),
 /// a bed `Interact_Bed` (3802); the action's own fragment is `Interact_Bed` for every object.
 pub const INTERACTION_SOURCE: &str = "Interaction";
+/// The tag source of the item in the quick slot being used (`Use_QuickSlot_1` to 4 and
+/// `Mount_Use_QuickSlot_1` to 4): the item's `MannequinTag` (`MountItem` for a mount food).
+pub const QUICK_SLOT_SOURCE: &str = "CurrentlyUsedQuickslot";
 
 /// A bad table file.
 #[derive(Debug, thiserror::Error)]
@@ -177,7 +180,8 @@ impl FragmentRoot {
 }
 
 impl PlayerCage {
-    /// The table of `layout`.
+    /// The table of `layout`, with the dagger skills the lists leave out
+    /// ([`crate::dagger_skills`]).
     ///
     /// # Errors
     ///
@@ -186,7 +190,9 @@ impl PlayerCage {
         let path = layout.file(PLAYER_CAGE);
         let text = std::fs::read_to_string(&path)
             .map_err(|source| PlayerCageError::Io { path, source })?;
-        Ok(serde_json::from_str(&text)?)
+        let mut cage: Self = serde_json::from_str(&text)?;
+        crate::dagger_skills::add(&mut cage);
+        Ok(cage)
     }
 
     /// Writes the table at `path`, creating parent folders.

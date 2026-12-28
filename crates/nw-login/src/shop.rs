@@ -32,8 +32,8 @@ use data_encoding::BASE64;
 use nw_common::time::iso8601_millis;
 use nw_db::{AccountConsumable, AccountEntitlement, Wallet};
 use nw_protocol::store_api::{
-    STORE_CURRENCY, STORE_CURRENCY_NAME, StoreEntitlement, StoreMount, StoreTable, StoreToken,
-    TRANSMOG_TOKEN, TRANSMOG_TOKENS_HELD,
+    EMOTE_LIST_PRICE, STORE_CURRENCY, STORE_CURRENCY_NAME, StoreEntitlement, StoreMount,
+    StoreTable, StoreToken, StoreUnlock, TRANSMOG_TOKEN, TRANSMOG_TOKENS_HELD,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -471,6 +471,21 @@ impl<'a> OfferShape<'a> {
         }
     }
 
+    /// An emote: got once and kept, as a mount.
+    fn emote(emote: &'a StoreUnlock) -> Self {
+        Self {
+            entitlement: &emote.unlock,
+            kind: DURABLE,
+            amount: ONE,
+            name: &emote.unlock.name,
+            product: &emote.product,
+            description: format!("{}{DURABLE_SUFFIX}", emote.unlock.name),
+            metadata: None,
+            start: TOKEN_START,
+            max_acquisitions: ONE,
+        }
+    }
+
     /// A token pack (retail shape of the barbershop token offer: no metadata, an empty
     /// description).
     fn token(token: &'a StoreToken) -> Self {
@@ -663,10 +678,11 @@ async fn catalog<E: EntitlementStore>(
     tokio::time::sleep(CATALOG_REPLY_DELAY).await;
     let held = held_by(&shop, &path.persona).await?;
     let consumables = consumables_of(&shop, &path.persona).await?;
-    let (mounts, tokens) = if shop.settings.enabled {
-        (shop.table.mounts.as_slice(), shop.table.tokens.as_slice())
+    let table = &shop.table;
+    let (mounts, tokens, emotes) = if shop.settings.enabled {
+        (&table.mounts[..], &table.tokens[..], &table.emotes[..])
     } else {
-        (&[][..], &[][..])
+        (&[][..], &[][..], &[][..])
     };
     let settings = &shop.settings;
     let mount_offers = mounts.iter().map(|mount| {
@@ -689,7 +705,19 @@ async fn catalog<E: EntitlementStore>(
         };
         offer(&OfferShape::token(token), price, bought)
     });
-    let offers: Vec<Offer> = mount_offers.chain(token_offers).collect();
+    let emote_offers = emotes.iter().map(|emote| {
+        let entitlement = &emote.unlock.entitlement;
+        let got = held.iter().any(|held| held.entitlement == *entitlement);
+        let price = Price {
+            cost: settings.cost(EMOTE_LIST_PRICE),
+            listed: EMOTE_LIST_PRICE,
+        };
+        offer(&OfferShape::emote(emote), price, u32::from(got))
+    });
+    let offers: Vec<Offer> = mount_offers
+        .chain(token_offers)
+        .chain(emote_offers)
+        .collect();
     Ok(tagged_reply(&headers, |etag| Catalog {
         currency_code: CURRENCY_CODE,
         offers: &offers,
@@ -737,13 +765,14 @@ async fn entitlements<E: EntitlementStore>(
         .iter()
         .map(|entitlement| HeldEntitlement::of(entitlement, account, STORE_START.to_owned()));
     let bought = held.iter().map(|got| {
-        let name = shop.table.mount_of(&got.entitlement).map_or_else(
-            || StoreEntitlement {
-                entitlement: got.entitlement.clone(),
-                name: got.entitlement.clone(),
-            },
-            |mount| mount.unlock.clone(),
-        );
+        let name = StoreEntitlement {
+            entitlement: got.entitlement.clone(),
+            name: shop
+                .table
+                .name_of(&got.entitlement)
+                .unwrap_or(&got.entitlement)
+                .to_owned(),
+        };
         HeldEntitlement::of(&name, got.instance, iso_time(got.granted_at_ms))
     });
     let tokens = consumables.iter().map(|got| {
@@ -861,6 +890,7 @@ mod tests {
         );
         ShopState {
             table: Arc::new(StoreTable {
+                emotes: Vec::new(),
                 mounts: vec![
                     mount(
                         BEAR,

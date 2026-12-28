@@ -1299,6 +1299,27 @@ impl RemoteUpper {
     }
 }
 
+/// Where a player's own body faces and where it looks, as its own state says (`rotation` and
+/// `lookDir`). On foot the facing is the look's; a rider's is its mount's body, which turns at
+/// the mount's rate and toward the keys (`playeractions_mount.actionlist` `MountNav`:
+/// `InputRelativeFacing`, then `CharacterRelativeMovement` along that facing).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OwnView {
+    /// The yaw the body faces (the camera yaw convention).
+    pub facing: f32,
+    /// The look direction.
+    pub look: LookDir,
+}
+
+impl From<LookDir> for OwnView {
+    fn from(look: LookDir) -> Self {
+        Self {
+            facing: look.yaw,
+            look,
+        }
+    }
+}
+
 /// Where a character looks (the client input's view angles, record bit 6: yaw then pitch, in
 /// radians).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1888,7 +1909,7 @@ impl AlcState {
         data_bits: Option<u8>,
         anchored: bool,
         slayer: Option<SlayerState>,
-        view: Option<LookDir>,
+        view: Option<OwnView>,
         sequence_time: Option<SequenceTime>,
     ) -> Result<Self, MessageError> {
         let mut children: Vec<(usize, Vec<u8>)> = stamp_children(stamp).into();
@@ -1896,8 +1917,8 @@ impl AlcState {
             children.extend(time.children());
         }
         if let Some(view) = view {
-            children.push((ROTATION_CHILD, rotation_bytes(view.yaw)));
-            children.push((LOOK_DIR_CHILD, view.bytes()));
+            children.push((ROTATION_CHILD, rotation_bytes(view.facing)));
+            children.push((LOOK_DIR_CHILD, view.look.bytes()));
         }
         if let Some(slayer) = slayer {
             children.extend(slayer.children()?);
@@ -2173,8 +2194,8 @@ impl AlcState {
         let mut slot0: Vec<(usize, Vec<u8>)> = stamp_children(stamp).into();
         slot0.extend(position_children(pos));
         if let Some(view) = migration.view {
-            slot0.push((ROTATION_CHILD, rotation_bytes(view.yaw)));
-            slot0.push((LOOK_DIR_CHILD, view.bytes()));
+            slot0.push((ROTATION_CHILD, rotation_bytes(view.facing)));
+            slot0.push((LOOK_DIR_CHILD, view.look.bytes()));
         }
         slot0.push((TELEPORT_CHILD, vec![migration.teleport_id]));
         slot0.push((TIME_ANCHOR_CHILD, stamp.anchor_us.to_be_bytes().to_vec()));
@@ -2522,7 +2543,7 @@ pub struct OwnMigration {
     /// `teleportAndMigrationId` ([`teleport_and_migration_id`]).
     pub teleport_id: u8,
     /// The view of the client's newest input: the `rotation` and `lookDir` the own states sent.
-    pub view: Option<LookDir>,
+    pub view: Option<OwnView>,
     /// How the body holds itself (child 43).
     pub posture: AlcPosture,
     /// The `distGround` byte (slot 1 child 0).
@@ -4450,8 +4471,8 @@ mod tests {
             offset_ms: 0x0304,
             anchor_us: 0,
         };
-        let with_view =
-            AlcState::own_step(stamp, None, None, false, None, Some(view), None).expect("step");
+        let with_view = AlcState::own_step(stamp, None, None, false, None, Some(view.into()), None)
+            .expect("step");
         let children = with_view.slot0_children().expect("walk");
         let child = |index: usize| {
             children
@@ -5176,7 +5197,7 @@ mod tests {
             stamp,
             pos,
             OwnMigration {
-                view: Some(VIEW),
+                view: Some(VIEW.into()),
                 ..migration
             },
         );

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Magnetic"
+base = "PerkCharm_EmpowerOnCrit"
+notes = "@place-of:AnimusHummingT1"
+name = "@AC_Magnetic"
+description = "@AD_Magnetic"
+icon_path = "lyshineui/images/icons/items/resource/dexbonust1.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/dexbonust1.png"
+weight = 0.0

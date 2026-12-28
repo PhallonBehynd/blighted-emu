@@ -11,7 +11,7 @@ use nw_common::config::ConfigError;
 use nw_common::logging::{LoggingError, init_logging};
 use nw_content::client_build::load_client_build;
 use nw_content::container::ContainerError;
-use nw_content::layout::{ContentLayout, LayoutError, content_dir};
+use nw_content::layout::{ContentLayout, LayoutError, content_dir, is_missing_file};
 use nw_content::war_forts::WarForts;
 use nw_db::{DbError, GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 use nw_login::store::StoreError;
@@ -137,6 +137,10 @@ fn invasion_territories(layout: &ContentLayout) -> std::collections::BTreeSet<u1
         Ok(forts) => {
             tracing::info!(forts = forts.len(), "invasion forts");
             forts.territories().collect()
+        }
+        Err(error) if is_missing_file(&error) => {
+            tracing::debug!(%error, "no invasion forts table: no territory gets an invasion");
+            std::collections::BTreeSet::new()
         }
         Err(error) => {
             tracing::warn!(%error, "no invasion forts table: no territory gets an invasion");

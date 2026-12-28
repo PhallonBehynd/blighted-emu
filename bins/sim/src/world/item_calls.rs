@@ -30,6 +30,7 @@ use nw_messages::{
 };
 use nw_world::capitals::capital_of_facet;
 
+use super::abilities::Mana;
 use super::anti_cheat::Suspect;
 use super::attack::Vitals;
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
@@ -46,6 +47,12 @@ use nw_world::settlements::{settlement_storage, settlement_wire_id};
 
 /// The interaction kind of a storage chest and of a bag of dropped items (`OpenStorage`).
 pub(super) const OPEN_STORAGE_KIND: u8 = 26;
+/// Local add-on: the interaction kind of a storage chest placed in a house (live 2026-12-23
+/// 20:30:16, a placed `House_HousingItem_Storage_T1_ChestOldWood`; its target is no id the
+/// server knows).
+pub(super) const HOUSE_STORAGE_KIND: u8 = 69;
+/// How far from the plot of its own house a player may use a chest of the house.
+const HOUSE_REACH_M: f32 = 40.0;
 /// The name the accept of an opened bag of dropped items carries (retail 3743 at the open).
 const DROPPED_ITEMS_NAME: &[u8] = b"@inv_DroppedItems";
 /// The name of a refusal (retail sends a name only with an accept).
@@ -152,14 +159,14 @@ impl ItemEffects {
     }
 }
 
-/// Changes `vitals` and `stamina` by `effect` times `scale` (the multiple the user's held
+/// Changes `vitals`, `stamina` and `mana` by `effect` times `scale` (the multiple the user's held
 /// effects give it, [`super::status_effects`]), its heal also times `heal_scale` (the held
 /// `HealMod`s and `ConsumableHealMod`s), at most to their maximum: the health it gave.
 fn apply(
     effect: &VitalsEffect,
     (scale, heal_scale): (f64, f64),
     vitals: &mut Vitals,
-    stamina: &mut Stamina,
+    (stamina, mana): (&mut Stamina, &mut Mana),
 ) -> u32 {
     if vitals.health.is_dead() {
         return 0;
@@ -171,6 +178,8 @@ fn apply(
         .round() as u32;
     // Stamina values of a few dozen.
     stamina.gain((effect.stamina * scale) as f32);
+    // Mana points of a few dozen.
+    mana.add((effect.mana * scale) as f32);
     vitals.health.heal(amount)
 }
 
@@ -317,6 +326,7 @@ impl SimWorld {
                 });
             }
             ItemCallMsg::LoadoutPanelOpen { open, .. } => {
+                tracing::info!(player = number, open, "the gear set panel");
                 self.with_gear(entity, |gear, _| gear.set_loadout_panel(open));
             }
             ItemCallMsg::AddItemToLoadouts {
@@ -328,21 +338,54 @@ impl SimWorld {
                 let statuses = self.with_gear(entity, |gear, _| {
                     gear.add_to_loadouts(item.location, item.slot, item.instance, slot, &loadouts)
                 });
+                // 11 is taken, 12 is refused (`loadout_status`).
+                tracing::info!(
+                    player = number,
+                    location = item.location,
+                    from = item.slot,
+                    slot,
+                    ?loadouts,
+                    ?statuses,
+                    "gear set takes an item"
+                );
                 for (loadout, status) in statuses.unwrap_or_default() {
                     self.loadout_status(entity, number, status, loadout);
                 }
             }
             ItemCallMsg::SwitchToLoadout { loadout, .. } => {
                 let content = Arc::clone(&self.content);
-                let status = self.with_gear(entity, |gear, _| {
-                    gear.switch_loadout(loadout, |item_id| content.is_item_disabled(item_id))
+                let switched = self.with_gear(entity, |gear, _| {
+                    let status =
+                        gear.switch_loadout(loadout, |item_id| content.is_item_disabled(item_id));
+                    (status, gear.loadout_attributes(loadout))
                 });
-                if let Some(status) = status {
+                if let Some((status, values)) = switched {
+                    // The set's attribute points come with it (retail since season 10), without a
+                    // respec cost; a set nobody saved whole has none and leaves them as they are.
+                    if !values.is_empty()
+                        && let Some(mut player) = self.world.get_mut::<Player>(entity)
+                    {
+                        let level = content.progression.level_of(player.experience);
+                        let taken = player.attributes.take_values(
+                            &content.progression.points,
+                            level,
+                            &values,
+                        );
+                        tracing::info!(
+                            player = number,
+                            loadout,
+                            status,
+                            ?values,
+                            ?taken,
+                            "gear set on"
+                        );
+                    }
                     self.loadout_status(entity, number, status, loadout);
                 }
             }
             ItemCallMsg::SavePaperdollToLoadout { loadout, .. } => {
                 let content = Arc::clone(&self.content);
+                tracing::info!(player = number, loadout, "gear set saves the worn items");
                 self.with_gear(entity, |gear, player| {
                     let attributes = player.attributes.values(&content.progression.points);
                     gear.save_to_loadout(loadout, attributes);
@@ -350,6 +393,7 @@ impl SimWorld {
             }
             ItemCallMsg::RemoveAllItemsFromLoadout { loadout, .. } => {
                 let status = self.with_gear(entity, |gear, _| gear.clear_loadout(loadout));
+                tracing::info!(player = number, loadout, ?status, "gear set emptied");
                 if let Some(status) = status.flatten() {
                     self.loadout_status(entity, number, status, loadout);
                 }
@@ -359,14 +403,25 @@ impl SimWorld {
                 self.with_gear(entity, |gear, _| gear.rename_loadout(loadout, name));
             }
             ItemCallMsg::RemoveItemFromAllLoadouts { key, .. } => {
+                tracing::info!(player = number, key, "gear sets lose an item");
                 self.with_gear(entity, |gear, _| gear.remove_from_loadouts(key));
             }
             ItemCallMsg::RemoveItemFromLoadout {
                 loadout, key, slot, ..
             } => {
-                self.with_gear(entity, |gear, _| {
-                    gear.remove_from_loadout(loadout, key, slot)
-                });
+                let item_id = self
+                    .with_gear(entity, |gear, _| {
+                        gear.remove_from_loadout(loadout, key, slot)
+                    })
+                    .flatten();
+                tracing::info!(
+                    player = number,
+                    loadout,
+                    key,
+                    slot,
+                    ?item_id,
+                    "gear set loses an item"
+                );
             }
             ItemCallMsg::SlotItemWithCharm {
                 target,
@@ -406,9 +461,9 @@ impl SimWorld {
                 let stored = self.with_gear(entity, |gear, _| {
                     gear.bag_stacks()
                         .into_iter()
-                        .filter(|(_, item_id, _, locked)| {
-                            !locked && content.is_of_ui_class(item_id, class)
-                        })
+                        // A locked stack goes along and stays locked (the user's rule of
+                        // 2026-12-26; retail left it in the bag).
+                        .filter(|(_, item_id, _, _)| content.is_of_ui_class(item_id, class))
                         .filter(|(_, _, instance, _)| {
                             gear.deposit(*instance, ALL_OF_THE_STACK)
                                 .inspect_err(|refusal| {
@@ -418,7 +473,7 @@ impl SimWorld {
                         })
                         .count()
                 });
-                tracing::debug!(player = number, class, ?stored, "stacks stored by class");
+                tracing::info!(player = number, class, ?stored, "stacks stored by class");
             }
             ItemCallMsg::TakeItemsByClass { class, .. } => {
                 let content = Arc::clone(&self.content);
@@ -429,12 +484,13 @@ impl SimWorld {
                     .map(|gear| {
                         gear.open_stacks()
                             .into_iter()
-                            .filter(|(item_id, _)| content.is_of_ui_class(item_id, class))
-                            .map(|(_, instance)| instance)
+                            // The locked stacks too, as into the storage.
+                            .filter(|(item_id, _, _)| content.is_of_ui_class(item_id, class))
+                            .map(|(_, instance, _)| instance)
                             .collect()
                     })
                     .unwrap_or_default();
-                tracing::debug!(
+                tracing::info!(
                     player = number,
                     class,
                     wanted = wanted.len(),
@@ -642,28 +698,31 @@ impl SimWorld {
             return;
         }
         let rules = &self.content.status_effects;
-        let Some((mut stamina, scales)) = self.world.get::<Player>(entity).map(|player| {
-            let heal_scale = player.status_effects.heal_scale(rules, true);
-            let scales: Vec<(f64, f64)> = effects
-                .iter()
-                .map(|effect| {
-                    let potency = player
-                        .status_effects
-                        .potency_scale(rules, &effect.status_id);
-                    (potency, heal_scale)
-                })
-                .collect();
-            (player.stamina, scales)
-        }) else {
+        let Some((mut stamina, mut mana, scales)) =
+            self.world.get::<Player>(entity).map(|player| {
+                let heal_scale = player.status_effects.heal_scale(rules, true);
+                let scales: Vec<(f64, f64)> = effects
+                    .iter()
+                    .map(|effect| {
+                        let potency = player
+                            .status_effects
+                            .potency_scale(rules, &effect.status_id);
+                        (potency, heal_scale)
+                    })
+                    .collect();
+                (player.stamina, player.abilities.mana, scales)
+            })
+        else {
             return;
         };
         if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
             for (effect, scale) in effects.iter().zip(scales) {
-                apply(effect, scale, &mut vitals, &mut stamina);
+                apply(effect, scale, &mut vitals, (&mut stamina, &mut mana));
             }
         }
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.stamina = stamina;
+            player.abilities.mana = mana;
         }
     }
 
@@ -684,7 +743,7 @@ impl SimWorld {
                     &effect,
                     (scale, heal_scale),
                     &mut vitals,
-                    &mut player.stamina,
+                    (&mut player.stamina, &mut player.abilities.mana),
                 );
             }
         }
@@ -867,6 +926,49 @@ impl SimWorld {
         send_now(&mut self.combat_messages, &player.connection, &[answer]);
     }
 
+    /// Player `number` (`entity`) uses a storage chest in its own house: the storage of the
+    /// house's settlement opens, as at the settlement's own chest (the chests of a house are
+    /// further places of that storage). Away from its own houses it is refused.
+    pub(super) fn open_house_storage(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        request: InteractionRequest,
+        name: &[u8],
+    ) {
+        let at = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position());
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let player = &mut *player;
+        let home = at.and_then(|at| {
+            player.travel.homes().iter().find_map(|home| {
+                let place = home.position.point();
+                ((place.x - at.x).hypot(place.y - at.y) <= HOUSE_REACH_M).then_some(place)
+            })
+        });
+        let storage = home
+            .and_then(|place| self.content.settlements.closest(place.x, place.y))
+            .map(|(settlement, _)| settlement_storage(settlement));
+        let answer = match (storage, player.gear.as_mut()) {
+            (Some(storage), Some(gear)) => {
+                gear.open_storage(storage, true);
+                gather_answer(number, request, GATHER_ACCEPTED, name)
+            }
+            _ => {
+                tracing::info!(
+                    player = number,
+                    "a house chest away from an own house refused"
+                );
+                gather_answer(number, request, GATHER_BUSY, NO_NAME)
+            }
+        };
+        send_now(&mut self.combat_messages, &player.connection, &[answer]);
+    }
+
     /// The player stopped using what its second container shows (2473).
     pub(super) fn close_container(&mut self, entity: Entity) {
         if let Some(mut player) = self.world.get_mut::<Player>(entity)
@@ -1007,15 +1109,20 @@ impl SimWorld {
     /// The client of player `entity` asks for the items of storage `storage` (387): a storage
     /// chest of the player lists them in its global storage (retail: every item, sync 17, in no
     /// container). Whether `storage` is one of its storage chests.
+    /// At a trading post its settlement's storage lists what the player can sell there: the
+    /// stacks of every storage chest ([`super::gear::Gear::items_to_sell`]), also when it
+    /// never used this one.
     pub(super) fn show_stored_items(&mut self, entity: Entity, storage: &[u8; RAW_ID_LEN]) -> bool {
+        let at_post = self.post_storage(entity) == *storage && *storage != [0; RAW_ID_LEN];
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return false;
         };
-        let Some(items) = player
-            .gear
-            .as_ref()
-            .and_then(|gear| gear.stored_items(storage))
-        else {
+        let Some(items) = player.gear.as_ref().and_then(|gear| {
+            at_post
+                .then(|| gear.items_to_sell(storage))
+                .flatten()
+                .or_else(|| gear.stored_items(storage))
+        }) else {
             return false;
         };
         player.list_version += 1;
@@ -1145,6 +1252,7 @@ mod tests {
             health: 400.0,
             health_share: 0.011,
             stamina: 3.0,
+            mana: 3.0,
             ticks: Some(Ticks {
                 first_ms: 0,
                 every_ms: 1_000,
@@ -1386,6 +1494,7 @@ mod tests {
                     health: Some(HEAL),
                     health_share: Some(0.0),
                     stamina: None,
+                    mana: None,
                     remove_on_death: true,
                     has_fx: true,
                 }],
@@ -1465,6 +1574,7 @@ mod tests {
 
             const FOOD: &str = "FoodRecoveryT2";
             const REGEN: &str = "Status_OutOfCombat_PassiveRegen";
+            const FOOD_MANA: f64 = 5.0;
             const FOOD_SHARE: f64 = 0.011;
             const FOOD_EVERY_MS: u64 = 2_000;
             const FOOD_DURATION_MS: u64 = 1_800_000;
@@ -1496,6 +1606,7 @@ mod tests {
                 health: 0.0,
                 health_share: FOOD_SHARE,
                 stamina: 0.0,
+                mana: FOOD_MANA,
                 ticks: Some(Ticks {
                     first_ms: 0,
                     every_ms: FOOD_EVERY_MS,
@@ -1523,9 +1634,21 @@ mod tests {
                     .health
                     .current()
             };
+            let mana = |world: &SimWorld| {
+                let player = world.world.get::<Player>(entity).expect("player");
+                f64::from(player.abilities.mana.current)
+            };
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .abilities
+                .mana
+                .current = 1.0;
             let before = health(&world);
             world.tick_item_effects(NOW);
             let alone = health(&world) - before;
+            assert!((mana(&world) - 1.0 - FOOD_MANA).abs() < 1e-3, "its mana");
             let rules = Arc::clone(&world.content);
             assert!(
                 world
@@ -1589,6 +1712,7 @@ mod tests {
                         health: None,
                         health_share: Some(FOOD_SHARE),
                         stamina: None,
+                        mana: None,
                         remove_on_death: false,
                         has_fx: false,
                     }],
@@ -2030,6 +2154,75 @@ mod tests {
             assert!(gear_of(&world).stored_totals().is_empty());
         }
 
+        /// Local finding 2026-12-23 (kind 69 on a chest placed in a house): the chest is one more
+        /// place of the settlement's storage; away from an own house it opens nothing.
+        #[test]
+        fn a_chest_in_the_own_house_opens_the_settlement_storage() {
+            /// The chest's own id, which the server does not know.
+            const CHEST: [u8; RAW_ID_LEN] = [
+                0x3f, 0xa2, 0x7a, 0xc0, 0x4f, 0xe0, 0x66, 0x24, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            let mut world = world_with_flint_rules();
+            let entity = world.by_connection[&connection(1)];
+            let at = world
+                .world
+                .get::<crate::world::Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let live_in = |world: &mut SimWorld, x: f32| {
+                let home = nw_bus::OwnedHome {
+                    plot: [0xc5; RAW_ID_LEN],
+                    position: nw_bus::StoredPoint::of(nw_bus::Point {
+                        x,
+                        y: at.y,
+                        z: at.z,
+                    }),
+                    purchased_ms: 0,
+                    items: Vec::new(),
+                    record: nw_bus::HomeRecord::default(),
+                };
+                world
+                    .world
+                    .get_mut::<Player>(entity)
+                    .expect("player")
+                    .travel = super::super::super::travel::TravelState::of(
+                    nw_bus::PlayerTravel {
+                        homes: vec![home],
+                        ..nw_bus::PlayerTravel::default()
+                    },
+                    nw_bus::ListVersions::default(),
+                );
+            };
+            let use_chest = |world: &mut SimWorld, interaction: u64| {
+                world.interact(
+                    &connection(1),
+                    InteractionRequest {
+                        target: CHEST,
+                        target_entity: nw_messages::facet_of_raw_id(&CHEST),
+                        interaction,
+                        kind: super::super::HOUSE_STORAGE_KIND,
+                        gatherable: None,
+                    },
+                    b"",
+                    NOW,
+                );
+                gear_of(world).open_storage_id()
+            };
+            live_in(&mut world, at.x + 100.0);
+            assert_eq!(
+                use_chest(&mut world, INTERACTION),
+                None,
+                "the house is elsewhere"
+            );
+            live_in(&mut world, at.x + 5.0);
+            // A new use has a new id; the same id would be a repeat, which the world does not read.
+            assert_eq!(use_chest(&mut world, INTERACTION + 1), Some(STORAGE));
+            deposit_flint(&mut world);
+            assert_eq!(gear_of(&world).bag_count(FLINT), 0);
+            assert_eq!(gear_of(&world).stored_totals().get(FLINT), Some(&FLINTS));
+        }
+
         #[test]
         fn a_class_drops_into_one_bag() {
             let mut world = world_with_flint_rules();
@@ -2340,7 +2533,7 @@ mod tests {
             let stored = gear_of(&world)
                 .open_stacks()
                 .first()
-                .map(|(_, instance)| *instance)
+                .map(|(_, instance, _)| *instance)
                 .expect("stored flint");
             world.item_call(&connection(1), search(false), NOW);
             world.item_call(&connection(1), search(true), NOW);
@@ -2400,8 +2593,8 @@ mod tests {
         }
 
         #[test]
-        fn a_storage_chest_keeps_what_goes_in_and_locks_hold() {
-            let mut world = world();
+        fn a_storage_chest_takes_and_gives_a_locked_stack_by_itself_and_with_its_class() {
+            let mut world = world_with_flint_rules();
             let flint = gear_of(&world)
                 .bag_item(1)
                 .map(|(_, item)| item.instance)
@@ -2443,12 +2636,51 @@ mod tests {
                 instance: flint,
                 quantity,
             };
-            world.item_call(&connection(1), give(0), NOW);
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::GiveItemsByClass {
+                    header: header(),
+                    container: own_container(),
+                    class: UI_REFINING,
+                },
+                NOW,
+            );
+            assert_eq!(gear_of(&world).bag_count(FLINT), 0, "moved with its class");
+            assert!(
+                gear_of(&world).open_stacks().iter().all(|stack| stack.2),
+                "and still locked"
+            );
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::TakeItemsByClass {
+                    header: header(),
+                    container: own_container(),
+                    class: UI_REFINING,
+                },
+                NOW,
+            );
             assert_eq!(
                 gear_of(&world).bag_count(FLINT),
                 FLINTS,
-                "a locked stack stays"
+                "back with its class"
             );
+            world.item_call(&connection(1), give(0), NOW);
+            assert_eq!(
+                gear_of(&world).bag_count(FLINT),
+                0,
+                "a locked one by itself"
+            );
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::TakeItem {
+                    header: header(),
+                    container: own_container(),
+                    instance: gear_of(&world).open_stacks()[0].1,
+                    quantity: 0,
+                },
+                NOW,
+            );
+            assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS, "and back");
             world.item_call(
                 &connection(1),
                 ItemCallMsg::SetLockState {

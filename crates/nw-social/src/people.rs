@@ -10,9 +10,7 @@
 
 use nw_db::{LinkKind, PlayerReport};
 use nw_messages::FacetHeader;
-use nw_messages::player_data::{
-    MAX_REQUESTED_PLAYERS, NO_GUILD, NO_PLATFORM, NO_PLATFORM_PRESENCE,
-};
+use nw_messages::player_data::{MAX_REQUESTED_PLAYERS, NO_GUILD, NO_PLATFORM};
 use nw_messages::social::players::{
     FAILURE_NO_DATA, ONLINE_STATE_OFFLINE, ONLINE_STATE_ONLINE, PHASE_ID_TRAILER,
     STREAMER_MODE_FRIEND,
@@ -141,8 +139,18 @@ impl SocialWorld {
         }
     }
 
-    /// The data of `character` as other players see it.
-    pub(crate) fn player_view(&self, character: Uuid) -> Option<PlayerDataView> {
+    /// The online state of `character` that `viewer` may see.
+    fn online_state(&self, character: Uuid, viewer: Uuid) -> u8 {
+        if self.is_online(character) && (character == viewer || self.sees_online(character, viewer))
+        {
+            ONLINE_STATE_ONLINE
+        } else {
+            ONLINE_STATE_OFFLINE
+        }
+    }
+
+    /// The data of `character` as player `viewer` sees it.
+    pub(crate) fn player_view(&self, character: Uuid, viewer: Uuid) -> Option<PlayerDataView> {
         let person = self.people.get(&character)?;
         Some(PlayerDataView {
             character: character.hyphenated().to_string().into_bytes(),
@@ -160,7 +168,7 @@ impl SocialWorld {
             level: person.settings.level,
             faction: person.settings.faction,
             world: self.rules.world_id.hyphenated().to_string().into_bytes(),
-            presence: NO_PLATFORM_PRESENCE,
+            presence: self.online_state(character, viewer),
             platform: NO_PLATFORM,
             platform_user: Vec::new(),
         })
@@ -186,7 +194,7 @@ impl SocialWorld {
         let players: Vec<PlayerDataView> = found
             .into_iter()
             .take(most)
-            .filter_map(|(_, character)| self.player_view(character))
+            .filter_map(|(_, character)| self.player_view(character, caller))
             .collect();
         let push = if players.is_empty() {
             PlayerPush::RequestFailed(RequestFailedMsg {
@@ -307,11 +315,7 @@ impl SocialWorld {
             });
         }
         for (told, about) in [(character, other), (other, character)] {
-            let state = if self.is_online(about) {
-                ONLINE_STATE_ONLINE
-            } else {
-                ONLINE_STATE_OFFLINE
-            };
+            let state = self.online_state(about, told);
             self.push(
                 &[told],
                 SocialPush::Player(PlayerPush::OnlineState {
@@ -529,6 +533,13 @@ mod tests {
         assert_eq!(to, [character(1)]);
         assert_eq!(results.players.len(), 1);
         assert_eq!(results.players[0].name, b"Bob");
+        assert_eq!(results.players[0].presence, ONLINE_STATE_OFFLINE);
+        join(&mut world, 2, "Bob", "sim-a");
+        let seen = |world: &SocialWorld| {
+            let view = world.player_view(character(2), character(1));
+            view.expect("Bob").presence
+        };
+        assert_eq!(seen(&world), ONLINE_STATE_ONLINE);
         let mut args = REQUEST.to_vec();
         args.extend(text("zz"));
         args.extend(25_u32.to_be_bytes());

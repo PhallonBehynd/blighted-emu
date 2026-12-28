@@ -381,6 +381,9 @@ async fn serve_async(
         tokio::spawn(MotdPull::new(http, website, cms.documents()).run());
         tracing::info!(url = %website.motd_url(), "pulling the message of the day");
     }
+    if let Some(news) = nw_login::boss_week::BossNewsConfig::of_the_sim() {
+        tokio::spawn(nw_login::boss_week::run(news, cms.documents()));
+    }
     let build =
         load_client_build(&config.shop.client_build_config).map_err(RunError::ClientBuild)?;
     let store = Arc::new(StoreTable::load(

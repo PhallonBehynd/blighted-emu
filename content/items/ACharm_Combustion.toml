@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Combustion"
+base = "PerkCharm_DmgSlash"
+notes = "@place-of:DoubloonAntique03"
+name = "@AC_Combustion"
+description = "@AD_Combustion"
+icon_path = "lyshineui/images/icons/items/ammo/arrowbt5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/arrowbt5.png"
+weight = 0.0

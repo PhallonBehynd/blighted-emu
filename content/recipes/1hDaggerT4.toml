@@ -1,0 +1,12 @@
+schema = 1
+kind = "recipe"
+action = "add"
+id = "1hDaggerT4"
+base = "Procedural_RapierT4"
+recipe_name_override = "@DN4"
+item_id = "1hDaggerT4"
+first_craft_achievement_id = ""
+crafting_category = "Weapons"
+crafting_group = "Daggers"
+additional_filter_text = "@ui_dagger"
+recipe_tags = "Dagger"

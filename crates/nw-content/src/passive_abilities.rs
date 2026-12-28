@@ -128,6 +128,12 @@ pub enum Trigger {
     Performed,
     /// The holder's ability ended (`AbilityTrigger` `AfterPerform`).
     AfterPerformed,
+    /// An action of the holder ended (`AfterAction`: its dodge); [`Condition::Ended`] names
+    /// which.
+    ActionEnded,
+    /// No event: the row holds its effects while its conditions hold (`NumAroundMe` rows with
+    /// `SelfApplyStatusEffect` and no event: "gain empower when 3 or more foes are within 4 m").
+    Held,
     /// The holder's hit killed its target (`OnExecuted`). Observed (own status effect maps of
     /// 1,220 retail ledgers, 2026-11-29): the effects of `Global_Weapon_OnKillHeal`,
     /// `OnKillFortify` and `OnKillEmpower` came within 1 s of an own kill (a 2071 with
@@ -142,6 +148,16 @@ pub enum Trigger {
     /// `Global_Tools_HasteOnGather`, the `EquipAbility` of `PerkID_Tools_HasteOnGather`,
     /// self-applies `Status_Perk_Tool_HasteOnGather`).
     GatheringComplete,
+    /// A hit on the holder would take the last of its health (`OnFatalDamageTaken`; client text
+    /// of `Ult_Passive_Hatchet_ImmortalWhen0HP`: "When you receive lethal damage, avoid death").
+    FatalHit,
+    /// The holder's shot passed through a friend (`OnProjPassedThrough`; client text of
+    /// `Passive_Lifestaff_Healing_HealOnLight`: "Light attacks now heal ... when passing through
+    /// an ally").
+    PassedThrough,
+    /// The holder has played an action for long enough (`OnInActionLongEnough`);
+    /// [`Condition::Acting`] names which and how long: "blocking for 2s".
+    InActionLongEnough,
 }
 
 impl Trigger {
@@ -313,6 +329,8 @@ pub enum Condition {
     Ranged,
     /// The hit's damage type is one of these (`DamageTypes`).
     DamageTypes(Vec<String>),
+    /// The hit's own damage type is elemental (`true`) or physical (`DamageCategory`).
+    Elemental(bool),
     /// A vital of a side compares to a share of its max.
     Vital {
         /// Whose vital.
@@ -355,6 +373,9 @@ pub enum Condition {
         /// The metres it compares to.
         metres: f64,
     },
+    /// The weapon in the holder's hand is a magic one (`true`) or another (`false`;
+    /// `SlayerScriptCondition` `MagicWeaponUnsheathed`, `NonMagicWeaponUnsheathed`).
+    MagicWeapon(bool),
     /// The hit dealt damage (`RequireReaction`).
     Reaction,
     /// The world runs none of these game modes (`ExcludeFromGameModes`).
@@ -370,6 +391,127 @@ pub enum Condition {
     /// The consumable the event used is none of these items (`IsNotConsumableIds`), by CRC-32
     /// of the lowercase item id.
     NotUsedConsumable(Vec<u32>),
+    /// The holder has played one of these actions or fragments for this long (`InAction`,
+    /// `InSequence`, `InActionTime`). Client text of `Passive_Musket_Sharpshooter_DMGIfAim2Sec`
+    /// (`InActionTime` 2.0): "after aiming down sights for more than 2s". Not read on a row that
+    /// names its damage rows: they name the attack, and a shot lands after its action.
+    Acting {
+        /// The action and fragment names.
+        names: Vec<String>,
+        /// The least time, ms.
+        for_ms: u64,
+    },
+    /// The action that ended is one of these (`AfterAction`), by CRC-32 of the lowercase name.
+    Ended(Vec<u32>),
+    /// The side's grit is on (`HasGritActive`, `TargetHasGritActive`).
+    Grit(Side),
+    /// The holder's hands hold an item of one of these classes (`RequiredEquipment`:
+    /// `RoundShield`, `KiteShield`, `TowerShield`).
+    Equipment(Vec<String>),
+    /// Every ability of the holder's weapon in its slots is on cooldown
+    /// (`AbilityOnCooldownOptions` `ActiveWeapon`; client text: "while all abilities are on
+    /// cooldown").
+    AllOnCooldown,
+    /// The holder just raised its guard (`MyMarker` `BlockEarly`: "blocking attacks just after
+    /// raising your guard").
+    BlockEarly,
+    /// The holder is in combat, or not (`IsInCombatState`, `IsNotInCombatState`).
+    InCombat(bool),
+    /// So many foes or allies are near (`NumAroundMe`, `NumAroundComparisonType`).
+    Crowd {
+        /// How the number compares.
+        compare: Compare,
+        /// The number it compares to.
+        count: u32,
+    },
+    /// The hit's number in its count.
+    Count(CountRule),
+}
+
+/// Who a row's [`Condition::Crowd`] counts, where and how far. The rows hold neither the radius
+/// nor the side: both come from their client texts ([`CROWD_RADII_M`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Crowd {
+    /// It counts the allies of the holder, else its foes: the rows that ask for fewer than a
+    /// number ("When no allies are within 5m").
+    pub allies: bool,
+    /// It counts around the other side, else around the holder: the damage rows of an area away
+    /// from the holder, which name no event ("for each enemy in Ice Storm").
+    pub around_other: bool,
+    /// How far, m.
+    pub radius_m: f32,
+}
+
+/// The radius of the rows whose text gives none, or 5 m.
+const CROWD_RADIUS_M: f32 = 5.0;
+/// The radii of the client texts that are not [`CROWD_RADIUS_M`], by `AbilityID`.
+const CROWD_RADII_M: [(&str, f32); 7] = [
+    ("Passive_Bow_Skirmish_HasteWhenFoesNear", 3.0),
+    ("Passive_Greataxe_Mauler_DmgWhenFoesNear", 4.0),
+    ("Passive_Greataxe_Mauler_ArmorWhenFoesNear", 4.0),
+    ("Passive_WarHammer_CrowdCrusher_ArmorPerNearbyEnemy", 3.0),
+    ("Passive_Musket_Trapper_BackSpdNearEnemy", 8.0),
+    ("Ultimate_Greataxe_Reaper", 14.0),
+    ("IceStormPunishingStorm", 4.0),
+];
+/// The rows that count allies although they ask for at least one ("While near 1 or more
+/// allies").
+const ALLY_CROWDS: [&str; 1] = ["Ultimate_Flail_Eldritch"];
+/// The hit rows whose text wants the hits on one target ("If 3 consecutive shots hit the same
+/// target", "If all 3 arrows hit the same target").
+const SAME_TARGET_ROWS: [&str; 2] = [
+    "Upgrade_Musket_Shooters_CDROnSameTarget",
+    "Upgrade_Bow_RapidAccuracy_CDROnLast",
+];
+/// The hit rows whose text wants the hits in one attack ("Hitting at least 2 targets with a
+/// great axe light attack").
+const ONE_ATTACK_ROWS: [&str; 1] = ["Passive_Greataxe_Reaper_HasteOnLight"];
+
+/// Which of the hits that meet its other conditions a row fires at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CountRule {
+    /// The hit's number in its attack compares to `hits` (`NumberOfTrackedHits`; client texts:
+    /// "Max 5 reductions per ability use", "Max 5 hits per attack").
+    PerAttack {
+        /// How it compares.
+        compare: Compare,
+        /// The number it compares to.
+        hits: u32,
+    },
+    /// Each `hits`-th hit (`NumSuccessfulHits`: "Every third thrown hatchet hit").
+    Every {
+        /// The hits it takes.
+        hits: u32,
+        /// They must be of one attack.
+        one_attack: bool,
+    },
+    /// Each `hits`-th hit in a row (`NumConsecutiveHits`): a hit that does not meet the row's
+    /// other conditions starts the count again.
+    InARow {
+        /// The hits it takes.
+        hits: u32,
+        /// They must be on one target.
+        same_target: bool,
+    },
+}
+
+/// What a row's shares are multiplied by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Per {
+    /// The number of [`Crowd`], at most this (`MaxNumAroundMe`: "by 10% for every enemy within
+    /// 5m. Max 5 targets").
+    Near(u32),
+    /// The effects of its [`Condition::Effects`] that a side holds, at most `max`
+    /// (`PerStatusEffectOnTarget`, `PerStatusEffectOnSelf`), or their stacks
+    /// (`PerStatusEffectStackOnSelf`).
+    Effects {
+        /// Whose effects.
+        side: Side,
+        /// It counts the stacks, not the effects.
+        stacks: bool,
+        /// The most that count.
+        max: u32,
+    },
 }
 
 /// Which cooldowns a cooldown effect changes (`CDRImmediatelyOptions`).
@@ -426,6 +568,17 @@ pub enum Effect {
     /// Metres the holder's hit knocks its target back (`Knockback`; Inferred unit: the player
     /// rows hold 1 to 4, the warhammer's 4).
     Knockback(f64),
+    /// The health the holder keeps from a fatal hit (`SetHealthOnFatalDamageTaken`).
+    SurviveWith(u32),
+    /// A share added to the mana the holder's casts cost (`ManaCostMult`, below 0: less).
+    /// Inferred: it counts for every cost while the row's `WeaponTag` is in the hands; the one
+    /// row that sets it (`Passive_VoidGauntlet_ReducedManaCostHighMana`) lists in `ManaCostList`
+    /// every cost row of its weapon.
+    ManaCost(f64),
+    /// The spell whose effects the holder and its group hold, all the time
+    /// (`CastSpell` with `DisableCastSpellDurability` on a row with no event: "While holding a
+    /// sword, grant Empower to all group members").
+    Aura(String),
     /// The spell its holder casts (`CastSpell`), a `SpellID`.
     CastSpell(String),
     /// Seconds added to the matched timed effects the other side holds
@@ -439,6 +592,70 @@ pub enum Effect {
         /// The seconds added.
         seconds: f64,
     },
+    /// A share of their duration added to the matched timed effects a side holds
+    /// (`TargetStatusEffectDurationMult`, `StatusEffectDurationMult` with the cats and lists of
+    /// [`Effect::LengthenOther`]; below 0 shorter: "Hitting a target with a thrown hatchet
+    /// extends the duration of all hatchet debuffs you applied on the target by 25%").
+    Lengthen {
+        /// Whose effects.
+        side: Side,
+        /// Which effects.
+        matched: EffectMatch,
+        /// The share.
+        share: f64,
+        /// Only those the holder applied (`OnlyChangeOwnedStatusEffects`).
+        owned: bool,
+    },
+    /// Ends up to `count` effects of these categories on a side (`NumStatusEffectsToRemove`
+    /// with `StatusEffectCategoriesList`; `RemoveTargetStatusEffectCats` with
+    /// `NumTargetStatusEffectsToRemove`): "causes you to lose 1 debuff".
+    Cleanse {
+        /// Whose effects.
+        side: Side,
+        /// Their categories, lowercase.
+        categories: Vec<String>,
+        /// How many.
+        count: u32,
+    },
+    /// Ends these effects on the other side (`RemoveTargetStatusEffectsList`), which takes `share`
+    /// of the damage they had left (`ConsumeTargetStatusEffectMult`; 0: none).
+    Consume {
+        /// The `StatusID`s.
+        ids: Vec<String>,
+        /// The share of the damage left.
+        share: f64,
+    },
+    /// Moves up to `count` effects of these categories from the holder to the other side
+    /// (`NumStatusEffectsToTransfer`, `StatusEffectCategoryToTransfer`).
+    Transfer {
+        /// Their categories, lowercase.
+        categories: Vec<String>,
+        /// How many.
+        count: u32,
+    },
+    /// A share added to the holder's heal (`HealScalingValueMultiplier`).
+    HealShare(f64),
+    /// A share taken from the stamina a blocked hit takes from the holder's guard
+    /// (`BlockDamageReduction`).
+    GuardShare(f64),
+    /// A share added to the threat of the holder's hit (`ThreatDamage`).
+    ThreatShare(f64),
+    /// Taken from the crit multiplier of a crit on the holder (`CritDamageReduction`).
+    CritTaken(f64),
+    /// The hit deals this damage row in place of its own (`DamageTableRowOverride`), by CRC-32
+    /// of the lowercase `DamageID`.
+    HitRow(u32),
+    /// Shares added to the holder's armor against the hit it takes (`PhysicalArmor`,
+    /// `ElementalArmor` of a row with an event or a condition).
+    OwnArmor {
+        /// Against physical hits.
+        physical: f64,
+        /// Against elemental hits.
+        elemental: f64,
+    },
+    /// The hit puts these effects on its target in place of its row's
+    /// (`DamageTableStatusEffectOverride`).
+    HitEffects(Vec<String>),
     /// Seconds added to cooldowns (`CooldownTimer`; below 0 shorter).
     Cooldown {
         /// Which cooldowns.
@@ -461,6 +678,11 @@ impl Effect {
                 | Self::BehindShare(_)
                 | Self::ArmorPenetration(_)
                 | Self::BlockStamina(_)
+                | Self::GuardShare(_)
+                | Self::ThreatShare(_)
+                | Self::CritTaken(_)
+                | Self::HitRow(_)
+                | Self::OwnArmor { .. }
         )
     }
 }
@@ -474,6 +696,9 @@ pub struct PassiveAbility {
     pub triggers: Vec<Trigger>,
     /// Abilities the holder must also hold (`RequiredAbilityID`, `RequiredEquippedAbilityID`).
     pub requires: Vec<String>,
+    /// The abilities the holder must not hold (`SlayerScriptCondition`
+    /// `Dagger_NotHaveFinalAmbushUpgrade`).
+    pub forbids: Vec<String>,
     /// `RequiredEquippedAbilityID`: a helper row, held with that ability (**Inferred**: 59
     /// combat rows, `Passive_Flail_Crusader_Passive5_Helper1` among them, are no mastery point,
     /// perk or attribute ability, and name the ability they help here).
@@ -487,6 +712,14 @@ pub struct PassiveAbility {
     /// How many held copies count (`IsStackableAbility`, `IsStackableMax`): numeric effects
     /// scale by the copies.
     pub stack_max: u32,
+    /// Who its [`Condition::Crowd`] counts.
+    pub crowd: Option<Crowd>,
+    /// What multiplies its shares.
+    pub per: Option<Per>,
+    /// The effects it puts on the other side hit for the holder's weapon, not for the hit that
+    /// set them off (`StatusEffectDamageTableRowOverride` names a row of coefficient 1, "bleed
+    /// for 10% weapon damage"; `UseDefenderWeaponOnApplyOtherSE` the weapon of the side hit).
+    pub weapon_based: bool,
     /// The condition columns its row fills that the engine does not check.
     pub unread_conditions: Vec<&'static str>,
     /// The effect columns its row fills that the engine does not carry out.
@@ -496,38 +729,43 @@ pub struct PassiveAbility {
 impl PassiveAbility {
     /// The ability of `row`; `None` for a row no combat event fires.
     pub fn of_row(row: &AbilityData) -> Option<Self> {
-        let triggers: Vec<Trigger> = [
-            (row.on_hit, Trigger::Hit),
-            (row.on_crit, Trigger::Crit),
-            (row.on_kill, Trigger::Kill),
-            (row.on_hit_taken, Trigger::HitTaken),
-            (row.on_blocked_hit, Trigger::BlockedHit),
-            (row.on_blocked_hit_taken, Trigger::BlockedHitTaken),
-            (row.on_block_break, Trigger::BlockBreak),
-            (row.on_target_block_break, Trigger::TargetBlockBreak),
-            (row.on_head_shot, Trigger::HeadShot),
-            (row.on_hit_behind, Trigger::HitBehind),
-            (
-                row.on_hit_taken_while_invulnerable,
-                Trigger::HitTakenWhileInvulnerable,
-            ),
-            (row.on_crit_taken, Trigger::CritTaken),
-            (row.on_used_consumable, Trigger::UsedConsumable),
-            (row.on_weapon_swap, Trigger::WeaponSwap),
-            (row.on_status_effect_applied, Trigger::StatusEffectApplied),
-            (row.on_healed, Trigger::Healed),
-            (row.on_executed, Trigger::Executed),
-            (row.on_contributed_kill, Trigger::ContributedKill),
-            (row.on_gathering_complete, Trigger::GatheringComplete),
-        ]
-        .into_iter()
-        .filter(|(set, _)| *set == Some(true))
-        .map(|(_, trigger)| trigger)
-        .chain(perform_trigger(row.ability_trigger.as_deref()))
-        .collect();
+        let triggers = events_of(row);
         let effects = effects_of(row);
+        let passive = row.is_active_ability != Some(true);
+        let named_event = !triggers.is_empty();
+        let mut triggers = triggers;
+        // A share of the guard's loss counts when the holder blocks, whatever event its row
+        // names (`Passive_Greatsword_Def_7` names `OnBlockedHit`, `Passive_Sword_Defender_RngBlock`
+        // none; their texts: "while blocking", "when blocking a ranged attack").
+        if passive
+            && effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::GuardShare(_)))
+            && !triggers.contains(&Trigger::BlockedHitTaken)
+        {
+            triggers.push(Trigger::BlockedHitTaken);
+        }
+        let applies_own = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Apply {
+                    side: Side::Holder,
+                    ..
+                }
+            )
+        });
         let triggers = if !triggers.is_empty() {
             triggers
+        } else if passive && !effects.is_empty() && text(&row.after_action) {
+            vec![Trigger::ActionEnded]
+        } else if passive
+            && (applies_own && count(row.num_around_me)
+                || nonzero(row.mana_cost_mult).is_some()
+                || effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Aura(_))))
+        {
+            vec![Trigger::Held]
         } else if row.is_active_ability != Some(true)
             && !effects.is_empty()
             && effects.iter().all(Effect::changes_hit)
@@ -536,7 +774,6 @@ impl PassiveAbility {
         } else {
             return None;
         };
-        let stackable = row.is_stackable_ability == Some(true);
         Some(Self {
             id: row.ability_id.clone(),
             triggers,
@@ -545,20 +782,21 @@ impl PassiveAbility {
                 .filter_map(|cell| filled(cell.as_deref()))
                 .map(str::to_owned)
                 .collect(),
+            forbids: (filled(row.slayer_script_condition.as_deref()) == Some(NO_FINAL_AMBUSH))
+                .then(|| FINAL_AMBUSH_UPGRADE.to_owned())
+                .into_iter()
+                .collect(),
             helps: filled(row.required_equipped_ability_id.as_deref()).map(str::to_owned),
             conditions: conditions_of(row),
+            crowd: count(row.num_around_me).then(|| crowd_of(row, named_event)),
+            per: per_of(row),
             effects,
             // An activation cooldown is a few seconds.
             cooldown_ms: (row.activation_cooldown.unwrap_or_default().max(0.0) * MS_PER_SECOND)
                 .round() as u64,
-            stack_max: if stackable {
-                row.is_stackable_max
-                    .and_then(|max| u32::try_from(max).ok())
-                    .unwrap_or(ONE_COPY)
-                    .max(ONE_COPY)
-            } else {
-                ONE_COPY
-            },
+            stack_max: stack_max_of(row),
+            weapon_based: text(&row.status_effect_damage_table_row_override)
+                || row.use_defender_weapon_on_apply_other_se == Some(true),
             unread_conditions: unread(row, UNREAD_CONDITIONS),
             unread_effects: unread(row, UNREAD_EFFECTS),
         })
@@ -572,6 +810,125 @@ impl PassiveAbility {
     /// Whether `trigger` fires it.
     pub fn fired_by(&self, trigger: Trigger) -> bool {
         self.triggers.contains(&trigger)
+    }
+}
+
+/// Whether `row` holds all the time for the equip loads it names: it is no active ability, and it
+/// asks for nothing but an equip load (the attack types of [`Condition::NotAttackTypes`] only say
+/// which hits its other cells change).
+pub(crate) fn stands(row: &AbilityData) -> bool {
+    row.is_active_ability != Some(true)
+        && unread(row, UNREAD_CONDITIONS).is_empty()
+        && !text(&row.required_ability_id)
+        && !text(&row.required_equipped_ability_id)
+        && conditions_of(row).iter().all(|condition| {
+            matches!(
+                condition,
+                Condition::EquipLoads(_) | Condition::NotAttackTypes(_)
+            )
+        })
+}
+
+/// The events that fire `row`.
+pub(crate) fn events_of(row: &AbilityData) -> Vec<Trigger> {
+    [
+        (row.on_hit, Trigger::Hit),
+        (row.on_crit, Trigger::Crit),
+        (row.on_kill, Trigger::Kill),
+        (row.on_hit_taken, Trigger::HitTaken),
+        (row.on_blocked_hit, Trigger::BlockedHit),
+        (row.on_blocked_hit_taken, Trigger::BlockedHitTaken),
+        (row.on_block_break, Trigger::BlockBreak),
+        (row.on_target_block_break, Trigger::TargetBlockBreak),
+        (row.on_head_shot, Trigger::HeadShot),
+        (row.on_hit_behind, Trigger::HitBehind),
+        (
+            row.on_hit_taken_while_invulnerable,
+            Trigger::HitTakenWhileInvulnerable,
+        ),
+        (row.on_crit_taken, Trigger::CritTaken),
+        (row.on_used_consumable, Trigger::UsedConsumable),
+        (row.on_weapon_swap, Trigger::WeaponSwap),
+        (row.on_status_effect_applied, Trigger::StatusEffectApplied),
+        (row.on_healed, Trigger::Healed),
+        (row.on_executed, Trigger::Executed),
+        (row.on_contributed_kill, Trigger::ContributedKill),
+        (row.on_gathering_complete, Trigger::GatheringComplete),
+        (row.on_fatal_damage_taken, Trigger::FatalHit),
+        (row.on_proj_passed_through, Trigger::PassedThrough),
+        (row.on_in_action_long_enough, Trigger::InActionLongEnough),
+    ]
+    .into_iter()
+    .filter(|(set, _)| *set == Some(true))
+    .map(|(_, trigger)| trigger)
+    .chain(perform_trigger(row.ability_trigger.as_deref()))
+    .collect()
+}
+
+/// How a held ability changes how long effects last, with no event ([`Self::of_row`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StandingDuration {
+    /// The effects its holder gets and the share of their base duration added
+    /// (`StatusEffectDurationReduction`, below 0: shorter; client text of
+    /// `Ability_Perk_Armor_DurCC`, -0.1178: "Reduce the base duration of Slow, Stun, and Root").
+    pub own: Option<(EffectMatch, f64)>,
+    /// The effects its holder applies and that share of theirs (`TargetStatusEffectDurationMult`;
+    /// `Ability_Perk_Ring_DurBleed`: "Base duration of Bleeds you apply lasts 12.57% longer").
+    pub given: Option<(EffectMatch, f64)>,
+    /// `RequiredEquipment`: an item of one of these classes in the hands; empty: any.
+    pub equipment: Vec<String>,
+    /// Abilities the holder must also hold.
+    pub requires: Vec<String>,
+    /// How many held copies count.
+    pub stack_max: u32,
+}
+
+impl StandingDuration {
+    /// The change of `row`; `None` for a row with an event (its change is an
+    /// [`Effect::Lengthen`]) or without one. The three shield rows of the flail's
+    /// `Passive_Flail_Crusader_Passive3` name `OnStatusEffectApplied`, the effect that they
+    /// change: they stand too.
+    fn of_row(row: &AbilityData) -> Option<Self> {
+        let events = events_of(row);
+        let own_categories = [
+            row.status_effect_duration_cats.as_deref(),
+            row.status_effect_categories.as_deref(),
+        ]
+        .into_iter()
+        .map(list_of)
+        .find(|categories| !categories.is_empty());
+        let own = nonzero(row.status_effect_duration_reduction)
+            .zip(own_categories)
+            .map(|(share, categories)| (EffectMatch::Categories(categories), share));
+        let given = nonzero(row.target_status_effect_duration_mult)
+            .and_then(|share| Some((target_duration_match(row)?, share)));
+        let stands =
+            events.is_empty() || (events == [Trigger::StatusEffectApplied] && own.is_some());
+        (stands && row.is_active_ability != Some(true) && (own.is_some() || given.is_some())).then(
+            || Self {
+                own,
+                given,
+                equipment: list_of(row.required_equipment.as_deref()),
+                requires: [&row.required_ability_id, &row.required_equipped_ability_id]
+                    .into_iter()
+                    .filter_map(|cell| filled(cell.as_deref()))
+                    .map(str::to_owned)
+                    .collect(),
+                stack_max: stack_max_of(row),
+            },
+        )
+    }
+}
+
+/// How many held copies of `row` count (`IsStackableAbility`, `IsStackableMax`).
+pub(crate) fn stack_max_of(row: &AbilityData) -> u32 {
+    if row.is_stackable_ability == Some(true) {
+        row.is_stackable_max
+            .and_then(|max| u32::try_from(max).ok())
+            .unwrap_or(ONE_COPY)
+            .max(ONE_COPY)
+    } else {
+        ONE_COPY
     }
 }
 
@@ -611,9 +968,188 @@ fn nonzero(value: Option<f64>) -> Option<f64> {
     value.filter(|value| *value != 0.0)
 }
 
+/// Whether `id` is one of `ids`, in any case.
+fn named(ids: &[&str], id: &str) -> bool {
+    ids.iter().any(|own| own.eq_ignore_ascii_case(id))
+}
+
+/// A count cell that holds something.
+fn counted(cell: Option<i64>) -> Option<u32> {
+    cell.and_then(|cell| u32::try_from(cell).ok())
+        .filter(|cell| *cell > 0)
+}
+
+/// Who the crowd condition of `row` counts; `named_event`: the row names an event.
+fn crowd_of(row: &AbilityData, named_event: bool) -> Crowd {
+    let fewer = matches!(
+        row.num_around_comparison_type
+            .as_deref()
+            .and_then(Compare::of),
+        Some(Compare::Less | Compare::LessOrEqual)
+    );
+    Crowd {
+        allies: fewer || named(&ALLY_CROWDS, &row.ability_id),
+        around_other: !named_event && text(&row.damage_table_row),
+        radius_m: CROWD_RADII_M
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(&row.ability_id))
+            .map_or(CROWD_RADIUS_M, |(_, radius_m)| *radius_m),
+    }
+}
+
+/// What multiplies the shares of `row`.
+fn per_of(row: &AbilityData) -> Option<Per> {
+    let effects = |side, stacks, max: Option<i64>| {
+        Some(Per::Effects {
+            side,
+            stacks,
+            max: counted(max).unwrap_or(u32::MAX),
+        })
+    };
+    if let Some(max) = counted(row.max_num_around_me) {
+        Some(Per::Near(max))
+    } else if row.per_status_effect_on_target == Some(true) {
+        effects(Side::Other, false, row.per_status_effect_on_target_max)
+    } else if row.per_status_effect_stack_on_self == Some(true) {
+        effects(Side::Holder, true, row.per_status_effect_stack_on_self_max)
+    } else if row.per_status_effect_on_self == Some(true) {
+        effects(Side::Holder, false, row.per_status_effect_on_self_max)
+    } else {
+        None
+    }
+}
+
+/// The item classes of the magic weapons.
+pub const MAGIC_WEAPON_CLASSES: [&str; 4] = ["FireStaff", "LifeStaff", "IceMagic", "VoidGauntlet"];
+
+/// The `SlayerScriptCondition`s that ask for the kind of the weapon in the hand: `true` a magic
+/// one, `false` another; `None` for a row without one.
+fn magic_weapon_of(row: &AbilityData) -> Option<bool> {
+    match filled(row.slayer_script_condition.as_deref())? {
+        "MagicWeaponUnsheathed" => Some(true),
+        "NonMagicWeaponUnsheathed" => Some(false),
+        _ => None,
+    }
+}
+
+/// The effect that holds the combo points of the weapon in the hand: up to 6, 10 s, each new point
+/// renews them. The `AdjustPointsAccumulatorSelf` cells (3 rows, all the daggers') say
+/// `ActiveWeaponComboPoints:1.0`, and `DaggerT2` to `T5` have `MaxNumComboPoints` 6 and
+/// `ComboPointsClearDuration` 10: the numbers of this effect.
+pub const COMBO_POINT: &str = "Status_Dagger_Combo_Point";
+/// The effect that holds the points a skill used up, while it strikes.
+pub const COMBO_USED: &str = "Status_Dagger_Combo_Damage_Increase";
+/// Every combo point: a full combo.
+pub const FULL_COMBO: u32 = 6;
+/// The cell of a gained combo point.
+const GAINS_COMBO_POINT: &str = "ActiveWeaponComboPoints:1.0";
+/// The `SlayerScriptCondition` of a holder without the last ambush upgrade, and that upgrade.
+const NO_FINAL_AMBUSH: &str = "Dagger_NotHaveFinalAmbushUpgrade";
+const FINAL_AMBUSH_UPGRADE: &str = "Upgrade_Dagger_Ambush_3";
+
+/// Whether the `SlayerScriptCondition` of `row` asks for a full combo (`true`) or for less.
+/// `Passive_Dagger_StamRegenGrit`: "If you hit an enemy with an ability while at full combo
+/// points": the points in hand or those the skill used up.
+fn full_combo_of(row: &AbilityData) -> Option<bool> {
+    match filled(row.slayer_script_condition.as_deref())? {
+        "Dagger_FullComboTrue" => Some(true),
+        "Dagger_FullComboFalse" => Some(false),
+        _ => None,
+    }
+}
+
+/// The conditions of `row` on the moment of its event: what the holder plays, holds and has
+/// around it, and the number of the hit.
+fn moment_conditions(row: &AbilityData) -> Vec<Condition> {
+    let mut conditions = Vec::new();
+    let mut names = list_of(row.in_action.as_deref());
+    names.extend(list_of(row.in_sequence.as_deref()));
+    if !names.is_empty() && !text(&row.damage_table_row) {
+        let least_s = row.in_action_time.or(row.in_sequence_time).unwrap_or(0.0);
+        conditions.push(Condition::Acting {
+            names,
+            // A time of at most a few seconds.
+            for_ms: (least_s.max(0.0) * MS_PER_SECOND).round() as u64,
+        });
+    }
+    let ended = crcs_of(row.after_action.as_deref());
+    if !ended.is_empty() {
+        conditions.push(Condition::Ended(ended));
+    }
+    if row.has_grit_active == Some(true) {
+        conditions.push(Condition::Grit(Side::Holder));
+    }
+    if row.target_has_grit_active == Some(true) {
+        conditions.push(Condition::Grit(Side::Other));
+    }
+    if let Some(magic) = magic_weapon_of(row) {
+        conditions.push(Condition::MagicWeapon(magic));
+    }
+    if let Some(full) = full_combo_of(row) {
+        let compare = if full {
+            Compare::GreaterOrEqual
+        } else {
+            Compare::Less
+        };
+        conditions.push(Condition::Effects {
+            side: Side::Holder,
+            matched: EffectMatch::Ids(vec![COMBO_POINT.to_owned(), COMBO_USED.to_owned()]),
+            stacks: StackRule::Count(compare, FULL_COMBO),
+            owned: false,
+        });
+    }
+    let equipment = list_of(row.required_equipment.as_deref());
+    if !equipment.is_empty() {
+        conditions.push(Condition::Equipment(equipment));
+    }
+    if filled(row.ability_on_cooldown_options.as_deref()) == Some(ACTIVE_WEAPON_SCOPE) {
+        conditions.push(Condition::AllOnCooldown);
+    }
+    if row.is_in_combat_state == Some(true) {
+        conditions.push(Condition::InCombat(true));
+    }
+    if row.is_not_in_combat_state == Some(true) {
+        conditions.push(Condition::InCombat(false));
+    }
+    if let Some(number) = counted(row.num_around_me) {
+        conditions.push(Condition::Crowd {
+            compare: row
+                .num_around_comparison_type
+                .as_deref()
+                .and_then(Compare::of)
+                .unwrap_or(Compare::GreaterOrEqual),
+            count: number,
+        });
+    }
+    if let Some(hits) = counted(row.number_of_tracked_hits) {
+        conditions.push(Condition::Count(CountRule::PerAttack {
+            // Three rows write `LessthanOrEqual&#160;`.
+            compare: row
+                .number_of_hits_comparison_type
+                .as_deref()
+                .and_then(Compare::of)
+                .unwrap_or(Compare::LessOrEqual),
+            hits,
+        }));
+    }
+    if let Some(hits) = counted(row.num_successful_hits) {
+        conditions.push(Condition::Count(CountRule::Every {
+            hits,
+            one_attack: named(&ONE_ATTACK_ROWS, &row.ability_id),
+        }));
+    }
+    if let Some(hits) = counted(row.num_consecutive_hits) {
+        conditions.push(Condition::Count(CountRule::InARow {
+            hits,
+            same_target: named(&SAME_TARGET_ROWS, &row.ability_id),
+        }));
+    }
+    conditions
+}
+
 /// The conditions of `row`.
 fn conditions_of(row: &AbilityData) -> Vec<Condition> {
-    let mut conditions = Vec::new();
+    let mut conditions = moment_conditions(row);
     if let Some(tag) = filled(row.weapon_tag.as_deref()) {
         conditions.push(Condition::WeaponTag(tag.to_owned()));
     }
@@ -656,6 +1192,11 @@ fn conditions_of(row: &AbilityData) -> Vec<Condition> {
     if !damage_types.is_empty() {
         conditions.push(Condition::DamageTypes(damage_types));
     }
+    match filled(row.damage_category.as_deref()) {
+        Some("Elemental") => conditions.push(Condition::Elemental(true)),
+        Some("Physical") => conditions.push(Condition::Elemental(false)),
+        _ => {}
+    }
     let vitals = [
         (
             Side::Other,
@@ -696,7 +1237,10 @@ fn conditions_of(row: &AbilityData) -> Vec<Condition> {
     }
     let target_stacks = StackRule::of(
         row.target_status_effect_comparison.as_deref(),
-        row.target_status_effect_stack_size,
+        // One row, the daggers' `Upgrade_Dagger_Flurry_2_Bonus_Trigger` ("hit a target 5 or more
+        // times": four hits before this one), gives its number of stacks in the potency column.
+        row.target_status_effect_stack_size
+            .or(row.target_status_effect_potency),
     );
     let own_stacks = StackRule::of(
         row.status_effect_comparison.as_deref(),
@@ -769,6 +1313,9 @@ fn conditions_of(row: &AbilityData) -> Vec<Condition> {
     ) {
         conditions.push(Condition::Distance { compare, metres });
     }
+    if row.my_marker.as_deref() == Some(BLOCK_EARLY_MARKER) {
+        conditions.push(Condition::BlockEarly);
+    }
     if row.require_reaction == Some(true) {
         conditions.push(Condition::Reaction);
     }
@@ -791,6 +1338,12 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
             effects.push(Effect::Apply { side, ids });
         }
     }
+    if filled(row.adjust_points_accumulator_self.as_deref()) == Some(GAINS_COMBO_POINT) {
+        effects.push(Effect::Apply {
+            side: Side::Holder,
+            ids: vec![COMBO_POINT.to_owned()],
+        });
+    }
     // `AbilitySpecific` (141 of the 150 filled cells of build 25810808) removes the effects of
     // `StatusEffectsList`; the other cells name the effect (Observed, `CATACOMBS3` 948.154 s:
     // `AbilityID_Catacombs_ErosionLv0_v2`, whose list holds `Erosion_lv0_Indicator`, took that
@@ -811,18 +1364,33 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
         (row.hit_from_behind_damage, Effect::BehindShare),
         (row.armor_penetration, Effect::ArmorPenetration),
         (row.block_damage, Effect::BlockStamina),
+        (row.block_damage_reduction, Effect::GuardShare),
+        (row.threat_damage, Effect::ThreatShare),
+        (row.crit_damage_reduction, Effect::CritTaken),
+        (row.heal_scaling_value_multiplier, Effect::HealShare),
         (row.dmg_pct_to_health, Effect::LifeSteal),
         (row.mana, Effect::ManaShare),
         (row.stamina.map(|points| points as f64), Effect::Stamina),
         (row.knockback, Effect::Knockback),
+        (row.mana_cost_mult, Effect::ManaCost),
     ];
     effects.extend(
         shares
             .into_iter()
             .filter_map(|(value, effect)| nonzero(value).map(effect)),
     );
+    if row.on_fatal_damage_taken == Some(true)
+        && let Some(health) = counted(row.set_health_on_fatal_damage_taken)
+    {
+        effects.push(Effect::SurviveWith(health));
+    }
     if let Some(spell) = filled(row.cast_spell.as_deref()) {
-        effects.push(Effect::CastSpell(spell.to_owned()));
+        let stands = row.disable_cast_spell_durability == Some(true) && events_of(row).is_empty();
+        effects.push(if stands {
+            Effect::Aura(spell.to_owned())
+        } else {
+            Effect::CastSpell(spell.to_owned())
+        });
     }
     if let Some(seconds) = row
         .target_status_effect_duration_mod
@@ -835,6 +1403,19 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
             seconds: seconds as f64,
         });
     }
+    if !stands(row) {
+        let (physical, elemental) = (
+            row.physical_armor.unwrap_or_default(),
+            row.elemental_armor.unwrap_or_default(),
+        );
+        if physical != 0.0 || elemental != 0.0 {
+            effects.push(Effect::OwnArmor {
+                physical,
+                elemental,
+            });
+        }
+    }
+    effects.extend(more_effects_of(row));
     if let Some(seconds) = nonzero(row.cooldown_timer) {
         let id = filled(row.cooldown_id.as_deref()).map(str::to_owned);
         let scope = match (filled(row.cdr_immediately_options.as_deref()), id) {
@@ -847,6 +1428,81 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
         if let Some(scope) = scope {
             effects.push(Effect::Cooldown { scope, seconds });
         }
+    }
+    effects
+}
+
+/// The effects of `row` on the effects a side holds, and what its hit deals in place of its own.
+fn more_effects_of(row: &AbilityData) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    let owned = row.only_change_owned_status_effects == Some(true);
+    if let Some(share) = nonzero(row.target_status_effect_duration_mult)
+        && let Some(matched) = target_duration_match(row)
+    {
+        effects.push(Effect::Lengthen {
+            side: Side::Other,
+            matched,
+            share,
+            owned,
+        });
+    }
+    let own = list_of(row.status_effect_duration_cats.as_deref());
+    if let Some(share) = nonzero(row.status_effect_duration_mult)
+        && !own.is_empty()
+    {
+        effects.push(Effect::Lengthen {
+            side: Side::Holder,
+            matched: EffectMatch::Categories(own),
+            share,
+            owned,
+        });
+    }
+    let lowercase = |cell: Option<&str>| -> Vec<String> {
+        list_of(cell)
+            .iter()
+            .map(|entry| entry.to_lowercase())
+            .collect()
+    };
+    let cleansed = lowercase(row.status_effect_categories_list.as_deref());
+    if let Some(count) = counted(row.num_status_effects_to_remove)
+        && !cleansed.is_empty()
+    {
+        effects.push(Effect::Cleanse {
+            side: Side::Holder,
+            categories: cleansed,
+            count,
+        });
+    }
+    let taken = lowercase(row.remove_target_status_effect_cats.as_deref());
+    if !taken.is_empty() {
+        effects.push(Effect::Cleanse {
+            side: Side::Other,
+            categories: taken,
+            count: counted(row.num_target_status_effects_to_remove).unwrap_or(1),
+        });
+    }
+    let consumed = list_of(row.remove_target_status_effects_list.as_deref());
+    if !consumed.is_empty() {
+        effects.push(Effect::Consume {
+            ids: consumed,
+            share: row.consume_target_status_effect_mult.unwrap_or_default(),
+        });
+    }
+    let moved = lowercase(row.status_effect_category_to_transfer.as_deref());
+    if let Some(count) = counted(row.num_status_effects_to_transfer)
+        && !moved.is_empty()
+    {
+        effects.push(Effect::Transfer {
+            categories: moved,
+            count,
+        });
+    }
+    if let Some(hit_row) = filled(row.damage_table_row_override.as_deref()) {
+        effects.push(Effect::HitRow(lowercase_crc32(hit_row)));
+    }
+    let on_hit = list_of(row.damage_table_status_effect_override.as_deref());
+    if !on_hit.is_empty() {
+        effects.push(Effect::HitEffects(on_hit));
     }
     effects
 }
@@ -866,6 +1522,9 @@ fn target_duration_match(row: &AbilityData) -> Option<EffectMatch> {
     }
 }
 
+/// The marker of a block's first moments (`MyMarker`; `MySequenceMarker` names the same one).
+pub const BLOCK_EARLY_MARKER: &str = "BlockEarly";
+
 /// A column and whether a row fills it.
 type Filled = (&'static str, fn(&AbilityData) -> bool);
 
@@ -882,46 +1541,29 @@ fn text(cell: &Option<String>) -> bool {
     filled(cell.as_deref()).is_some()
 }
 
-fn number(cell: Option<f64>) -> bool {
-    nonzero(cell).is_some()
-}
-
 fn count(cell: Option<i64>) -> bool {
     cell.is_some_and(|count| count != 0)
 }
 
-/// The condition columns of the combat rows that the engine does not check: action and
-/// sequence windows of the CAGE actions, slayer script conditions, hit counters, grit, markers,
-/// crowds, ammo and cooldown checks.
+/// The condition columns of the combat rows that the engine does not check: slayer script
+/// conditions, markers, ammo and mana checks.
 const UNREAD_CONDITIONS: &[Filled] = &[
-    ("InAction", |row| text(&row.in_action)),
-    ("InSequence", |row| text(&row.in_sequence)),
     ("SlayerScriptCondition", |row| {
         text(&row.slayer_script_condition)
+            && magic_weapon_of(row).is_none()
+            && full_combo_of(row).is_none()
+            && filled(row.slayer_script_condition.as_deref()) != Some(NO_FINAL_AMBUSH)
     }),
-    ("TrackHitCount", |row| row.track_hit_count == Some(true)),
-    ("NumberOfTrackedHits", |row| {
-        count(row.number_of_tracked_hits)
+    ("MyMarker", |row| {
+        text(&row.my_marker) && row.my_marker.as_deref() != Some(BLOCK_EARLY_MARKER)
     }),
-    ("NumSuccessfulHits", |row| count(row.num_successful_hits)),
-    ("NumConsecutiveHits", |row| count(row.num_consecutive_hits)),
-    ("MaxConsecutiveHits", |row| count(row.max_consecutive_hits)),
-    ("HasGritActive", |row| row.has_grit_active == Some(true)),
-    ("TargetHasGritActive", |row| {
-        row.target_has_grit_active == Some(true)
+    ("MySequenceMarker", |row| {
+        text(&row.my_sequence_marker) && row.my_marker.as_deref() != Some(BLOCK_EARLY_MARKER)
     }),
-    ("AbilityOnCooldownOptions", |row| {
-        text(&row.ability_on_cooldown_options)
-    }),
-    ("NumAroundMe", |row| count(row.num_around_me)),
-    ("MaxNumAroundMe", |row| count(row.max_num_around_me)),
-    ("MyMarker", |row| text(&row.my_marker)),
-    ("MySequenceMarker", |row| text(&row.my_sequence_marker)),
     ("TargetMarker", |row| text(&row.target_marker)),
     ("TargetSequenceMarker", |row| {
         text(&row.target_sequence_marker)
     }),
-    ("RequiredEquipment", |row| text(&row.required_equipment)),
     ("TargetCollisionFilters", |row| {
         text(&row.target_collision_filters)
     }),
@@ -932,63 +1574,17 @@ const UNREAD_CONDITIONS: &[Filled] = &[
     ("OnEventConditionalActivationChance", |row| {
         row.on_event_conditional_activation_chance == Some(true)
     }),
-    ("IsInCombatState", |row| {
-        row.is_in_combat_state == Some(true)
-    }),
-    ("IsNotInCombatState", |row| {
-        row.is_not_in_combat_state == Some(true)
-    }),
     ("MyAfflictionType", |row| text(&row.my_affliction_type)),
+    // The hits an action made, counted when it ends (`Rapier_Slash_Mod2`).
+    ("AfterAction with NumberOfTrackedHits", |row| {
+        text(&row.after_action) && count(row.number_of_tracked_hits)
+    }),
 ];
 
 /// The effect columns of the combat rows that the engine does not carry out.
-const UNREAD_EFFECTS: &[Filled] = &[
-    ("StatusEffectDamageTableRowOverride", |row| {
-        text(&row.status_effect_damage_table_row_override)
-    }),
-    ("DamageTableRowOverride", |row| {
-        text(&row.damage_table_row_override)
-    }),
-    ("ThreatDamage", |row| number(row.threat_damage)),
-    ("CritDamageReduction", |row| {
-        number(row.crit_damage_reduction)
-    }),
-    ("BlockDamageReduction", |row| {
-        number(row.block_damage_reduction)
-    }),
-    ("PhysicalArmor", |row| number(row.physical_armor)),
-    ("ElementalArmor", |row| number(row.elemental_armor)),
-    ("HealthDamageMitigation", |row| {
-        text(&row.health_damage_mitigation)
-    }),
-    ("HealScalingValueMultiplier", |row| {
-        number(row.heal_scaling_value_multiplier)
-    }),
-    ("StatusEffectDurationMult", |row| {
-        number(row.status_effect_duration_mult)
-    }),
-    ("TargetStatusEffectDurationMult", |row| {
-        number(row.target_status_effect_duration_mult)
-    }),
-    ("RemoveTargetStatusEffectsList", |row| {
-        text(&row.remove_target_status_effects_list)
-    }),
-    ("RemoveTargetStatusEffectCats", |row| {
-        text(&row.remove_target_status_effect_cats)
-    }),
-    ("NumStatusEffectsToRemove", |row| {
-        count(row.num_status_effects_to_remove)
-    }),
-    ("PerStatusEffectOnSelf", |row| {
-        row.per_status_effect_on_self == Some(true)
-    }),
-    ("PerStatusEffectOnTarget", |row| {
-        row.per_status_effect_on_target == Some(true)
-    }),
-    ("PerStatusEffectStackOnSelf", |row| {
-        row.per_status_effect_stack_on_self == Some(true)
-    }),
-];
+const UNREAD_EFFECTS: &[Filled] = &[("HealthDamageMitigation", |row| {
+    text(&row.health_damage_mitigation)
+})];
 
 /// What a hit's damage row tells the engine (`DamageData`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1009,11 +1605,28 @@ pub struct PassiveAbilities {
     by_id: HashMap<String, usize>,
     /// The helper abilities of each lowercase `AbilityID`, by index.
     helpers: HashMap<String, Vec<usize>>,
+    /// The `AbilityID`s that come with a weapon ([`Self::built_in`]).
+    built_in: Vec<String>,
     /// The traits of each damage row.
     hits: HashMap<RowKey, HitTraits>,
+    /// The changes of effect durations with no event, by lowercase `AbilityID`.
+    durations: HashMap<String, StandingDuration>,
+    /// The helper rows among them (`RequiredEquippedAbilityID`), by the ability they help.
+    duration_helpers: HashMap<String, Vec<String>>,
 }
 
 impl PassiveAbilities {
+    /// Whether an ability fires on a shot of damage row `row` (CRC-32 of its lowercase id) that
+    /// passes through a friend ([`Trigger::PassedThrough`]).
+    pub fn passes_through(&self, row: u32) -> bool {
+        self.abilities.iter().any(|ability| {
+            ability.fired_by(Trigger::PassedThrough)
+                && ability.conditions.iter().any(
+                    |condition| matches!(condition, Condition::DamageRows(rows) if rows.contains(&row)),
+                )
+        })
+    }
+
     /// The abilities of the `AbilityData` rows of `tables` and the hit traits of its
     /// `DamageData` rows.
     pub fn from_tables(tables: &Tables) -> Self {
@@ -1044,7 +1657,29 @@ impl PassiveAbilities {
         let mut abilities = Vec::new();
         let mut by_id = HashMap::new();
         let mut helpers: HashMap<String, Vec<usize>> = HashMap::new();
-        for ability in rows.into_iter().filter_map(PassiveAbility::of_row) {
+        let mut durations = HashMap::new();
+        let mut duration_helpers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut built_in = Vec::new();
+        for row in rows {
+            if let Some(duration) = StandingDuration::of_row(row) {
+                let id = row.ability_id.to_lowercase();
+                if let Some(helped) = filled(row.required_equipped_ability_id.as_deref()) {
+                    duration_helpers
+                        .entry(helped.to_lowercase())
+                        .or_default()
+                        .push(id.clone());
+                }
+                durations.entry(id).or_insert(duration);
+            }
+            let Some(ability) = PassiveAbility::of_row(row) else {
+                continue;
+            };
+            if row.equip_when_unsheathed == Some(true)
+                && ability.helps.is_none()
+                && text(&row.weapon_tag)
+            {
+                built_in.push(ability.id.clone());
+            }
             by_id
                 .entry(ability.id.to_lowercase())
                 .or_insert(abilities.len());
@@ -1063,9 +1698,23 @@ impl PassiveAbilities {
         Self {
             abilities,
             by_id,
+            built_in,
             helpers,
             hits,
+            durations,
+            duration_helpers,
         }
+    }
+
+    /// What ability `id` (lowercase) changes of effect durations with no event, with the rows
+    /// that help it.
+    pub fn durations_of(&self, id: &str) -> impl Iterator<Item = (&str, &StandingDuration)> {
+        let helpers = self.duration_helpers.get(id).into_iter().flatten();
+        self.durations
+            .get_key_value(id)
+            .into_iter()
+            .chain(helpers.filter_map(|helper| self.durations.get_key_value(helper)))
+            .map(|(id, duration)| (id.as_str(), duration))
     }
 
     /// The ability of id `id` (case does not matter).
@@ -1073,6 +1722,14 @@ impl PassiveAbilities {
         self.by_id
             .get(&id.to_lowercase())
             .and_then(|index| self.abilities.get(*index))
+    }
+
+    /// The abilities that come with the weapon in the hand and with no skill, perk or attribute
+    /// (`EquipWhenUnsheathed` without a `RequiredEquippedAbilityID`): the daggers' combo points,
+    /// the life staff's `Persistent_Lifestaff_DamageBonusToAI`. Each names its weapon
+    /// ([`Condition::WeaponTag`]).
+    pub fn built_in(&self) -> impl Iterator<Item = &str> {
+        self.built_in.iter().map(String::as_str)
     }
 
     /// The helper abilities of ability `id` (case does not matter).
@@ -1101,6 +1758,57 @@ mod tests {
 
     fn row(fields: serde_json::Value) -> AbilityData {
         serde_json::from_value(fields).expect("row")
+    }
+
+    /// `Ability_Perk_Amulet_DurEmpower` and `Passive_Flail_Crusader_Passive3` with its kite
+    /// shield helper (build 25810808), cut to their cells.
+    #[test]
+    fn a_row_with_no_event_changes_the_durations_of_its_holder_s_and_its_own_effects() {
+        let rows = [
+            row(serde_json::json!({
+                "ability_id": "Amulet", "is_stackable_ability": true, "is_stackable_max": 5,
+                "status_effect_duration_cats": "Empower",
+                "status_effect_duration_reduction": 0.094,
+                "target_status_effect_duration_cats": "Empower",
+                "target_status_effect_duration_mult": 0.094
+            })),
+            row(serde_json::json!({
+                "ability_id": "Crusader", "on_status_effect_applied": true,
+                "required_equipment": "RoundShield", "status_effect_categories": "Buff",
+                "status_effect_duration_reduction": 0.1
+            })),
+            row(serde_json::json!({
+                "ability_id": "Crusader_Helper", "on_status_effect_applied": true,
+                "required_equipped_ability_id": "Crusader", "required_equipment": "KiteShield",
+                "status_effect_categories": "DoT,Debilitate",
+                "status_effect_duration_reduction": -0.1
+            })),
+            row(serde_json::json!({
+                "ability_id": "On_Hit", "on_hit": true,
+                "target_status_effect_duration_cats": "Buff",
+                "target_status_effect_duration_mult": -0.15
+            })),
+        ];
+        let book = PassiveAbilities::build(&rows, []);
+        let categories =
+            |names: &[&str]| EffectMatch::Categories(names.iter().map(|&n| n.to_owned()).collect());
+        let amulet: Vec<_> = book.durations_of("amulet").collect();
+        assert_eq!(amulet.len(), 1);
+        assert_eq!(amulet[0].1.own, Some((categories(&["Empower"]), 0.094)));
+        assert_eq!(amulet[0].1.given, amulet[0].1.own);
+        assert_eq!(amulet[0].1.stack_max, 5);
+        let shields: Vec<_> = book.durations_of("crusader").collect();
+        assert_eq!(shields.len(), 2, "with its helper");
+        assert_eq!(
+            shields[1].1.own,
+            Some((categories(&["DoT", "Debilitate"]), -0.1))
+        );
+        assert_eq!(shields[1].1.equipment, ["KiteShield"]);
+        assert_eq!(
+            book.durations_of("on_hit").count(),
+            0,
+            "its event changes them"
+        );
     }
 
     #[test]
@@ -1416,7 +2124,8 @@ mod tests {
 
     #[test]
     fn a_row_with_an_unread_condition_never_fires() {
-        // Retail row: the cooldown cut needs the Clear Out action window.
+        // Retail row: the cooldown cut needs the Clear Out action window. The script
+        // condition is added: no row with an event names one this server reads.
         let ability = PassiveAbility::of_row(&row(serde_json::json!({
             "ability_id": "Upgrade_WarHammer_ClearOut_CDRonHit",
             "cdr_immediately_options": "AbilitySpecific",
@@ -1424,6 +2133,7 @@ mod tests {
             "cooldown_timer": -0.05,
             "in_action": "Ability_WarHammer_ClearOut",
             "in_action_time": 0.1,
+            "slayer_script_condition": "SetBonus_Enrage1_StacksTracker_NotFullStacks",
             "on_hit": true
         })))
         .expect("passive");
@@ -1434,7 +2144,7 @@ mod tests {
                 seconds: -0.05,
             }]
         );
-        assert_eq!(ability.unread_conditions, ["InAction"]);
+        assert_eq!(ability.unread_conditions, ["SlayerScriptCondition"]);
         assert!(!ability.fires());
     }
 

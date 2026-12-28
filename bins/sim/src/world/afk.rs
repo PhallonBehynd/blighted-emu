@@ -55,7 +55,12 @@ enum AfkStep {
 impl AfkWatch {
     /// Follows the player at `at` at sim ms `now_ms` under `rule`.
     fn step(&mut self, rule: AfkMode, at: Position, now_ms: u64) -> AfkStep {
-        let rule_changed = self.rule.replace(rule) != Some(rule);
+        let before = self.rule.replace(rule);
+        // The client may still hold a warning of the sim it came from (player report, 2026-12-27:
+        // warned in an expedition, the countdown went on in the town): the first tick here takes
+        // any warning back.
+        self.warned |= before.is_none();
+        let rule_changed = before != Some(rule);
         let moved = rule_changed
             || self.still.is_none_or(|(from, _)| {
                 let (east, north, up) = (at.x - from.x, at.y - from.y, at.z - from.z);
@@ -143,7 +148,11 @@ mod tests {
     #[test]
     fn a_still_player_is_warned_once_then_removed() {
         let mut watch = AfkWatch::default();
-        assert_eq!(watch.step(RULE, HERE, START_MS), AfkStep::Nothing);
+        assert_eq!(
+            watch.step(RULE, HERE, START_MS),
+            AfkStep::Clear,
+            "a warning of the sim before is over"
+        );
         assert_eq!(
             watch.step(RULE, HERE, START_MS + RULE.warn_ms - 1),
             AfkStep::Nothing

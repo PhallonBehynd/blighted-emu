@@ -30,6 +30,13 @@ pub const SYSTEM_HOSTS_FILE: &str = "/etc/hosts";
 /// The first root file Wine's crypt32 reads (`CRYPT_knownLocations`); Wine stops at the first
 /// file it can read.
 pub const SYSTEM_TRUST_FILE: &str = "/etc/ssl/certs/ca-certificates.crt";
+/// The root files Wine's crypt32 reads, in its order (Observed: the names in the `crypt32.so` of
+/// GE-Proton11-18). Debian, Ubuntu and Arch have the first; Fedora has the second.
+const WINE_TRUST_FILES: [&str; 3] = [
+    SYSTEM_TRUST_FILE,
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/usr/share/ca-certificates/ca-bundle.crt",
+];
 /// The sandbox program.
 pub const BWRAP_PROGRAM: &str = "bwrap";
 /// Folder of the private files, under the launcher settings folder.
@@ -40,7 +47,7 @@ const TRUST_FILE_NAME: &str = "ca-certificates.crt";
 const HTTPS_PORT: u16 = 443;
 /// First line of the private hosts file.
 const HOSTS_HEADER: &str =
-    "# Blighted launcher: the game process only. Amazon names below lead to the server.";
+    "# PhallonWorld launcher: the game process only. Amazon names below lead to the server.";
 /// `bwrap`: keep the whole file system and devices, then bind one file read-only over another.
 const BWRAP_KEEP_ROOT: [&str; 3] = ["--dev-bind", "/", "/"];
 const BWRAP_READ_ONLY_BIND: &str = "--ro-bind";
@@ -189,6 +196,36 @@ fn write_text(path: &Path, text: &str) -> Result<(), MirrorError> {
         })
 }
 
+/// openSUSE has the roots in one file that Wine does not read, and none of [`WINE_TRUST_FILES`].
+const SUSE_TRUST_FILE: &str = "/etc/ssl/ca-bundle.pem";
+/// The folder of [`SYSTEM_TRUST_FILE`].
+const SYSTEM_TRUST_DIR: &str = "/etc/ssl/certs";
+/// `bwrap`: an empty private folder over a system one.
+const BWRAP_EMPTY_DIR: &str = "--tmpfs";
+
+/// Whether this system has only openSUSE's root file: the game then gets a private
+/// [`SYSTEM_TRUST_DIR`] that holds [`SYSTEM_TRUST_FILE`].
+fn has_only_suse_roots() -> bool {
+    !system_trust_file().is_file() && Path::new(SUSE_TRUST_FILE).is_file()
+}
+
+/// The root file this system has for Wine: the first of `files` that is a file, with its links
+/// followed (`bwrap` 0.12 does not bind over a link; Arch, SteamOS and Fedora have links there).
+/// Without any it is the first name, so that the error names it.
+fn trust_file_of(files: &[&str]) -> PathBuf {
+    files
+        .iter()
+        .map(Path::new)
+        .find(|file| file.is_file())
+        .map(|file| std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from(files.first().copied().unwrap_or(SYSTEM_TRUST_FILE)))
+}
+
+/// [`trust_file_of`] of [`WINE_TRUST_FILES`].
+pub fn system_trust_file() -> PathBuf {
+    trust_file_of(&WINE_TRUST_FILES)
+}
+
 /// Checks `mirror`, looks up `server_host`, and writes the private files into `dir`, made from
 /// [`SYSTEM_HOSTS_FILE`] and [`SYSTEM_TRUST_FILE`].
 pub fn write_network_files(
@@ -203,7 +240,11 @@ pub fn write_network_files(
         mirror,
         &addresses,
         Path::new(SYSTEM_HOSTS_FILE),
-        Path::new(SYSTEM_TRUST_FILE),
+        &if has_only_suse_roots() {
+            PathBuf::from(SUSE_TRUST_FILE)
+        } else {
+            system_trust_file()
+        },
     )
 }
 
@@ -239,9 +280,18 @@ fn write_files_from(
 /// The `bwrap` arguments that run `program` with the private files in place.
 pub fn bwrap_arguments(files: &NetworkFiles) -> Vec<OsString> {
     let mut arguments: Vec<OsString> = BWRAP_KEEP_ROOT.iter().map(OsString::from).collect();
+    let mut trust = system_trust_file();
+    if has_only_suse_roots() {
+        // Its folder is a link: `bwrap` takes the real one.
+        let dir = std::fs::canonicalize(SYSTEM_TRUST_DIR)
+            .unwrap_or_else(|_| PathBuf::from(SYSTEM_TRUST_DIR));
+        trust = dir.join(TRUST_FILE_NAME);
+        arguments.push(BWRAP_EMPTY_DIR.into());
+        arguments.push(dir.into());
+    }
     for (private, system) in [
-        (&files.hosts, SYSTEM_HOSTS_FILE),
-        (&files.trust, SYSTEM_TRUST_FILE),
+        (&files.hosts, PathBuf::from(SYSTEM_HOSTS_FILE)),
+        (&files.trust, trust),
     ] {
         arguments.push(BWRAP_READ_ONLY_BIND.into());
         arguments.push(private.into());
@@ -275,6 +325,23 @@ mod tests {
             certificate_pem: pem.to_owned(),
             ping_port: CLIENT_PING_PORT,
         }
+    }
+
+    /// Fedora has no `/etc/ssl/certs/ca-certificates.crt`, and the file of Arch and SteamOS is a
+    /// link.
+    #[cfg(unix)]
+    #[test]
+    fn the_trust_file_is_the_first_one_there_with_its_links_followed() {
+        let dir = std::env::temp_dir().join(format!("nw-trust-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = std::fs::canonicalize(&dir).expect("dir");
+        let (missing, link, real) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        std::fs::write(&real, "roots").expect("file");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let names = [&missing, &link].map(|path| path.to_str().expect("name"));
+        assert_eq!(trust_file_of(&names), real);
+        assert_eq!(trust_file_of(&names[..1]), missing);
+        std::fs::remove_dir_all(&dir).expect("clean");
     }
 
     #[test]
@@ -390,7 +457,7 @@ mod tests {
                 SYSTEM_HOSTS_FILE.to_owned(),
                 "--ro-bind".to_owned(),
                 files.trust.display().to_string(),
-                SYSTEM_TRUST_FILE.to_owned(),
+                system_trust_file().display().to_string(),
                 "--".to_owned(),
             ]
         );

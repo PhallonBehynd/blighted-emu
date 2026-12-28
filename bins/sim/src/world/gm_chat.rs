@@ -16,6 +16,7 @@ use nw_bus::{
     AdminAction, AdminReply, ConnectionRef, Point, RunningEvent, SocialDelivery, SocialFacetKind,
     SocialHeader,
 };
+use nw_content::factions::{COVENANT, MARAUDERS, SYNDICATE};
 use nw_messages::CLAIM_KEYS;
 use nw_messages::social::{ChatCall, ChatChannel, ChatMessage, ChatPush, SocialCall, SocialPush};
 use nw_protocol::gm_text::{
@@ -56,6 +57,48 @@ const MINUTES_PER_HOUR: u64 = 60;
 const MS_PER_MINUTE: u64 = 60_000;
 /// The answer when the named player is not on this sim.
 const NOT_HERE: &str = "That player is not on this server.";
+/// What each faction's joining quests unlock (build 25810808): without them the faction's vendor
+/// does not offer the mission board (live 2026-12-26: a faction set by command showed no missions
+/// until these were unlocked by hand).
+const JOINING: [(u8, &[&str]); 3] = [
+    (
+        SYNDICATE,
+        &[
+            "FactionIntro_Syndicate_01",
+            "FactionIntro_Syndicate_02",
+            "FactionIntro_Syndicate_Vector",
+            "FactionIntro_Syndicate_03",
+            "98_Syndicate_IntroComplete",
+            "S_factionhandoff",
+            "FactionIntro_Syndicate_Recruitment",
+        ],
+    ),
+    (
+        MARAUDERS,
+        &[
+            "FactionIntro_Marauders_01",
+            "FactionIntro_Marauders_02",
+            "FactionIntro_Marauders_Vector",
+            "FactionIntro_Marauders_03",
+            "98_Marauders_IntroComplete",
+            "S_factionhandoff",
+            "FactionIntro_Marauders_Recruitment",
+        ],
+    ),
+    (
+        COVENANT,
+        &[
+            "FactionIntro_Covenant_01",
+            "FactionIntro_Covenant_Vector_01",
+            "FactionIntro_Covenant_02",
+            "FactionIntro_Covenant_Vector_02",
+            "FactionIntro_Covenant_03",
+            "98_Covenant_IntroComplete",
+            "S_factionhandoff",
+            "FactionIntro_Covenant_Recruitment",
+        ],
+    ),
+];
 const COMPANY_NO_FACTION: &str = "Join a faction first: !faction <syndicate|marauder|covenant>.";
 /// The answer to a word that is no command.
 const UNKNOWN: &str = "Unknown command. Type !help for the list.";
@@ -91,7 +134,7 @@ struct Verb {
 }
 
 /// Every command, in the order of `!help`.
-const VERBS: [Verb; 38] = [
+const VERBS: [Verb; 44] = [
     Verb {
         name: "help",
         usage: "!help",
@@ -346,6 +389,41 @@ const VERBS: [Verb; 38] = [
         },
     },
     Verb {
+        name: "queststep",
+        usage: "!queststep <objective id> [player]",
+        read: |words| {
+            let (words, target) = target(words, 1)?;
+            Some(Command::QuestStep {
+                target,
+                objective: words[0].to_owned(),
+            })
+        },
+    },
+    Verb {
+        name: "unlock",
+        usage: "!unlock <achievement id> [player]",
+        read: |words| {
+            let (words, target) = target(words, 1)?;
+            Some(Command::Unlock {
+                target,
+                achievement: words[0].to_owned(),
+                on: true,
+            })
+        },
+    },
+    Verb {
+        name: "lock",
+        usage: "!lock <achievement id> [player]",
+        read: |words| {
+            let (words, target) = target(words, 1)?;
+            Some(Command::Unlock {
+                target,
+                achievement: words[0].to_owned(),
+                on: false,
+            })
+        },
+    },
+    Verb {
         name: "state",
         usage: "!state [player]",
         read: |words| target(words, 0).map(|(_, target)| Command::State { target }),
@@ -427,6 +505,19 @@ const VERBS: [Verb; 38] = [
             let faction = nw_content::factions::faction_named(words[0])?;
             Some(Command::Faction { target, faction })
         },
+    },
+    Verb {
+        name: "shrines",
+        usage: "!shrines [player]",
+        read: |words| {
+            let (_, target) = target(words, 0)?;
+            Some(Command::Shrines { target })
+        },
+    },
+    Verb {
+        name: "forgive",
+        usage: "!forgive [player]",
+        read: |words| target(words, 0).map(|(_, target)| Command::Forgive { target }),
     },
     Verb {
         name: "company",
@@ -518,6 +609,17 @@ const VERBS: [Verb; 38] = [
             _ => None,
         },
     },
+    Verb {
+        name: "worldboss",
+        usage: "!worldboss [auto|now|next|<boss>]",
+        read: |words| match words {
+            [] => Some(Command::WorldBoss { word: None }),
+            [word] => Some(Command::WorldBoss {
+                word: Some((*word).to_owned()),
+            }),
+            _ => None,
+        },
+    },
 ];
 
 /// What `!war` asks for ([`super::wars`]).
@@ -543,6 +645,10 @@ enum Target {
 #[derive(Debug, Clone, PartialEq)]
 enum Command {
     Help,
+    /// The world boss rotation ([`super::world_bosses`]).
+    WorldBoss {
+        word: Option<String>,
+    },
     Where {
         target: Target,
     },
@@ -585,6 +691,17 @@ enum Command {
         target: Target,
         objective: String,
     },
+    /// `!unlock`, `!lock`: sets or clears an achievement (a door that asks for a quest).
+    Unlock {
+        target: Target,
+        achievement: String,
+        on: bool,
+    },
+    /// Ends the waiting event steps of a player's quest ([`SimWorld::quest_step_lines`]).
+    QuestStep {
+        target: Target,
+        objective: String,
+    },
     State {
         target: Target,
     },
@@ -596,6 +713,15 @@ enum Command {
     Faction {
         target: Target,
         faction: u8,
+    },
+    /// Every spirit shrine becomes a fast travel point of a player
+    /// ([`SimWorld::chart_every_shrine`]).
+    Shrines {
+        target: Target,
+    },
+    /// Ends a player's wait for the next expedition ([`SimWorld::forgive_expedition_wait`]).
+    Forgive {
+        target: Target,
     },
     /// A company governed by the game master ([`nw_bus::SocialInput::GmCreateCompany`]):
     /// answered once the social service took it ([`SimWorld::company_answered`]).
@@ -1145,7 +1271,7 @@ impl SimWorld {
     }
 
     /// Queues `lines` for the players of `recipients` as system chat lines.
-    fn queue_system_lines(&mut self, recipients: Vec<Uuid>, lines: Vec<String>) {
+    pub(super) fn queue_system_lines(&mut self, recipients: Vec<Uuid>, lines: Vec<String>) {
         let push = SocialPush::Chat(ChatPush::Batch(
             lines
                 .into_iter()
@@ -1259,6 +1385,46 @@ impl SimWorld {
                 Some(entity) => self.quest_plan_lines(entity, &objective),
                 None => vec![NOT_HERE.to_owned()],
             },
+            Command::QuestStep { target, objective } => match self.gm_target(&target, number) {
+                Some(entity) => {
+                    let now_ms = self.server_ms;
+                    self.quest_step_lines(entity, &objective, now_ms)
+                }
+                None => vec![NOT_HERE.to_owned()],
+            },
+            Command::Unlock {
+                target,
+                achievement,
+                on,
+            } => match self
+                .gm_target(&target, number)
+                .and_then(|number| Some((number, self.player_by_number(number)?)))
+            {
+                Some(_) if self.achievement_rules.bit(&achievement).is_none() => {
+                    vec![format!("Unknown name: {achievement}")]
+                }
+                Some((number, entity)) => {
+                    let rules = self.achievement_rules.clone();
+                    let before = self
+                        .world
+                        .get::<Player>(entity)
+                        .is_some_and(|player| player.flow.has_achievement(&rules, &achievement));
+                    let after = self
+                        .world
+                        .get_mut::<Player>(entity)
+                        .is_some_and(|mut player| {
+                            if on {
+                                player.flow.set_achievement(&rules, &achievement);
+                            } else {
+                                player.flow.clear_achievement(&rules, &achievement);
+                            }
+                            player.flow.has_achievement(&rules, &achievement)
+                        });
+                    self.mark_quests_unsaved(number);
+                    vec![format!("{achievement}: {before} -> {after}")]
+                }
+                None => vec![NOT_HERE.to_owned()],
+            },
             Command::Faction { target, faction } => {
                 match self
                     .gm_target(&target, number)
@@ -1274,11 +1440,34 @@ impl SimWorld {
                         let before = faction_of(self);
                         self.set_faction(entity, number, faction, now_ms);
                         if before != Some(faction) && faction_of(self) == Some(faction) {
+                            self.finish_joining(entity, faction);
+                            self.mark_quests_unsaved(number);
                             vec![DONE.to_owned()]
                         } else {
                             vec![FACTION_UNCHANGED.to_owned()]
                         }
                     }
+                    None => vec![NOT_HERE.to_owned()],
+                }
+            }
+            Command::Shrines { target } => {
+                let new = self.gm_target(&target, number).and_then(|number| {
+                    let entity = self.player_by_number(number)?;
+                    self.chart_every_shrine(entity, number)
+                });
+                match new {
+                    Some(new) => vec![format!("{DONE} {new} new shrines.")],
+                    None => vec![NOT_HERE.to_owned()],
+                }
+            }
+            Command::Forgive { target } => {
+                let waited = self.gm_target(&target, number).and_then(|number| {
+                    let entity = self.player_by_number(number)?;
+                    self.forgive_expedition_wait(entity)
+                });
+                match waited {
+                    Some(true) => vec![format!("{DONE} The expedition wait is over.")],
+                    Some(false) => vec!["No expedition wait to end.".to_owned()],
                     None => vec![NOT_HERE.to_owned()],
                 }
             }
@@ -1308,6 +1497,7 @@ impl SimWorld {
                 }
             }
             Command::Time { set: None } => vec![self.time_line()],
+            Command::WorldBoss { word } => vec![self.world_boss_command(word.as_deref())],
             Command::Schedule { schedule, hours } => {
                 vec![self.open_schedule(&schedule, hours, self.unix_now_ms())]
             }
@@ -1379,6 +1569,19 @@ impl SimWorld {
         answer_lines(self.admin_action(action, now_ms))
     }
 
+    /// Player `entity` joined `faction` by command: it has what the joining quests unlock
+    /// ([`JOINING`]), so that the faction's vendors offer their missions.
+    fn finish_joining(&mut self, entity: Entity, faction: u8) {
+        let rules = self.achievement_rules.clone();
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            for (_, unlocks) in JOINING.iter().filter(|(of, _)| *of == faction) {
+                for achievement in *unlocks {
+                    player.flow.set_achievement(&rules, achievement);
+                }
+            }
+        }
+    }
+
     /// The entity number of `target`; `sender` is the sender's.
     fn gm_target(&mut self, target: &Target, sender: u64) -> Option<u64> {
         match target {
@@ -1390,13 +1593,18 @@ impl SimWorld {
         }
     }
 
-    /// The player of this sim named `name` (any letter case).
+    /// The player of this sim named `name` (any letter case). A command's words end at spaces,
+    /// so a name with spaces is written with `_` for each; a player of just that name goes first.
     fn player_named(&mut self, name: &str) -> Option<Entity> {
         let mut query = self.world.query::<(Entity, &Player)>();
-        query
-            .iter(&self.world)
-            .find(|(_, player)| player.name.eq_ignore_ascii_case(name))
-            .map(|(entity, _)| entity)
+        let mut found = |matches: &dyn Fn(&str) -> bool| {
+            query
+                .iter(&self.world)
+                .find(|(_, player)| matches(&player.name))
+                .map(|(entity, _)| entity)
+        };
+        found(&|held| held.eq_ignore_ascii_case(name))
+            .or_else(|| found(&|held| held.replace(' ', "_").eq_ignore_ascii_case(name)))
     }
 
     /// Where the body of `entity` is.
@@ -1667,6 +1875,25 @@ pub(super) mod tests {
         }));
     }
 
+    /// `!shrines` charts every shrine of the level once; a second one finds none new.
+    #[test]
+    fn shrines_charts_every_shrine_once() {
+        let mut world = world();
+        let every = world.content.travel.shrine_charts().count();
+        assert_eq!(chat(&mut world, GM, "!shrines"), Some(GmChat::Answered));
+        let first = answers(&mut world, GM);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0],
+            ChatMessage::system(ChatChannel::System, format!("{DONE} {every} new shrines."))
+        );
+        assert_eq!(chat(&mut world, GM, "!shrines"), Some(GmChat::Answered));
+        assert_eq!(
+            answers(&mut world, GM)[0],
+            ChatMessage::system(ChatChannel::System, format!("{DONE} 0 new shrines."))
+        );
+    }
+
     #[test]
     fn echo_answers_its_text_and_needs_some() {
         let mut world = world();
@@ -1694,6 +1921,23 @@ pub(super) mod tests {
         let [gm, player] = progress(&mut world, [GM, PLAYER]);
         assert_eq!(gm.expect("gm").experience, 150);
         assert_eq!(player.expect("player").coins, 9);
+    }
+
+    #[test]
+    fn a_name_with_spaces_is_written_with_underscores() {
+        let mut world = world();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        "Mary Sue-Ann".clone_into(&mut world.world.get_mut::<Player>(entity).expect("player").name);
+        assert_eq!(world.player_named("mary_sue-ann"), Some(entity));
+        assert_eq!(world.player_named("mary"), None);
+        chat(&mut world, GM, "!coins 9 Mary_Sue-Ann");
+        assert_eq!(
+            progress(&mut world, [PLAYER])[0]
+                .as_ref()
+                .expect("player")
+                .coins,
+            9
+        );
     }
 
     #[test]
@@ -1984,6 +2228,26 @@ pub(super) mod tests {
             "the answer waits for the database"
         );
         assert_eq!(world.take_territory_jobs(NOW).len(), 1, "the change");
+    }
+
+    /// Every name of [`JOINING`] is an achievement of the build.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn faction_joining_names_are_in_the_build() {
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let known: std::collections::HashSet<&str> = bundle
+            .tables
+            .achievement_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| row.achievement_id.as_str())
+            .collect();
+        for (_, unlocks) in JOINING {
+            for id in unlocks {
+                assert!(known.contains(id), "{id}");
+            }
+        }
     }
 
     #[test]

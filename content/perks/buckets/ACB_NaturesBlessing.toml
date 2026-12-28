@@ -1,0 +1,7 @@
+schema = 1
+kind = "perk_bucket"
+action = "add"
+id = "ACB_NaturesBlessing"
+base = "PerkBucket_Charm_DmgFire"
+perk_type = "OffensiveCharm"
+perk = { 1 = "PerkID_Artifact_Set2_MediumChest" }

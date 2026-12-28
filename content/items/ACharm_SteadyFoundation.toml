@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_SteadyFoundation"
+base = "PerkCharm_Health"
+notes = "@place-of:BrewKegT5"
+name = "@AC_SteadyFoundation"
+description = "@AD_SteadyFoundation"
+icon_path = "lyshineui/images/icons/items/consumable/foodcondext2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodcondext2.png"
+weight = 0.0

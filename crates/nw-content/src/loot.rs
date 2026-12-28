@@ -37,7 +37,7 @@
 //! its rarity table; nwdb.info shows them as `{!sit}`, `{!sir}` and `{!sigs}`). Their thresholds
 //! are the values themselves (tiers 1 to 5, rarities 0 to 4, gear scores 500 and 600).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_formats::objectstream::lowercase_crc32;
 
@@ -101,7 +101,7 @@ pub const fn loot_level(level: u32) -> u32 {
 
 /// What a loot roll reads: the loot values of the levels (0-based, see [`loot_level`]; `None`
 /// for a level not known here, whose conditions never hold) and the loot tags of the mob.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LootContext<'a> {
     /// The killed or skinned mob's level (`EnemyLevel`).
     pub enemy: Option<u32>,
@@ -391,8 +391,52 @@ impl LootSource {
                 }
             }
         }
+        let known: BTreeSet<String> = tables
+            .master_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| id_key(&row.item_id))
+            .collect();
+        let daggers: Vec<BucketItem> = bucket_items
+            .iter()
+            .flat_map(|item| daggers_beside(item, &known))
+            .collect();
+        bucket_items.extend(daggers);
         Self { rows, bucket_items }
     }
+}
+
+/// The daggers that drop beside the plain rapier of `item`.
+///
+/// Decision: retail finished the daggers (items, looks, skills) and named them in no loot list, so
+/// each one joins the lists of the rapier of its tier, with the same level tags. The first tier is
+/// ours and drops where the second one does, for the lowest levels only.
+fn daggers_beside(item: &BucketItem, known: &BTreeSet<String>) -> Vec<BucketItem> {
+    let key = id_key(&item.item);
+    let Some(kind) = key.strip_prefix("1hrapier") else {
+        return Vec::new();
+    };
+    // Retail writes `1hRapier_Slots2_DropT5` and `1hDagger_Slot2_DropT5`.
+    let twin = format!("1hdagger{}", kind.replace("_slots", "_slot"));
+    let mut found = Vec::new();
+    if known.contains(&twin) {
+        found.push(BucketItem {
+            item: twin,
+            ..item.clone()
+        });
+    }
+    let first = "1hdaggert1";
+    let low = "MinContLevel:0-18";
+    if kind == "dropt2" && known.contains(first) {
+        if let Some(tags) = item.tags.as_ref().filter(|tags| tags.contains(low)) {
+            found.push(BucketItem {
+                item: first.to_owned(),
+                tags: Some(tags.replace(low, "MinContLevel:0-10")),
+                ..item.clone()
+            });
+        }
+    }
+    found
 }
 
 /// A quantity `a` or `a-b`; `None` for another text.
@@ -515,6 +559,17 @@ pub struct LootTables {
 }
 
 impl LootTables {
+    /// Without the daggers that [`daggers_beside`] added: while the item class is switched off
+    /// nobody can hold one, so none drops.
+    #[must_use]
+    pub fn without_added_daggers(mut self) -> Self {
+        // The added ones carry the lowercase key, the game's own rows its spelling (`1hDagger`).
+        for bucket in self.buckets.values_mut() {
+            bucket.retain(|entry| !entry.item.starts_with("1hdagger"));
+        }
+        self
+    }
+
     /// The loot tables and buckets of `tables`.
     pub fn from_tables(tables: &Tables) -> Self {
         Self::build(LootSource::from_tables(tables)).with_roll_bonus_settings(
@@ -1627,6 +1682,36 @@ mod tests {
                 ("FishCommonSmallFresh", "FishingPikeSmallT1"),
             ]
         );
+    }
+
+    #[test]
+    fn daggers_drop_beside_the_plain_rapier_of_their_tier() {
+        let known: BTreeSet<String> = ["1hDaggerT1", "1hDaggerDropT2", "1hDagger_Slot2_DropT5"]
+            .into_iter()
+            .map(id_key)
+            .collect();
+        let beside = |item: &str, tags: &str| -> Vec<(String, String)> {
+            daggers_beside(&bucket_item("ProcWeapons", item, tags, false), &known)
+                .into_iter()
+                .map(|found| (found.item, found.tags.unwrap_or_default()))
+                .collect()
+        };
+        let pair = |item: &str, tags: &str| (item.to_owned(), tags.to_owned());
+        assert_eq!(
+            beside("1hRapierDropT2", "Beast,MinContLevel:0-18"),
+            [
+                pair("1hdaggerdropt2", "Beast,MinContLevel:0-18"),
+                pair("1hdaggert1", "Beast,MinContLevel:0-10"),
+            ]
+        );
+        assert_eq!(
+            beside("1hRapier_Slots2_DropT5", "Level:64"),
+            [pair("1hdagger_slot2_dropt5", "Level:64")]
+        );
+        // No such daggers, a named rapier and another weapon add nothing.
+        assert!(beside("1hRapier_Slots1_DropT5", "Level:64").is_empty());
+        assert!(beside("1hRapier_TempestuousRapierT5", "").is_empty());
+        assert!(beside("1hSwordDropT2", "MinContLevel:0-18").is_empty());
     }
 
     #[test]

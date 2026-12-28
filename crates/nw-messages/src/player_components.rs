@@ -112,6 +112,12 @@ const CHILD_IS_CHANGING_MOUNT: u32 = 1 << 16;
 /// The `onDeathRespawnCooldown` of an open-world death (retail: 0.0 in all three captured
 /// deaths; the meaning of other values is Unknown).
 const OPEN_WORLD_RESPAWN_COOLDOWN: f32 = 0.0;
+/// The `onDeathRespawnCooldown` of every second death of a session. The client's data layer keeps
+/// the last value of `Hud.LocalPlayer.OnPlayerDeath`, and the same value again does not reach its
+/// respawn screen (Inferred from `FUN_146888ce0` and the live log of 2026-12-27: in every session
+/// only the first death got a respawn request 1938). Another value does: the screen counts it
+/// down first, as in a war.
+const NEXT_RESPAWN_COOLDOWN: f32 = 0.1;
 /// The component of the player's 3935 state.
 pub const PLAYER_COMPONENT_COMPONENT: u64 = 9;
 /// Slot-byte bit for slot 2 (packet `group1`: `characterId`, `playerConnected`, …).
@@ -208,7 +214,7 @@ pub const PLAYER_EMPTY_COMPONENTS: [(u64, u64); 58] = [
         crate::seasons::SEASONS_TRACKED_STATS_COMPONENT,
         crate::seasons::SEASONS_TRACKED_STATS_TYPE_INDEX,
     ),
-    (74, 5691),
+    (74, TRANSMOG_TYPE_INDEX),
     (76, 1755),
     (
         crate::loot::GLOBAL_STORAGE_COMPONENT,
@@ -256,7 +262,23 @@ const INCAPACITATED_COMPONENT: u64 = 64;
 const INCAPACITATED_ENABLED_CHILD: u8 = 0x01;
 
 /// Type index of `Javelin::PointsAccumulatorComponentReplicatedState` (component 1).
-const POINTS_ACCUMULATOR_TYPE_INDEX: u64 = 6951;
+pub const POINTS_ACCUMULATOR_TYPE_INDEX: u64 = 6951;
+/// The own player component of the combo points.
+pub const POINTS_ACCUMULATOR_COMPONENT: u64 = 1;
+
+/// The combo points body: slot 0 children 0 to 2, big-endian. The client program
+/// (`AdjustNumPoints` at `0x143bb9ee0`, build 25810808) adds to an `f32` and holds it below the
+/// `u32` right after it; the data layers after them are `m_numPointsDataLayer`,
+/// `m_maxNumPointsDataLayer` and `m_pointsExpirationTimeDataLayer`, in this order and of the
+/// sizes of the three children. The time is in ns of server time since 2000-01-01 (Inferred: the
+/// meter's script takes `TimePoint.Now()` from it).
+pub fn combo_points_body(points: f32, max: u32, zeroed_ns: u64) -> Vec<u8> {
+    let mut body = vec![0x01, 0x07];
+    body.extend(points.to_be_bytes());
+    body.extend(max.to_be_bytes());
+    body.extend(zeroed_ns.to_be_bytes());
+    body
+}
 /// Type index of `MB::MagicComponentReplicatedState` (component 32).
 const MAGIC_TYPE_INDEX: u64 = 2895;
 /// Type index of `Javelin::InstancedSlayerScriptReplicatedState` (component 29).
@@ -290,11 +312,62 @@ pub const REMOTE_PLAYER_CARD_CLASSES: [u64; 13] = [
     INSTANCED_SLAYER_SCRIPT_TYPE_INDEX,
 ];
 
+/// Type index of `MB::TransmogComponentReplicatedState` (component 74).
+const TRANSMOG_TYPE_INDEX: u64 = 5691;
+/// The entries of `ownedArmorAppearances`, 64 appearances each: 8960, above the 8928 rows of
+/// `ArmorAppearanceDefinitions` (counted with `look-count`).
+const OWNED_ARMOR_WORDS: usize = 140;
+/// The entries of `ownedWeaponAppearances`: 4224, above the 4211 rows of
+/// `WeaponAppearanceDefinitions`.
+const OWNED_WEAPON_WORDS: usize = 66;
+/// Bytes of one entry: a bit set of 64 appearances.
+const OWNED_WORD_LEN: usize = 8;
+/// The child byte: `ownedArmorAppearances` (2), `ownedWeaponAppearances` (3) and
+/// `inventoryServicesReady` (4).
+const TRANSMOG_CHILDREN: u8 = 0x1c;
+/// The slot byte, the child byte and the start of the armor list: the full form, the version
+/// flag, [`crate::items::FIRST_VERSION`] and the wide count (two bytes for 140).
+const TRANSMOG_HEAD: [u8; 7] = [0x01, TRANSMOG_CHILDREN, 0x00, 0x01, 0x03, 0x8c, 0x02];
+/// The start of the weapon list, as the armor list's (one count byte).
+const OWNED_WEAPON_HEAD: [u8; 4] = [0x00, 0x01, 0x03, OWNED_WEAPON_WORDS as u8];
+/// Where the weapon list starts.
+const OWNED_WEAPON_AT: usize = TRANSMOG_HEAD.len() + OWNED_ARMOR_WORDS * OWNED_WORD_LEN;
+const TRANSMOG_BODY_LEN: usize =
+    OWNED_WEAPON_AT + OWNED_WEAPON_HEAD.len() + OWNED_WEAPON_WORDS * OWNED_WORD_LEN + 1;
+
+/// The own player's transmog state: the inventory services are ready and every appearance is
+/// owned (user 2026-12-26: every look is free for everyone; the sim's `has_skin` accepts them).
+///
+/// Observed (program of build 25810808): `IsTransmogInventoryServicesReady` returns the byte the
+/// client copies from child 4, and while it is 0 the game greys out transmog ("services
+/// unavailable"). An owned look is bit `index & 63` of entry `index >> 6` (`0x1446586e0`); the
+/// client only ever asks for single bits, so bits past the last look mean nothing. The client
+/// never uses its setting `transmog-own-all-appearances`: these lists alone tell it what is
+/// owned. The captured lists stay empty: a captured look only matters while it is not owned.
+const TRANSMOG_FIRST_BODY: [u8; TRANSMOG_BODY_LEN] = {
+    // Every byte that is not written below is a full set of bits.
+    let mut body = [0xff; TRANSMOG_BODY_LEN];
+    let mut at = 0;
+    while at < TRANSMOG_HEAD.len() {
+        body[at] = TRANSMOG_HEAD[at];
+        at += 1;
+    }
+    at = 0;
+    while at < OWNED_WEAPON_HEAD.len() {
+        body[OWNED_WEAPON_AT + at] = OWNED_WEAPON_HEAD[at];
+        at += 1;
+    }
+    body[TRANSMOG_BODY_LEN - 1] = 1;
+    body
+};
+
 /// The first bodies retail gives these classes on a new character's card: the bodies of both
 /// new characters of newchar-retail-2026-09-18 and newchar-linux-2026-09-12 (counts: retail first
 /// own groups of the 482 captured sessions with the same body). A full list's version (a counter
 /// of the retail session, 12236 to 17921 in those captures) is our [`crate::items::FIRST_VERSION`].
-const NEW_CHARACTER_FIRST_BODIES: [(u64, &[u8]); 10] = [
+const NEW_CHARACTER_FIRST_BODIES: [(u64, &[u8]); 11] = [
+    // Not retail's body: ready, and every look owned ([`TRANSMOG_FIRST_BODY`]).
+    (TRANSMOG_TYPE_INDEX, &TRANSMOG_FIRST_BODY),
     // Slot 1: the full multiplier table and two empty lists ([`STAT_MULTIPLIER_FIRST_BODY`]).
     (
         STAT_MULTIPLIER_TABLE_TYPE_INDEX,
@@ -595,6 +668,16 @@ impl PlayerComponentState {
             looking_through_loadout: None,
             is_in_store: None,
         }
+    }
+
+    /// The change at the death number `death` (from 0) of a session: another cooldown than the
+    /// death before it had ([`NEXT_RESPAWN_COOLDOWN`]).
+    pub const fn died_again(death: u32) -> Self {
+        let mut state = Self::died();
+        if death % 2 == 1 {
+            state.on_death_respawn_cooldown = Some(NEXT_RESPAWN_COOLDOWN);
+        }
+        state
     }
 
     /// The change of `lookingThroughLoadout` to `looking`. Retail sends it at every open and
@@ -1021,6 +1104,8 @@ pub struct HealthChange {
     /// (false). Retail `12a_msq_20_collectcrown`: 1 with the death's door block, 0 with the dead
     /// block 5 s later, both in the vitals' bundle.
     pub incapacitated: Option<bool>,
+    /// How many deaths of this session its client got before this change.
+    pub deaths: u32,
 }
 
 impl HealthChange {
@@ -1156,7 +1241,9 @@ pub fn change_members(states: PlayerStates<'_>) -> Vec<BundleMember> {
         if change.life.is_some_and(|life| life.is_dead()) {
             members.push(BundleMember {
                 component: PLAYER_COMPONENT_COMPONENT,
-                state: MemberState::PlayerComponent(PlayerComponentState::died()),
+                state: MemberState::PlayerComponent(PlayerComponentState::died_again(
+                    change.deaths,
+                )),
             });
         }
         members.push(BundleMember {
@@ -1490,6 +1577,23 @@ fn put_player_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_transmog_state_is_ready_and_owns_every_look() {
+        let body = first_body(TRANSMOG_TYPE_INDEX);
+        let mut reader = Reader::new(body);
+        assert_eq!((reader.u8(), reader.u8()), (Ok(0x01), Ok(0x1c)));
+        for words in [OWNED_ARMOR_WORDS, OWNED_WEAPON_WORDS] {
+            assert_eq!((reader.u8(), reader.u8()), (Ok(0), Ok(1)));
+            assert_eq!(reader.wide_prefixed(), Ok(crate::items::FIRST_VERSION));
+            assert_eq!(reader.wide_prefixed(), Ok(words as u64));
+            let bits = reader.bytes(words * OWNED_WORD_LEN);
+            assert!(bits.is_ok_and(|bits| bits.iter().all(|byte| *byte == 0xff)));
+        }
+        assert_eq!(reader.u8(), Ok(1), "inventoryServicesReady");
+        assert!(reader.is_empty());
+        assert!(!REMOTE_PLAYER_CARD_CLASSES.contains(&TRANSMOG_TYPE_INDEX));
+    }
 
     #[test]
     fn a_second_participant_state_merges_and_another_state_replaces() {
@@ -1930,6 +2034,23 @@ mod tests {
     }
 
     #[test]
+    fn each_death_sends_another_respawn_cooldown_than_the_one_before() {
+        let sent = |death| {
+            PlayerComponentState::died_again(death)
+                .on_death_respawn_cooldown
+                .expect("sent")
+        };
+        assert_eq!(
+            PlayerComponentState::died_again(0),
+            PlayerComponentState::died()
+        );
+        for death in 0..4 {
+            assert!(sent(death) >= 0.0, "0 or more opens the death screen");
+            assert!((sent(death) - sent(death + 1)).abs() > 0.05);
+        }
+    }
+
+    #[test]
     fn a_death_sends_the_respawn_cooldown_with_the_dead_vitals() {
         const SPAWNED_MS: u64 = 5_000;
         let death = PlayerStates {
@@ -1950,6 +2071,7 @@ mod tests {
                 life: Some(VitalsData::player_dead(SPAWNED_MS)),
                 max: None,
                 incapacitated: None,
+                deaths: 0,
             }),
             cooldowns: None,
             entitlements: None,
@@ -1972,6 +2094,7 @@ mod tests {
                 life: Some(VitalsData::player_alive(SPAWNED_MS)),
                 max: None,
                 incapacitated: None,
+                deaths: 0,
             }),
             ..death
         };
@@ -1988,6 +2111,7 @@ mod tests {
                 life: Some(VitalsData::player_at_deaths_door(SPAWNED_MS)),
                 max: None,
                 incapacitated: Some(true),
+                deaths: 0,
             }),
             ..death
         };
@@ -2073,6 +2197,7 @@ mod tests {
                 life: None,
                 max: None,
                 incapacitated: None,
+                deaths: 0,
             }),
             cooldowns: None,
             entitlements: None,

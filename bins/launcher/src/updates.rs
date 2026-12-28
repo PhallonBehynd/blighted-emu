@@ -119,6 +119,10 @@ impl UpdateState {
 pub fn start_check(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<UpdateState>();
+        if crate::built_in::SERVER.is_some() && crate::built_in::UPDATES.is_none() {
+            state.show(&app, UpdateView::UpToDate);
+            return;
+        }
         let checked = match app.updater() {
             Ok(updater) => updater.check().await,
             Err(error) => Err(error),

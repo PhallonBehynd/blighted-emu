@@ -936,10 +936,11 @@ fn run_step(
         Step::Store => {
             let report = write_store_table(layout)?;
             println!(
-                "{}: {} store mounts, {} token packs, {} entitlements every account holds",
+                "{}: {} store mounts, {} token packs, {} emotes, {} entitlements every account holds",
                 report.path.display(),
                 report.mounts,
                 report.tokens,
+                report.emotes,
                 report.held_by_all
             );
             vec![FileRef::build(STORE)]
@@ -1458,6 +1459,13 @@ fn print_dungeon_gates(report: &DungeonGatesReport) {
         report.encounter_slices,
         report.encounter_entities
     );
+    println!("{} parts of loot containers", report.parts);
+    for object in &report.quest_objects {
+        println!("  quest object {object}");
+    }
+    for part in &report.unsent_parts {
+        println!("part of a gate that is not sent: {part}");
+    }
     if !report.skipped_modes.is_empty() {
         println!(
             "game modes without a script: {}",

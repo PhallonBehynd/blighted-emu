@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_ReinforcedKneecaps"
+base = "PerkCharm_DefGrit"
+notes = "@place-of:BellowsT2"
+name = "@AC_ReinforcedKneecaps"
+description = "@AD_ReinforcedKneecaps"
+icon_path = "lyshineui/images/icons/items/resource/shard_amulet.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/shard_amulet.png"
+weight = 0.0

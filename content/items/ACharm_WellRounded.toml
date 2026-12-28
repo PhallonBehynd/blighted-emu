@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_WellRounded"
+base = "PerkCharm_PvP_ArmorPenetration_OnHeadshot"
+notes = "@place-of:FactionChisel2"
+name = "@AC_WellRounded"
+description = "@AD_WellRounded"
+icon_path = "lyshineui/images/icons/items/mount/mount_lion_3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/mount_lion_3.png"
+weight = 0.0

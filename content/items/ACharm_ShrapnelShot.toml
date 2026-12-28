@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_ShrapnelShot"
+base = "PerkCharm_DmgBack"
+notes = "@place-of:EarAlphaWolfT1"
+name = "@AC_ShrapnelShot"
+description = "@AD_ShrapnelShot"
+icon_path = "lyshineui/images/icons/items/weapon/2hbowdropt4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hbowdropt4.png"
+weight = 0.0

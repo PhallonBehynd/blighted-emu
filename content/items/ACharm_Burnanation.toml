@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Burnanation"
+base = "PerkCharm_Hatchet_Berserk"
+notes = "@place-of:HingesT5"
+name = "@AC_Burnanation"
+description = "@AD_Burnanation"
+icon_path = "lyshineui/images/icons/items/consumable/foodconintt3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodconintt3.png"
+weight = 0.0

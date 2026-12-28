@@ -36,6 +36,14 @@ pub const TOTP_BEGIN_PATH: &str = "/launcher/totp/begin";
 pub const TOTP_CONFIRM_PATH: &str = "/launcher/totp/confirm";
 /// `POST` a code or a recovery code ([`TotpCode`]); turns the authenticator off.
 pub const TOTP_OFF_PATH: &str = "/launcher/totp/off";
+/// `GET` the username of the session's password account and whether it has a recovery code
+/// ([`RecoveryState`]). An older server answers `404`.
+pub const RECOVERY_PATH: &str = "/launcher/recovery";
+/// `POST` a new recovery code for the session's account ([`RecoveryCode`]); the old one ends.
+pub const RECOVERY_NEW_PATH: &str = "/launcher/recovery/new";
+/// `POST` a recovery code and a new password ([`RecoveryUse`]), without a session; the reply
+/// ([`RecoveredLogin`]) logs in and holds the next code.
+pub const RECOVERY_USE_PATH: &str = "/launcher/recovery/use";
 /// Error code of a login that needs the authenticator code.
 pub const TOTP_REQUIRED_CODE: &str = "totp_required";
 /// Error code of a wrong or used authenticator code or recovery code.
@@ -107,6 +115,55 @@ pub struct PasswordCredentials {
     /// Sent only when the player typed one, so older servers take the body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<String>,
+    /// The server's invitation code, for a new account on a server that asks for one. Sent only
+    /// when the launcher has one, so older servers take the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_code: Option<String>,
+}
+
+/// Reply of `GET /launcher/recovery`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryState {
+    /// The account's username.
+    pub username: String,
+    /// Whether it has a recovery code.
+    pub has_code: bool,
+}
+
+/// Reply of `POST /launcher/recovery/new`. The server keeps only a keyed hash of the code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryCode {
+    /// The code, as `XXXX-XXXX-XXXX-XXXX`.
+    pub code: String,
+}
+
+/// Body of `POST /launcher/recovery/use`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryUse {
+    /// The recovery code as typed.
+    pub code: String,
+    /// The new password.
+    pub new_password: String,
+    /// The authenticator code, for an account with the authenticator on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
+}
+
+/// Reply of `POST /launcher/recovery/use`: the account is logged in with its new password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredLogin {
+    /// The account's username.
+    pub username: String,
+    /// The next recovery code; the used one ended.
+    pub code: String,
+    /// Bearer token for later launcher calls.
+    pub launcher_token: String,
+    /// Expiry, Unix seconds.
+    pub expires_at: i64,
 }
 
 /// Reply of a successful login: a launcher session.
@@ -338,6 +395,7 @@ mod tests {
             username: "ada".to_owned(),
             password: "secret-1".to_owned(),
             totp_code: None,
+            invite_code: None,
         };
         assert_eq!(keys(&json(&credentials)), ["password", "username"]);
         let old: PasswordCredentials =

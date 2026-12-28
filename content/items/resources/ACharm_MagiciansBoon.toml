@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_MagiciansBoon"
+base = "PerkCharm_BleedOnCrit"
+socket_type = "Offense"
+perk_bucket = "ACB_MagiciansBoon"

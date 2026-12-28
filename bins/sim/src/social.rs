@@ -10,10 +10,10 @@ use nw_db::{AccountTitle, CompanyListing, StoredPlayer};
 use nw_login::look::saved_look;
 use nw_messages::appearance::PlayerIconData;
 use nw_messages::social::RequestFailedMsg;
-use nw_messages::social::players::FAILURE_NO_DATA;
+use nw_messages::social::players::{FAILURE_NO_DATA, ONLINE_STATE_OFFLINE, ONLINE_STATE_ONLINE};
 use nw_messages::{
-    AvailableTitlesMsg, FacetHeader, GuildsRequest, NO_GUILD, NO_PLATFORM, NO_PLATFORM_PRESENCE,
-    OtherGuildData, PlayerDataRequest, PlayerDataView, PlayerLook, ServerMessage,
+    AvailableTitlesMsg, FacetHeader, GuildsRequest, NO_GUILD, NO_PLATFORM, OtherGuildData,
+    PlayerDataRequest, PlayerDataView, PlayerLook, ServerMessage,
 };
 use uuid::Uuid;
 
@@ -68,7 +68,7 @@ pub fn requested_characters(request: &PlayerDataRequest) -> Vec<Uuid> {
 }
 
 /// The data of character `character` named `name` with the look `look` at zero-based level
-/// `level`, in world `world`. Characters of this server have no guild, faction, pronoun choice
+/// `level`, in world `world`, online or not (`online`). Characters of this server have no guild, faction, pronoun choice
 /// or platform account.
 pub fn player_view(
     character: Uuid,
@@ -76,6 +76,7 @@ pub fn player_view(
     look: Option<&PlayerLook>,
     level: u32,
     world: Uuid,
+    online: bool,
 ) -> PlayerDataView {
     PlayerDataView {
         character: character.hyphenated().to_string().into_bytes(),
@@ -86,7 +87,11 @@ pub fn player_view(
         level,
         faction: NO_FACTION,
         world: world.hyphenated().to_string().into_bytes(),
-        presence: NO_PLATFORM_PRESENCE,
+        presence: if online {
+            ONLINE_STATE_ONLINE
+        } else {
+            ONLINE_STATE_OFFLINE
+        },
         platform: NO_PLATFORM,
         platform_user: Vec::new(),
     }
@@ -105,7 +110,17 @@ pub fn stored_view(
         saved_look(&stored.appearance).as_ref(),
         progression.level_of(stored.experience),
         world,
+        false,
     )
+}
+
+/// Shows the players of `hidden` in `views` as offline: their privacy settings say so.
+pub fn hide_online(views: &mut HashMap<Uuid, PlayerDataView>, hidden: &[Uuid]) {
+    for character in hidden {
+        if let Some(view) = views.get_mut(character) {
+            view.presence = ONLINE_STATE_OFFLINE;
+        }
+    }
 }
 
 /// The answer to `request` with the players of `found`, in the order of `characters`; a
@@ -195,7 +210,10 @@ mod tests {
         let bea = BEA.hyphenated().to_string();
         let request = request(&[&ada, &bea]);
         let look = PlayerLook::default();
-        let found = HashMap::from([(BEA, player_view(BEA, "Bea", Some(&look), LEVEL, WORLD))]);
+        let found = HashMap::from([(
+            BEA,
+            player_view(BEA, "Bea", Some(&look), LEVEL, WORLD, true),
+        )]);
         let ServerMessage::PlayerData(PlayerDataResponseMsg {
             request: id,
             players,
@@ -214,6 +232,20 @@ mod tests {
             (bea_view.level, bea_view.platform, bea_view.guild),
             (LEVEL, NO_PLATFORM, NO_GUILD)
         );
+    }
+
+    #[test]
+    fn a_player_shows_as_online_unless_it_hides_that() {
+        let mut views = HashMap::from([
+            (ADA, player_view(ADA, "Ada", None, LEVEL, WORLD, true)),
+            (BEA, player_view(BEA, "Bea", None, LEVEL, WORLD, true)),
+        ]);
+        assert_eq!(views[&ADA].presence, ONLINE_STATE_ONLINE);
+        hide_online(&mut views, &[BEA]);
+        assert_eq!(views[&ADA].presence, ONLINE_STATE_ONLINE);
+        assert_eq!(views[&BEA].presence, ONLINE_STATE_OFFLINE);
+        let away = player_view(ADA, "Ada", None, LEVEL, WORLD, false);
+        assert_eq!(away.presence, ONLINE_STATE_OFFLINE);
     }
 
     #[test]
@@ -282,10 +314,12 @@ mod tests {
             AccountTitle {
                 title: STOIC,
                 is_new: false,
+                just_earned: false,
             },
             AccountTitle {
                 title: FRESH_START,
                 is_new: true,
+                just_earned: true,
             },
         ];
         let ServerMessage::AvailableTitles(list) =

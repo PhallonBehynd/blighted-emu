@@ -1163,6 +1163,7 @@ pub(crate) fn fragment_attack(
         motion: motion.clone(),
         grit: grit.clone(),
         hit_cases: Vec::new(),
+        later_shots: Vec::new(),
         ranged_attack,
         spell: None,
     };
@@ -1312,7 +1313,32 @@ pub(crate) fn fragment_attack(
     };
     let (ranged_clips, _) = clips_in(RANGED_CLIP);
     if !ranged_clips.is_empty() {
-        return clips_attack(ranged_clips, &ranged_clip_hit);
+        // Without a run-time condition every clip fires ([`BasicAttack::later_shots`]).
+        let later_shots = if ranged_clips
+            .iter()
+            .any(|(_, condition)| condition.is_some())
+        {
+            Vec::new()
+        } else {
+            ranged_clips
+                .iter()
+                .skip(1)
+                .map(|(clip, _)| {
+                    let (damage_row, hit, shot, spell) = ranged_clip_hit(clip)?;
+                    Ok(HitCase {
+                        condition: Condition::True,
+                        damage_row,
+                        hit,
+                        ranged_attack: Some(shot),
+                        spell,
+                    })
+                })
+                .collect::<Result<Vec<HitCase>, String>>()?
+        };
+        return Ok(BasicAttack {
+            later_shots,
+            ..clips_attack(ranged_clips, &ranged_clip_hit)?
+        });
     }
     let spell_hit = |start_s: f64, spell: &str| -> ClipHit {
         let (damage_row, profile, name, prefab) = rows
@@ -3060,6 +3086,80 @@ mod tests {
             (ROW, &blast.hit_cases[0].hit, Some(PLAIN_SHOT)),
             "the first case's"
         );
+    }
+
+    /// The bow's Rapid Shot, cut (`player_bow.adb`, build 25810808): three `CAGE-RangedAttack`
+    /// clips without a condition all fire, each at its time with its row. Before, the table kept
+    /// the first alone (player report, live 2026-12-26: only the first arrow flew and hurt).
+    #[test]
+    fn every_ranged_clip_without_a_condition_is_a_shot_of_its_attack() {
+        const RAPID: &str = "Ability_Bow_RapidShot";
+        const PREFAB: &str = "Items/Weapons/Arrow";
+        const FLIGHT: Flight = Flight {
+            base_speed_mps: 100.0,
+            extra_speed_mps: 25.0,
+            time_for_max_speed_s: 1.0,
+            gravity_mps2: 9.8,
+            lifetime_s: 10.0,
+            launch: None,
+        };
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Ability_Bow_RapidShot><Fragment Tags="Bow+LongBow"><ProcLayer>
+  <Blend ExitTime="0.33333334"/><Procedural type="CAGE-RangedAttack"><ProceduralParams><RangedAttackName value="TripleShot"/><DamageTableRow value="Bow_RapidAttack_Standard"/></ProceduralParams></Procedural>
+  <Blend ExitTime="0.53333336"/><Procedural type="CAGE-RangedAttack"><ProceduralParams><RangedAttackName value="TripleShot"/><DamageTableRow value="Bow_RapidAttack_Standard"/></ProceduralParams></Procedural>
+  <Blend ExitTime="0.86666667"/><Procedural type="CAGE-RangedAttack"><ProceduralParams><RangedAttackName value="TripleShot"/><DamageTableRow value="Bow_RapidAttack_KnockBack"/></ProceduralParams></Procedural>
+ </ProcLayer></Fragment></Ability_Bow_RapidShot>
+</FragmentList></AnimDB>"#;
+        let shot = RangedShot {
+            index: 260,
+            range_m: 100.0,
+            radius_m: 0.275,
+            hit_scan: false,
+            launch: None,
+        };
+        let sources = AnimationSources {
+            player: vec![AnimDatabase::parse(ADB).expect("player")],
+            ranged: HashMap::from([(("Bow".to_owned(), "TripleShot".to_owned()), shot)]),
+            flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
+            ..sources()
+        };
+        let weapon = WeaponStance {
+            attach: None,
+            profile: Some("Bow".to_owned()),
+            ammo_prefab: Some(PREFAB.to_owned()),
+            equip_types: BTreeSet::new(),
+            definitions: BTreeSet::new(),
+        };
+        let rapid = fragment_attack(
+            &sources,
+            (&rows(), &|_| None),
+            &weapon,
+            Ok(&None),
+            &["Bow", "LongBow"],
+            RAPID,
+            RAPID,
+        )
+        .expect("the rapid shot");
+        let fired = |row: &str, hit: &AttackHit| match hit {
+            AttackHit::Projectile { fire_ms, .. } => (row.to_owned(), *fire_ms),
+            other => panic!("{other:?}"),
+        };
+        let mut shots = vec![fired(&rapid.damage_row, &rapid.hit)];
+        shots.extend(
+            rapid
+                .later_attacks()
+                .iter()
+                .map(|shot| fired(&shot.damage_row, &shot.hit)),
+        );
+        assert_eq!(
+            shots,
+            [
+                ("Bow_RapidAttack_Standard".to_owned(), 333),
+                ("Bow_RapidAttack_Standard".to_owned(), 867),
+                ("Bow_RapidAttack_KnockBack".to_owned(), 1_733),
+            ]
+        );
+        assert!(rapid.hit_cases.is_empty(), "no case to pick");
     }
 
     /// The flying spell of a cast clip comes with the fragment's hit: the musket's Sticky Bomb

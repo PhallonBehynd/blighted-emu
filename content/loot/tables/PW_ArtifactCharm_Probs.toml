@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_ArtifactCharm_Probs"
+base = "ReekwaterRandPerkItem_Probs"
+max_roll = 88
+item = { 1 = "0", 2 = "30", 3 = "60" }

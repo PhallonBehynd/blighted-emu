@@ -51,6 +51,30 @@ impl Gear {
         true
     }
 
+    /// The instance id and the look of the item in bag slot `bag_slot`; `None` for an empty one.
+    pub(in crate::world) fn bag_look(&self, bag_slot: u32) -> Option<([u8; RAW_ID_LEN], ItemLook)> {
+        let (_, item) = self.bag_item(bag_slot)?;
+        Some((item.instance, item.look))
+    }
+
+    /// Gives the item in bag slot `bag_slot` the look `look`; whether it changed.
+    pub(in crate::world) fn set_bag_look(&mut self, bag_slot: u32, look: ItemLook) -> bool {
+        let Some(stack) = usize::try_from(bag_slot)
+            .ok()
+            .and_then(|index| self.bag.get_mut(index))
+            .and_then(Option::as_mut)
+        else {
+            return false;
+        };
+        if stack.item.look == look {
+            return false;
+        }
+        stack.item.look = look;
+        self.changed = true;
+        self.unsaved = true;
+        true
+    }
+
     /// The item ids of every worn and carried stack.
     pub(in crate::world) fn held_item_ids(&self) -> impl Iterator<Item = &str> {
         self.worn_stacks()

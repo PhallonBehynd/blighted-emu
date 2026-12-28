@@ -55,6 +55,8 @@ use crate::world::{WorldBuildError, stream_of};
 
 /// What made the file.
 const SOURCE: &str = "content-tool effect-areas (game paks and content bundle)";
+/// The status effect the kill volumes under an expedition's paths give (local add-on).
+const FALL_TO_DEATH_EFFECT: &str = "Dungeon_FallToDeath";
 /// The folder of the spell slices' paths (`SpellPrefabPath` is relative to it).
 const SLICES_FOLDER: &str = "slices/";
 /// The extension of a spell slice's pak entry.
@@ -259,6 +261,8 @@ fn kept_effects(tables: &Tables) -> HashSet<u32> {
                 .in_category(JUMP_PADS_CATEGORY)
                 .map(|rule| rule.crc),
         )
+        // The pits of the expeditions (local add-on).
+        .chain([lowercase_crc32(FALL_TO_DEATH_EFFECT)])
         .collect()
 }
 

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Bolt"
+base = "PerkCharm_DmgVoid"
+notes = "@place-of:BearHeartCorruptedT1"
+name = "@AC_Bolt"
+description = "@AD_Bolt"
+icon_path = "lyshineui/images/icons/items/weapon/2hbowt1.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hbowt1.png"
+weight = 0.0

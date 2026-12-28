@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 use nw_content::Tables;
 use nw_content::generated::{
-    ArmorItemDefinitions, ConsumableItemDefinitions, LootTablesData, MasterItemDefinitions,
-    NPCData, ObjectiveTasks, Objectives, PerkData, VitalsBaseData, WeaponItemDefinitions,
+    AbilityData, ArmorItemDefinitions, ConsumableItemDefinitions, CraftingRecipeData,
+    LootTablesData, MasterItemDefinitions, NPCData, ObjectiveTasks, Objectives, PerkBucketData,
+    PerkData, ResourceItemDefinitions, VitalsBaseData, WeaponItemDefinitions,
 };
 use nw_content::table::{FromDatasheet, Table};
 use serde::de::{self, DeserializeOwned, Visitor};
@@ -27,6 +28,14 @@ pub enum Kind {
     Consumable,
     /// A `PerkData` row.
     Perk,
+    /// An `AbilityData` row (what a perk does).
+    Ability,
+    /// A `PerkBucketData` row (the perks a charm or gem can give).
+    PerkBucket,
+    /// A `ResourceItemDefinitions` row (the socket and the perk bucket of a charm).
+    Resource,
+    /// A `CraftingRecipeData` row.
+    Recipe,
     /// A `LootTablesData` row.
     LootTable,
     /// A `VitalsBaseData` row (a mob type, with its loot table, drop chance and loot tags).
@@ -55,12 +64,16 @@ pub enum Kind {
 
 /// Every kind with its name in files and its folder under the design folder. Point kinds add
 /// `/<map>` to the folder.
-const KINDS: [(Kind, &str, &str); 17] = [
+const KINDS: [(Kind, &str, &str); 21] = [
     (Kind::Item, "item", "items"),
     (Kind::Weapon, "weapon", "items/weapons"),
     (Kind::Armor, "armor", "items/armor"),
     (Kind::Consumable, "consumable", "items/consumables"),
     (Kind::Perk, "perk", "perks"),
+    (Kind::Ability, "ability", "abilities"),
+    (Kind::PerkBucket, "perk_bucket", "perks/buckets"),
+    (Kind::Resource, "resource", "items/resources"),
+    (Kind::Recipe, "recipe", "recipes"),
     (Kind::LootTable, "loot_table", "loot/tables"),
     (Kind::Mob, "mob", "mobs"),
     (Kind::Npc, "npc", "npcs/types"),
@@ -161,6 +174,10 @@ impl Kind {
             Self::Armor => visitor.visit::<ArmorItemDefinitions>(),
             Self::Consumable => visitor.visit::<ConsumableItemDefinitions>(),
             Self::Perk => visitor.visit::<PerkData>(),
+            Self::Ability => visitor.visit::<AbilityData>(),
+            Self::PerkBucket => visitor.visit::<PerkBucketData>(),
+            Self::Resource => visitor.visit::<ResourceItemDefinitions>(),
+            Self::Recipe => visitor.visit::<CraftingRecipeData>(),
             Self::LootTable => visitor.visit::<LootTablesData>(),
             Self::Mob => visitor.visit::<VitalsBaseData>(),
             Self::Npc => visitor.visit::<NPCData>(),
@@ -281,6 +298,14 @@ row!(
     consumable_item_definitions
 );
 row!(PerkData, perk_id, perk_data);
+row!(AbilityData, ability_id, ability_data);
+row!(PerkBucketData, perk_bucket_id, perk_bucket_data);
+row!(
+    ResourceItemDefinitions,
+    resource_id,
+    resource_item_definitions
+);
+row!(CraftingRecipeData, recipe_id, crafting_recipe_data);
 row!(LootTablesData, loot_table_id, loot_tables_data);
 row!(VitalsBaseData, vitals_id, vitals_base_data);
 row!(NPCData, npc_id, npc_data);

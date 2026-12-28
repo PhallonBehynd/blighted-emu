@@ -71,6 +71,7 @@ mod ability_instances;
 mod admin;
 mod afflictions;
 mod afk;
+mod aggro_shown;
 mod anti_cheat;
 mod arena_match;
 mod asset_script;
@@ -79,6 +80,7 @@ mod barber;
 mod boss_phases;
 mod boss_plan;
 mod boss_scripts;
+mod boss_stages;
 mod cage;
 mod camp_raids;
 mod camps;
@@ -87,16 +89,20 @@ mod catacombs;
 mod charms;
 mod claim_entities;
 mod combat_status;
+mod combo_points;
 mod community_goals;
 mod company_looks;
 mod control_points;
 mod conversation;
 mod crafting;
+mod cyclic_objects;
 pub(crate) mod day_night;
 mod duel;
+mod duel_arena;
 mod dungeon_entrances;
 pub(crate) mod dungeon_respawns;
 mod dungeon_script;
+mod early_kills;
 pub mod economy;
 mod effect_areas;
 mod encounter;
@@ -109,6 +115,7 @@ mod faction;
 mod faction_board;
 mod fall_damage;
 mod fishing;
+mod fort_gates;
 mod game_event_log;
 mod game_mode;
 mod game_mode_entity;
@@ -136,8 +143,10 @@ mod level_doors;
 mod level_flow;
 mod linked_bosses;
 mod live_stats;
+mod lock_chests;
 pub mod locked_doors;
 mod loot_bag;
+pub mod market;
 mod members;
 mod meta_achievements;
 mod missions;
@@ -169,6 +178,7 @@ mod quest_walk;
 mod queue;
 mod quick_course;
 mod raids;
+mod region_goals;
 mod remote_now;
 mod repair;
 mod replica;
@@ -191,15 +201,18 @@ pub mod social;
 mod social_bus;
 mod social_states;
 mod soul_trials;
+mod soulmarks;
 mod spell_areas;
 mod staff;
 mod stamina;
 mod statics;
 mod status_effects;
+mod stealth;
 mod storage_search;
 pub(crate) mod store_purchase;
 mod supply_generators;
 mod swing_hits;
+mod teleport_pads;
 mod title_choice;
 mod town_projects;
 mod town_props;
@@ -214,6 +227,7 @@ mod walked_floor;
 mod wallet;
 mod war_fight;
 mod wars;
+pub(crate) mod world_bosses;
 #[cfg(test)]
 mod world_event_doors;
 pub(crate) mod world_map;
@@ -558,6 +572,9 @@ impl LastInteraction {
 /// every nearby first-card in the same tick as InGame failed the live client's
 /// StateReplication (Game.log 2026-09-24, `stateSequence` 4585).
 const OTHER_ENTITY_SETTLE_MS: u64 = 800;
+/// The time after the settle until a player gets the entities that come late
+/// ([`crafting::Stations::show_late`]).
+const LATE_ENTITY_MS: u64 = 5_000;
 /// Sentinel: the time-sync just ended the spawn hold; the next bundle starts
 /// the settle clock.
 const OTHER_ENTITY_SETTLE_PENDING: u64 = u64::MAX;
@@ -923,6 +940,17 @@ impl Player {
         self.slayer.jump_holds_floor() || (!self.tracked.is_lifted() && !self.tracked.is_swimming())
     }
 
+    /// Where its own state says it faces and looks: a rider faces its mount's way.
+    fn own_view(&self) -> Option<nw_messages::OwnView> {
+        let mut view = nw_messages::OwnView::from(self.view?);
+        if self.tracked.is_mounted()
+            && let Some(yaw) = self.tracked.body_yaw()
+        {
+            view.facing = yaw;
+        }
+        Some(view)
+    }
+
     /// Snapshots the live ALC fields at `place` for the current `state_number`.
     fn snapshot_state(&self, place: Position) -> StateSnapshot {
         StateSnapshot {
@@ -1026,7 +1054,7 @@ struct Player {
     /// a targeted spell ([`abilities`]).
     aim: Option<(Position, u64)>,
     /// The view angles the newest own state carried back to its client.
-    view_sent: Option<LookDir>,
+    view_sent: Option<nw_messages::OwnView>,
     /// Its slayer state: the action its client started, then the server's follow-up, or its
     /// movement ([`slayer`]).
     slayer: slayer::SlayerTrack,
@@ -1159,6 +1187,8 @@ struct Player {
     entitlements: BTreeSet<String>,
     /// Its account's store currency and consumables.
     balances: AccountBalances,
+    /// The dyes in its storages: the CRC-32 of each lowercase dye item id, and how many.
+    stored_dyes: Vec<(u32, u32)>,
     /// Whether what its account holds changed since its client got the entitlement state.
     entitlements_changed: bool,
     /// The crafting station it uses and the interaction it opened it with, until that
@@ -1221,6 +1251,10 @@ struct Player {
     health_sent: Option<u32>,
     /// Its client got its death's door block and not yet the end of it.
     deaths_door_sent: bool,
+    /// It pressed the game's give-up key (`give_up`) at death's door ([`SimWorld::tick_deaths_door`]).
+    gave_up: bool,
+    /// The deaths its client got in this session.
+    deaths_sent: u32,
     /// The max health its client was last sent; `None` before the first card.
     health_max_sent: Option<u32>,
     /// The server time of its last spawn or respawn (ms since 2000-01-01).
@@ -1233,6 +1267,9 @@ struct Player {
     /// The basic attack its client plays, for the dodge's cancel windows
     /// ([`attack::PlayingAttack`]).
     attack_playing: Option<attack::PlayingAttack>,
+    /// The newest strike of its weapon abilities, for its grit; `None` once it was cut
+    /// ([`attack::PlayingAttack`]).
+    ability_playing: Option<attack::PlayingAttack>,
     /// Its mounts: the chosen one, their dyes and names, the summon, the ride and its stamina
     /// ([`mount`]).
     mount: mount::PlayerMount,
@@ -1243,6 +1280,8 @@ struct Player {
     music: music::PlayerMusicState,
     /// How often each event notification was shown to it ([`notifications`]).
     notifications: notifications::ShownNotifications,
+    /// The last charm request, to drop its repeat.
+    last_charm: Option<charms::LastCharmRequest>,
     /// Its season pass ([`seasons`]).
     season: seasons::SeasonPass,
     /// Its combat status timer.
@@ -1506,6 +1545,12 @@ pub struct SimWorld {
     claim_entities: claim_entities::ClaimEntities,
     /// The settlements' crafting and refining stations it shows ([`town_stations`]).
     town_stations: town_stations::TownStationsShown,
+    /// The closed gates of the open world's forts.
+    fort_gates: fort_gates::FortGates,
+    /// The players' rights to regions today ([`region_goals`]).
+    region_goals: region_goals::RegionGoals,
+    /// The market merchant ([`market`]).
+    market: market::Market,
     /// The world clock anchor reads and sets ([`day_night`]).
     world_clock: day_night::WorldClock,
     /// The territory wars as this sim last read them ([`wars`]).
@@ -1524,6 +1569,8 @@ pub struct SimWorld {
     dungeon_started: Option<(Uuid, bool)>,
     /// The gates of the running instance ([`gates`]).
     dungeon_gates: Option<gates::LevelGates>,
+    /// The lids of the open world's locked chests ([`lock_chests`]).
+    lock_chests: lock_chests::LockChests,
     /// The encounters of the open world, on the sim of its level.
     world_events: Option<dungeon_script::DungeonRun>,
     /// The world map points of every sim ([`world_map`]).
@@ -1531,6 +1578,8 @@ pub struct SimWorld {
     /// The schedules a game master opened on this sim, by lower case id: until when, Unix ms
     /// ([`schedule_gate`]).
     schedule_openings: std::collections::HashMap<String, u64>,
+    /// The rotating world bosses ([`world_bosses`]).
+    world_bosses: world_bosses::WorldBosses,
     /// The seasonal spawn groups this sim runs ([`seasonal_spawns`]).
     seasonal: seasonal_spawns::SeasonalRuns,
     /// Which kinds of spawn count as each enemy of a quest plan ([`quest_walk`]).
@@ -1591,6 +1640,11 @@ pub struct SimWorld {
     mob_timelines: MobTimelines,
     /// The newest state of each shown mob, for its copies on the next beats.
     mob_copies: mob_copies::MobCopies,
+    /// Since when each player stands beside a stone that its quest waits for, by player number
+    /// and the stone's capital ([`cyclic_objects`]).
+    stone_waits: HashMap<(u64, u64), u64>,
+    /// The kills of the running instance that no step waited for yet ([`early_kills`]).
+    early_kills: Vec<early_kills::EarlyKill>,
     /// The animations of each creature slice.
     creature_animations: HashMap<[u8; ASSET_ID_LEN], Animations>,
     /// The health each shown mob had in the last bundle step.
@@ -1608,6 +1662,12 @@ pub struct SimWorld {
     invulnerable_shown: HashMap<u64, Option<crate::mobs::Invulnerable>>,
     /// The scripted bosses of the story trials ([`boss_scripts`]).
     boss_fights: boss_scripts::BossFights,
+    /// The game mode whose tagged points the mobs know ([`boss_stages`]).
+    marks_of: Option<String>,
+    /// The bosses that hold their ward ([`boss_stages`]).
+    warded: BTreeSet<u64>,
+    /// The bosses hit since their stages were last looked at ([`boss_stages`]).
+    boss_stage_hits: BTreeSet<u64>,
     /// The health floors of the mobs that have one ([`health_floors`]).
     health_floors: health_floors::HealthFloors,
     /// The intros and the linked Goliaths of the expedition bosses ([`linked_bosses`]).
@@ -1616,6 +1676,8 @@ pub struct SimWorld {
     mob_effects_shown: HashMap<u64, (u64, Vec<(u16, nw_messages::RemoteEffect)>)>,
     /// The last player each shown mob picked as its target, by entity number.
     look_targets: HashMap<u64, u64>,
+    /// The mobs that target each player, as the clients know it ([`aggro_shown`]).
+    aggro_shown: aggro_shown::AggroShown,
     /// The open world's gather nodes that left their default state.
     nodes: Nodes,
     /// The level's crafting stations.
@@ -1628,6 +1690,8 @@ pub struct SimWorld {
     performances: music::Performances,
     /// The gathers that run.
     open_gathers: Vec<OpenGather>,
+    /// The gathers whose client gave them up as they started ([`gathering::CutGather`]).
+    cut_gathers: Vec<gathering::CutGather>,
     /// The work left of the stopped gathers that keep it.
     kept_gathers: KeptGathers,
     /// The crafts that run.
@@ -1645,6 +1709,9 @@ pub struct SimWorld {
     deaths: Vec<Departure>,
     /// Hit, death and facet messages since the last [`SimWorld::take_messages`].
     combat_messages: Vec<Outgoing>,
+    /// The players (and their entity numbers) who completed a meta achievement that earns a
+    /// title, until the server loop gives it ([`SimWorld::take_titles_due`]).
+    titles_due: Vec<(ConnectionRef, u64)>,
     /// The players the AFK rule removes, until the server loop takes them ([`afk`]).
     afk_removals: Vec<u64>,
     /// Messages that go out after the bundles of this tick: an answer that must reach the client
@@ -1667,6 +1734,8 @@ pub struct SimWorld {
     projectile_flights: Vec<projectile::ProjectileFlight>,
     /// The status effects of friendly ability projectiles on their way to their player.
     effect_flights: Vec<abilities::EffectFlight>,
+    /// The shots on their way through a friend.
+    pass_flights: Vec<abilities::PassFlight>,
     /// The spell areas of player abilities, open or still to open.
     spell_areas: Vec<spell_areas::SpellArea>,
     /// The players in the status effect areas of the level and of the open spell areas.
@@ -1681,6 +1750,8 @@ pub struct SimWorld {
     live_shots: Vec<shot_entity::LiveShot>,
     /// The duels of this sim's players ([`duel`]).
     duels: duel::Duels,
+    /// The duels that wait for their arena ([`duel_arena`]).
+    arena_duels: Vec<duel_arena::ArenaDuel>,
     /// The arena match of this instance sim ([`arena_match`]).
     arena_matches: arena_match::ArenaMatches,
     /// The company names and crests read from the world database ([`company_looks`]).
@@ -1736,6 +1807,8 @@ fn record_of(def: &QuestDef, take: Option<MissionTake>) -> JournalRecord {
         take,
         main_story: def.limit_group
             == Some(nw_content::objective_limits::ObjectiveLimitGroup::MainStory),
+        community_goal: def.limit_group
+            == Some(nw_content::objective_limits::ObjectiveLimitGroup::CommunityGoals),
         ..JournalRecord::of(&def.wire_objective)
     }
 }
@@ -1842,6 +1915,10 @@ struct Arrival {
     holds: nw_bus::StaffHolds,
 }
 
+/// The last quest of each start beach's chapter: a character that did one is past the first
+/// main story quest.
+const BEACH_CHAPTER_ENDS: [&str; 2] = ["06_raisealarm", "12_raisealarm"];
+
 impl SimWorld {
     /// An empty world of the sim `me` on the ground of `ground`, with the mobs of `combat`.
     pub fn new(
@@ -1864,6 +1941,7 @@ impl SimWorld {
         );
         stations.add_level(dungeon_entrances::stations(&content.entrance_entities));
         level_doors::add_to(&mut stations, &content.level_doors);
+        cyclic_objects::add_to(&mut stations, &content.cyclic_objects);
         let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_structure_boxes(&content.structure_boxes);
         mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
@@ -1897,6 +1975,8 @@ impl SimWorld {
             events: events::Events::default(),
             mob_timelines: MobTimelines::default(),
             mob_copies: mob_copies::MobCopies::default(),
+            stone_waits: HashMap::new(),
+            early_kills: Vec::new(),
             creature_animations: animations_of(&content.creature_animations),
             mob_health_shown: HashMap::new(),
             boss_phases: HashMap::new(),
@@ -1905,18 +1985,26 @@ impl SimWorld {
             boss_phases_shown: HashMap::new(),
             invulnerable_shown: HashMap::new(),
             boss_fights: boss_scripts::BossFights::default(),
+            marks_of: None,
+            warded: BTreeSet::new(),
+            boss_stage_hits: BTreeSet::new(),
             health_floors: health_floors::HealthFloors::default(),
             linked_bosses: linked_bosses::LinkedBosses::default(),
             mob_effects_shown: HashMap::new(),
             look_targets: HashMap::new(),
+            aggro_shown: aggro_shown::AggroShown::default(),
             nodes: Nodes::default(),
             stations,
             trade_runs: trade_plan::TradeRuns::default(),
             claim_entities,
             town_stations: town_stations::TownStationsShown::default(),
+            fort_gates: fort_gates::FortGates::default(),
+            region_goals: region_goals::RegionGoals::default(),
+            market: market::Market::default(),
             bags: loot_bag::LootBags::default(),
             performances: music::Performances::default(),
             open_gathers: Vec::new(),
+            cut_gathers: Vec::new(),
             kept_gathers: KeptGathers::default(),
             crafts: Vec::new(),
             skinned: HashMap::new(),
@@ -1936,6 +2024,7 @@ impl SimWorld {
             tick_replicas: HashMap::new(),
             mob_trails: mob_trail::MobTrails::default(),
             combat_messages: Vec::new(),
+            titles_due: Vec::new(),
             afk_removals: Vec::new(),
             after_bundles: Vec::new(),
             drinks: Vec::new(),
@@ -1945,6 +2034,7 @@ impl SimWorld {
             player_swings: Vec::new(),
             projectile_flights: Vec::new(),
             effect_flights: Vec::new(),
+            pass_flights: Vec::new(),
             spell_areas: Vec::new(),
             effect_area_runs: effect_areas::EffectAreaRuns::default(),
             spell_area_mob_hits: Vec::new(),
@@ -1952,6 +2042,7 @@ impl SimWorld {
             placed_traps: Vec::new(),
             live_shots: Vec::new(),
             duels: duel::Duels::default(),
+            arena_duels: Vec::new(),
             arena_matches: arena_match::ArenaMatches::default(),
             company_looks: company_looks::CompanyLooks::default(),
             queue_calls: Vec::new(),
@@ -1977,9 +2068,11 @@ impl SimWorld {
             dungeon_run: None,
             dungeon_started: None,
             dungeon_gates: None,
+            lock_chests: lock_chests::LockChests::default(),
             world_events: None,
             world_map: world_map::WorldMap::default(),
             schedule_openings: std::collections::HashMap::new(),
+            world_bosses: world_bosses::WorldBosses::default(),
             seasonal: seasonal_spawns::SeasonalRuns::default(),
             enemy_spawns: quest_walk::EnemySpawns::default(),
             item_tables: quest_walk::ItemTables::default(),
@@ -2206,8 +2299,49 @@ impl SimWorld {
             for (objective, run) in &admit.quests.active {
                 self.resume_quest(admit.entity, objective, run, now_ms);
             }
+            if admit.login && admit.progression.arena.stay.is_none() {
+                self.start_main_story(admit.entity, now_ms);
+            }
         }
         Ok(login)
+    }
+
+    /// Gives player `number`, just logged in to the open world, the first main story quest when
+    /// it never had it. Retail gives it at the end of the tutorial ([`Self::take`]); a world with
+    /// no tutorial sim has no such moment, and no NPC offers the quest. Local add-on.
+    fn start_main_story(&mut self, number: u64, now_ms: u64) {
+        if self.is_tutorial() || self.instance_sim {
+            return;
+        }
+        let Some(entity) = self.player_by_number(number) else {
+            return;
+        };
+        let Some(at) = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+        else {
+            return;
+        };
+        let past_it = self.world.get::<Player>(entity).is_none_or(|player| {
+            player.done_quests.iter().any(|done| {
+                StartBeach::of_objective(done).is_some()
+                    || BEACH_CHAPTER_ENDS
+                        .iter()
+                        .any(|end| end.eq_ignore_ascii_case(done))
+            })
+        }) || self
+            .quests_of_player(number)
+            .iter()
+            .any(|quest| StartBeach::of_objective(&quest.def.id).is_some());
+        if past_it {
+            return;
+        }
+        let objective = StartBeach::nearest(at).objective();
+        match self.start_quest(number, objective, now_ms) {
+            Ok(()) => tracing::info!(player = number, objective, "main story started"),
+            Err(refusal) => tracing::debug!(player = number, ?refusal, "no main story quest"),
+        }
     }
 
     /// Takes the player of `offer` from another sim, with the same entity number, bundle
@@ -2599,8 +2733,12 @@ impl SimWorld {
                 }
                 player.refused_since_ms = None;
                 let back = player.last_grounded.unwrap_or(last_good);
-                tracing::debug!(
+                tracing::info!(
                     player = player.number,
+                    ?refusal,
+                    from_x = next.x,
+                    from_y = next.y,
+                    from_z = next.z,
                     x = back.x,
                     y = back.y,
                     z = back.z,
@@ -2647,6 +2785,7 @@ impl SimWorld {
         let records = filled.as_slice();
         // The records of the input read its interaction request as they run the lists.
         let request = input.interaction();
+        self.log_gather_marks(connection, input);
         let ended = self.ask_interaction(connection, request.as_ref().map(|request| request.kind));
         let (gather, request) = match request {
             Some(request) if opens_before_its_records(request.kind) => (Some(request), None),
@@ -2826,6 +2965,10 @@ impl SimWorld {
         let first_input = player.input_time.at_ms.is_none();
         // The newest record past the server's time: its counter and frame time.
         let mut clock_ahead = None;
+        // Each record asks for its own interaction: the runner starts and ends its action in the
+        // record in which the client's did, not in every new record of the input. The input's
+        // request ([`Self::ask_interaction`]) is the one after the records again.
+        let asked = player.interaction;
         for (record, seen) in records.iter().zip(views).rev() {
             // A drawn weapon with the pad's strafe camera on strafes the stick as the keys
             // strafe (Inferred from the setting, `g_PlayerSetting_StrafeCamera_Alternate`;
@@ -2860,6 +3003,7 @@ impl SimWorld {
                 continue;
             }
             player.input_counter = Some(counter);
+            player.interaction = record_asks(record, asked);
             // The frame time a record names is the client's word: it is cut to the longest
             // frame of the input, and a record whose frame is past the server time that passed
             // is written down. The record still moves the body: the movement comes first, and
@@ -3107,6 +3251,14 @@ impl SimWorld {
                 );
                 player.camera = seen.camera;
             }
+            // A mount runs where its body faces, which turns toward the keys at the mount's rate:
+            // its rider faces that way for itself and the others, not the camera's (player report
+            // 2026-12-24: the horse stood diagonal to its way).
+            if player.tracked.is_mounted()
+                && let Some(yaw) = player.tracked.body_yaw()
+            {
+                player.facing.yaw = Some(yaw);
+            }
             if let Some(aim) = record.row_3_position {
                 let at = Position {
                     x: aim.x,
@@ -3167,6 +3319,47 @@ impl SimWorld {
                 stick_bytes = ?record.slots.bytes,
                 "input record"
             );
+            // A jump, a climb or a fall, in short: the record's camera follows the client's own
+            // body, so its way against the server's place shows a snap-back and where it was
+            // (player report 2026-12-24: jumps over fences and rocks hang and snap back).
+            // A rider: three records a second, so that its camera's speed shows whether its own
+            // game dashes with the server (player report 2026-12-24: no visible dash).
+            let ride_sample = player.tracked.is_mounted() && counter % 10 == 0;
+            // A gather asked for on the move: its keys and speed (player report 2026-12-24: the
+            // client ends some gathers 28 to 144 ms after their start, at about 3 m/s).
+            let gather_move = player.interaction == Some(nw_messages::client_input::GATHER_KIND)
+                && body_velocity[0].hypot(body_velocity[1]) > 0.1;
+            // A body on foot that its keys move nowhere, once a second (live 2026-12-25 00:44:28:
+            // 10 s of jumps against a rock at 8852.36 2212.32).
+            let blocked_sample = counter % 30 == 0
+                && (intent.forward != 0 || intent.right != 0)
+                && body_velocity[0].hypot(body_velocity[1]) < 0.2;
+            if ride_sample
+                || blocked_sample
+                || gather_move
+                || intent.jump
+                || !tracked.on_floor
+                || player.tracked.is_lifted()
+                || player.tracked.traversal_now().is_some()
+            {
+                tracing::info!(
+                    target: "sim::moves",
+                    player = player.number,
+                    counter,
+                    keys = ?(intent.forward, intent.right, intent.jump),
+                    climb = ?player.tracked.traversal_now(),
+                    asks = ?player.interaction,
+                    riding = player.tracked.is_mounted(),
+                    dashing = player.mount.is_dashing(),
+                    body_yaw = ?player.tracked.body_yaw(),
+                    floor = tracked.on_floor,
+                    body = ?(tracked.position.x, tracked.position.y, tracked.position.z),
+                    speed_mps = body_velocity[0].hypot(body_velocity[1]),
+                    camera = ?seen.camera.map(|at| (at.x, at.y, at.z)),
+                    view = ?seen.view.map(|view| (view.yaw, view.pitch)),
+                    "moves"
+                );
+            }
             // The server's place wins. A client whose own states are not numbered with its input
             // counter never takes the server's place by itself, so the server gives it the
             // body's place each time the body comes to rest after a move. The rule reads the
@@ -3180,6 +3373,7 @@ impl SimWorld {
             }
             next = Some(tracked.position);
         }
+        player.interaction = asked;
         if let Some((counter, frame_s)) = clock_ahead {
             self.note_suspect(
                 entity,
@@ -3772,6 +3966,7 @@ impl SimWorld {
             .retain(|_, ghosts| now_ms.saturating_sub(ghosts.received_ms) <= ttl);
         self.release_ghost_ids();
         self.answer_slow_activations(now_ms);
+        self.enter_lone_players(now_ms);
         let handoffs = self.start_handoffs(now_ms);
         let ghosts = self.ghosts_out();
         let ghost_seconds = ghosts_started.elapsed().as_secs_f64();
@@ -3780,6 +3975,12 @@ impl SimWorld {
         let mut swings = self.tick_mobs(now_ms);
         self.end_mob_ids();
         self.send_mob_triggers();
+        // A mob whose tree ended its part goes; its encounter counts it as defeated (its stage
+        // objective `SliceDestroyed`). Only mobs spawned by a script: a world mob has a respawn.
+        for mob in self.mobs.take_leaving() {
+            let removed = self.remove_gm(&[mob]) > 0;
+            tracing::info!(mob, removed, "mob left by its tree");
+        }
         swings.append(&mut self.scripted_swings);
         let intents = self.swings_landing(swings, now_ms, server_time);
         let mut mob_hits = self.mob_hits(intents, now_ms);
@@ -3801,10 +4002,15 @@ impl SimWorld {
         self.tick_events(now_ms);
         groups.play(PlayGroup::Quests);
         self.tick_boss_fights(now_ms);
+        self.tick_boss_stages(now_ms);
         self.tick_linked_bosses(now_ms);
         self.tick_boss_phases();
         groups.play(PlayGroup::Bosses);
         self.tick_dungeon_script(now_ms);
+        // The bosses' trees read the phases the script just ended before they think again: a tick
+        // later, a boss whose intro animation ended began it once more (live 2026-12-26, Simon
+        // Grey).
+        self.tick_boss_phases();
         self.solve_puzzles_due(now_ms);
         self.tick_scripts(now_ms);
         groups.play(PlayGroup::Dungeon);
@@ -3817,6 +4023,7 @@ impl SimWorld {
         groups.play(PlayGroup::Effects);
         self.tick_pvp_flags(now_ms);
         self.tick_duels();
+        self.tick_arena_duels();
         self.tick_arena();
         self.tick_catacombs();
         self.tick_expedition_mode();
@@ -3824,7 +4031,9 @@ impl SimWorld {
         self.tick_afflictions();
         self.tick_war_fight();
         self.tick_control_points();
+        self.give_post_cap_rewards();
         self.tick_town_stations();
+        self.tick_region_goals();
         self.tick_seasonal_spawns(now_ms);
         self.tick_invasion();
         player_attacks.extend(self.tick_turrets(now_ms));
@@ -3832,8 +4041,12 @@ impl SimWorld {
         groups.play(PlayGroup::Modes);
         self.tick_afk(now_ms);
         self.tick_chatting(now_ms);
+        self.tick_stone_waits(now_ms);
+        self.credit_early_kills(now_ms);
         self.tick_max_health();
         self.tick_status_effects(now_ms);
+        self.tick_combo_points();
+        self.tick_stealth(now_ms);
         self.tick_deaths_door(now_ms);
         self.tick_falls(now_ms);
         self.tick_mounts(now_ms);
@@ -3884,6 +4097,36 @@ impl SimWorld {
         })
     }
 
+    /// Gives the mobs the level of each player of the open world, for how far they see it.
+    fn tell_player_levels(&mut self) {
+        let instance_mode = self
+            .instance_run
+            .as_ref()
+            .map(|run| run.game_mode().to_owned());
+        let changes = &self.content.sight_levels;
+        let mut levels: Vec<(u64, u32)> = Vec::new();
+        if changes.counts_in(instance_mode.as_deref()) {
+            let mut query = self.world.query::<&Player>();
+            for player in query.iter(&self.world) {
+                // The progression counts levels from 0, the mobs' spawns from 1.
+                let level = self.content.progression.level_of(player.experience) + 1;
+                levels.push((player.number, level));
+            }
+            levels
+                .retain(|(number, _)| changes.counts_in(self.arena_matches.game_mode_of(*number)));
+            let ghosts = self.ghosts.values().flat_map(|ghosts| &ghosts.entities);
+            levels.extend(ghosts.filter_map(|g| Some((g.entity, g.player.as_ref()?.level + 1))));
+        }
+        self.mobs.set_player_levels(levels, changes);
+        let mut query = self.world.query::<&Player>();
+        let hidden: Vec<u64> = query
+            .iter(&self.world)
+            .filter(|player| player.in_stealth())
+            .map(|player| player.number)
+            .collect();
+        self.mobs.set_hidden_players(hidden);
+    }
+
     /// Runs the mobs with the living players of this sim and the player ghosts of others; each
     /// mob reads the status effects held on it, and those its tree put on it join them.
     fn tick_mobs(&mut self, now_ms: u64) -> Vec<MobAttackIntent> {
@@ -3892,6 +4135,11 @@ impl SimWorld {
         for (player, body, vitals) in query.iter(&self.world) {
             // A downed player stays a target: a mob's hit finishes it (retail `NH-MSQ-5.1`).
             if vitals.health.is_dead() && !vitals.downed() {
+                continue;
+            }
+            // User rule 2026-12-25: whoever stands on a shrine is safe, and the enemies after it
+            // go home, as they do when their target dies.
+            if faction::on_a_shrine(&self.content.travel, body.motion.position()) {
                 continue;
             }
             seen.push(Seen {
@@ -3910,9 +4158,11 @@ impl SimWorld {
             });
         }
         self.share_mob_effects();
+        self.tell_player_levels();
         let intents = self
             .mobs
             .tick(&seen, now_ms, &*self.mob_ground, self.settings.tick_threads);
+        self.show_aggro(now_ms);
         self.add_tree_statuses();
         self.cast_mob_spells(now_ms);
         intents
@@ -4182,6 +4432,25 @@ impl SimWorld {
             .or_default()
             .push(ActiveQuest { def, run, take });
         self.quest_effects(number, effects, now_ms);
+        // A quest whose giver stands inside the expedition starts with "enter the expedition"
+        // (`1599_1513_Nekumanesh_v2`; player report, 2026-12-27: its meat never dropped, that step
+        // waited for an entry that was over): the player is in, so the step counts.
+        if let Some(mode) = self
+            .instance_run
+            .as_ref()
+            .map(|run| run.game_mode().to_owned())
+        {
+            let entered = self
+                .quests
+                .get_mut(&number)
+                .and_then(|quests| quests.iter_mut().find(|quest| quest.def.id == id))
+                .map(|quest| {
+                    quest
+                        .run
+                        .event(crate::objectives::Event::GameModeEntered(&mode), now_ms)
+                });
+            self.quest_effects(number, entered.unwrap_or_default(), now_ms);
+        }
         let tasks = self
             .quests_of_player(number)
             .iter()
@@ -4244,7 +4513,7 @@ impl SimWorld {
             return;
         }
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            Self::journal_of(&mut player).resume(&id, record, tasks);
+            Self::journal_of(&mut player).resume(&id, record, tasks, run.pinned);
         }
     }
 
@@ -4353,6 +4622,7 @@ impl SimWorld {
         }
         if quest.def.mission.is_some() {
             self.gain_project_points(number, &quest.def.id);
+            self.region_mission_done(number, &quest.def.id);
         }
         let items: Vec<(String, u32)> = quest.def.reward.into_iter().chain(reward.item).collect();
         self.give_loot(number, items, ItemReason::Quest, self.last_now_ms);
@@ -4509,6 +4779,7 @@ impl SimWorld {
         if !self.quests.contains_key(&number) || self.hold_quest_event(number, objective, event) {
             return;
         }
+        self.note_early_kill(number, event);
         let Some(quests) = self.quests.get_mut(&number) else {
             return;
         };
@@ -5029,6 +5300,46 @@ impl SimWorld {
         }
     }
 
+    /// Logs which records of `input` ask for a gather when the player of `connection` starts or
+    /// stops asking for one: each record's counter and its own request, newest first, and the
+    /// last counter the server ran. The server reads one request per input for all its records
+    /// ([`Self::ask_interaction`]); if a record before the first asking one is new, the server
+    /// starts the gather earlier than the client (player report 2026-12-24: harvests that end
+    /// 28 to 144 ms after their start).
+    fn log_gather_marks(&self, connection: &ConnectionRef, input: &ClientInputMsg) {
+        let Some(player) = self
+            .by_connection
+            .get(connection)
+            .and_then(|entity| self.world.get::<Player>(*entity))
+        else {
+            return;
+        };
+        let asks = input.interaction().map(|request| request.kind);
+        if (asks == Some(GATHER_KIND)) == (player.interaction == Some(GATHER_KIND)) {
+            return;
+        }
+        let marks: Vec<(u16, Option<Option<u8>>)> = input
+            .records
+            .iter()
+            .map(|record| {
+                let own = record.bit_8.as_ref();
+                (
+                    record.u16_after_mask,
+                    own.map(|own| own.interaction().map(|request| request.kind)),
+                )
+            })
+            .collect();
+        tracing::info!(
+            player = player.number,
+            starts = asks == Some(GATHER_KIND),
+            ran = ?player.input_counter,
+            ?marks,
+            runs = ?self.cage_runner.running_names(player.slayer.cage_state()),
+            plays = ?player.slayer.cage_plays(),
+            "gather marks"
+        );
+    }
+
     /// The newest input of `connection` asks for an interaction of kind `kind` (`None`: for
     /// none). Gives whether an interaction it asked for before ended with it.
     fn ask_interaction(&mut self, connection: &ConnectionRef, kind: Option<u8>) -> bool {
@@ -5063,7 +5374,11 @@ impl SimWorld {
         if let Some(interaction) = asked
             && self.gather_runs(entity, interaction)
         {
-            self.cancel_gather(entity, interaction, now_ms);
+            tracing::info!(
+                interaction,
+                "the client's inputs stopped asking for its gather"
+            );
+            self.gather_given_up(entity, interaction, now_ms);
         }
     }
 
@@ -5200,6 +5515,9 @@ impl SimWorld {
                     self.open_storage(entity, number, request, name);
                 }
             }
+            item_calls::HOUSE_STORAGE_KIND => {
+                self.open_house_storage(entity, number, request, name);
+            }
             economy::TRADING_POST_KIND => {
                 self.open_trading_post(entity, number, request, name);
             }
@@ -5277,8 +5595,11 @@ impl SimWorld {
         };
         match &message {
             ClientFacetMsg::CancelInteraction { interaction, .. } => {
+                if self.gather_runs(entity, *interaction) {
+                    tracing::info!(interaction, "the client cancelled its gather");
+                }
                 self.interaction_ended(entity, *interaction, now_ms);
-                self.cancel_gather(entity, *interaction, now_ms);
+                self.gather_given_up(entity, *interaction, now_ms);
                 self.cancel_camp_build(entity, *interaction);
                 self.turret_interaction_ended(entity, *interaction);
                 self.outpost_rush_shed_closed(entity, Some(*interaction));
@@ -5405,6 +5726,7 @@ impl SimWorld {
             ClientFacetMsg::SetObjectiveAutoPin { flags, .. } => {
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                     let pin = flags.iter().any(|flag| *flag != 0);
+                    tracing::info!(player = number, pin, ?flags, "quest auto-pin of the client");
                     player.auto_pin = pin;
                     if let Some(quest) = player.quest.as_mut() {
                         quest.set_auto_pin(pin);
@@ -5419,11 +5741,24 @@ impl SimWorld {
                 return Ok(());
             }
             ClientFacetMsg::WhisperStarted { .. } => {}
-            // The pins are the client's own: it sends a clear and the new list in the same
-            // millisecond at the spawn and at each new quest (retail newchar 2026-09-18: `00`,
-            // `00`, `01` and the instance at 9291 ms and at 450543 ms). An untrack at the clear
-            // emptied the tracked list, and the tutorial lost its markers (runs 16 and 17).
-            ClientFacetMsg::UpdateTrackedObjectives { .. } => return Ok(()),
+            // The client sends a clear and the new list in the same millisecond at the spawn and
+            // at each new quest (retail newchar 2026-09-18: `00`, `00`, `01` and the instance at
+            // 9291 ms and at 450543 ms). An untrack at the clear emptied the tracked list, and
+            // the tutorial lost its markers (runs 16 and 17): the journal waits with a clear.
+            ClientFacetMsg::UpdateTrackedObjectives { objectives, .. } => {
+                tracing::info!(
+                    player = number,
+                    pinned = objectives.len(),
+                    ?objectives,
+                    "quest pins of the client"
+                );
+                if let Some(mut player) = self.world.get_mut::<Player>(entity)
+                    && let Some(quest) = player.quest.as_mut()
+                {
+                    quest.take_pins(objectives);
+                }
+                return Ok(());
+            }
             ClientFacetMsg::AbandonObjective { instance, .. } => {
                 self.abandon_quest(number, *instance);
                 return Ok(());
@@ -5488,7 +5823,8 @@ impl SimWorld {
                     })
                     .inspect(|item_id| {
                         // The item put on, the one taken off, and what its bag slot holds now.
-                        tracing::debug!(
+                        tracing::info!(
+                            player = number,
                             item_id,
                             bag_slot,
                             equip_slot,
@@ -5498,7 +5834,13 @@ impl SimWorld {
                         );
                     })
                     .inspect_err(|refusal| {
-                        tracing::debug!(?refusal, bag_slot, equip_slot, "equip refused");
+                        tracing::info!(
+                            player = number,
+                            ?refusal,
+                            bag_slot,
+                            equip_slot,
+                            "equip refused"
+                        );
                         // Retail answers a failed equip with its slot (3626).
                         equip_fail = Some(ServerMessage::EquipItemFail(
                             nw_messages::EquipItemFailMsg { header, equip_slot },
@@ -5518,7 +5860,10 @@ impl SimWorld {
                         .and_then(|()| gear::slot_unlocked(slot_b, shown_level))
                         .and_then(|()| gear.swap(slot_a, slot_b, instance_a, instance_b))
                 {
-                    tracing::debug!(?refusal, slot_a, slot_b, "swap refused");
+                    tracing::info!(player = number, ?refusal, slot_a, slot_b, "swap refused");
+                    if refusal == gear::EquipRefusal::NotWorn {
+                        gear.correct(&[slot_a, slot_b]);
+                    }
                 }
                 None
             }
@@ -5527,10 +5872,28 @@ impl SimWorld {
                     let item_id = gear.worn_item(slot).map(str::to_owned);
                     match gear.unequip(slot, bag_slot) {
                         Ok(into) => {
-                            tracing::debug!(?item_id, slot, bag_slot, into, "unequip done");
+                            tracing::info!(
+                                player = number,
+                                ?item_id,
+                                slot,
+                                bag_slot,
+                                into,
+                                "unequip done"
+                            );
                         }
                         Err(refusal) => {
-                            tracing::debug!(?refusal, slot, bag_slot, "unequip refused");
+                            tracing::info!(
+                                player = number,
+                                ?refusal,
+                                slot,
+                                bag_slot,
+                                "unequip refused"
+                            );
+                            if refusal == gear::EquipRefusal::NotWorn
+                                && gear::slot_unlocked(slot, shown_level).is_ok()
+                            {
+                                gear.correct(&[slot]);
+                            }
                         }
                     }
                 }
@@ -6223,6 +6586,7 @@ impl SimWorld {
             cooldown_abilities: &content.cooldown_abilities,
             store: &content.store,
             entitlement_indexes: &content.entitlement_indexes,
+            dyes: &content.dyes,
             reset_clock: content.loot_limits.as_ref().map(|rules| rules.clock),
             shops: &content.shops,
             equip_loads: &content.equip_loads,
@@ -6301,6 +6665,13 @@ impl SimWorld {
         if arrival.health.is_dead() {
             vitals.dead_since_ms = Some(self.last_now_ms);
         }
+        let own_bags: Vec<_> = arrival
+            .progression
+            .loot_tracker
+            .iter()
+            .map(|loot| loot.bag)
+            .collect();
+        self.bags.adopt(&own_bags, arrival.number);
         let mut abilities = abilities::AbilityRun::default();
         if let Some(saved) = arrival.progression.vitals {
             abilities.mana.restore(from_milli(saved.mana_milli));
@@ -6320,6 +6691,7 @@ impl SimWorld {
             unix_ns(self.server_ms),
             &mut self.dice,
         );
+        let in_tutorial = self.is_tutorial();
         let entity = self
             .world
             .spawn((
@@ -6349,6 +6721,13 @@ impl SimWorld {
                             arrival.character,
                             arrival.backstory.as_deref(),
                         )
+                        .map(|gear| {
+                            let bag = (!in_tutorial)
+                                .then_some(arrival.backstory.as_deref())
+                                .flatten()
+                                .map(|backstory| self.content.kits.bag(backstory));
+                            gear.with_class_gear(bag.unwrap_or_default())
+                        })
                         .map(|gear| gear.with_tools(&self.content.kits, &self.content.start_tools)),
                     },
                     item_changes: storage_search::ItemChanges::default(),
@@ -6486,6 +6865,7 @@ impl SimWorld {
                     account: arrival.account,
                     entitlements: arrival.entitlements.clone(),
                     balances: arrival.balances.clone(),
+                    stored_dyes: Vec::new(),
                     entitlements_changed: false,
                     station: None,
                     station_interaction: None,
@@ -6538,6 +6918,8 @@ impl SimWorld {
                     fall: fall_damage::FallTrack::default(),
                     health_sent: None,
                     deaths_door_sent: false,
+                    gave_up: false,
+                    deaths_sent: 0,
                     health_max_sent: None,
                     life_ms: 0,
                     stamina: arrival
@@ -6548,6 +6930,7 @@ impl SimWorld {
                         }),
                     abilities,
                     attack_playing: None,
+                    ability_playing: None,
                     // The clock of the last tick: a sim ticks before its first admit.
                     mount: mount::PlayerMount::of(
                         &arrival.progression.mounts,
@@ -6561,6 +6944,7 @@ impl SimWorld {
                         arrival.progression.fishing_bait.clone(),
                     ),
                     music: music::PlayerMusicState::of(&arrival.progression.music),
+                    last_charm: None,
                     notifications: notifications::ShownNotifications::of(
                         &arrival.progression.notifications,
                     ),
@@ -6606,6 +6990,7 @@ impl SimWorld {
                 vitals,
             ))
             .id();
+        self.join_in_house(entity);
         if arrival.god_mode {
             self.world.entity_mut(entity).insert(admin::GodMode);
         }
@@ -6741,6 +7126,16 @@ fn facet_number(target: &[u8; nw_messages::wire::RAW_ID_LEN]) -> u64 {
     u64::from_be_bytes(first)
 }
 
+/// The interaction kind that `record` itself asks for ([`ClientInputMsg::filled_records`]):
+/// `None` when it says that it asks for none, whatever the other records of its input ask for,
+/// and `asked`, the request of the input, when it says nothing.
+fn record_asks(record: &InputRecord, asked: Option<u8>) -> Option<u8> {
+    match &record.bit_8 {
+        Some(own) => own.interaction().map(|request| request.kind),
+        None => asked,
+    }
+}
+
 /// Whether an interaction request of kind `kind` (a gather or a water gather) opens before the
 /// records of its input run the player's lists ([`SimWorld::client_input`]): the client's
 /// `Gather` action picks its fragment entry in the record that asks, with the tag the
@@ -6844,6 +7239,10 @@ fn quests_of(
             .map(|quest| {
                 let run = QuestRun {
                     mission: quest.take,
+                    pinned: player
+                        .quest
+                        .as_ref()
+                        .and_then(|journal| journal.shows(&quest.def.id)),
                     ..quest.run.export(now_ms)
                 };
                 (quest.def.id.clone(), run)
@@ -6964,6 +7363,8 @@ struct Neighbourhood<'a> {
     /// The store table and the bit of each entitlement, for the entitlement state.
     store: &'a StoreTable,
     entitlement_indexes: &'a EntitlementIndexes,
+    /// The dyes, for those in the storages.
+    dyes: &'a nw_content::skins::DyeCatalog,
     /// The server's resets ([`PlayerContent::loot_limits`]) and the shops' offers, for the next
     /// resets and the shop purchase cooldowns of the cooldowns state.
     reset_clock: Option<ResetClock>,
@@ -7060,7 +7461,14 @@ impl Neighbourhood<'_> {
                         .numbers_near(own_position, self.view_radius_m),
                 );
                 if let Some(stations) = self.stations {
-                    numbers.extend(stations.numbers_near(own_position, self.view_radius_m));
+                    let late = player
+                        .others_due_ms
+                        .is_none_or(|due| self.now_ms >= due.saturating_add(LATE_ENTITY_MS));
+                    numbers.extend(
+                        stations
+                            .numbers_near(own_position, self.view_radius_m)
+                            .filter(|number| late || !stations.is_late(*number)),
+                    );
                 }
                 numbers.extend(quest_objects::numbers_near(
                     self.quest_objects,
@@ -7132,7 +7540,7 @@ impl Neighbourhood<'_> {
                 (true, None) => OwnCard::Spawn,
                 (true, Some(_)) => OwnCard::Migrated(OwnMigration {
                     teleport_id: teleport_and_migration_id(player.teleports, player.migrations),
-                    view: player.view,
+                    view: player.own_view(),
                     posture: player.slayer.remote_posture(),
                     ground_distance: player.footing.ground_distance,
                     water_depth: player.footing.water.wire(),
@@ -7234,6 +7642,17 @@ impl Neighbourhood<'_> {
                         let carried = held.carried();
                         let stored = held.stored_stacks();
                         let totals = held.stored_totals();
+                        let stored_dyes: Vec<(u32, u32)> = totals
+                            .iter()
+                            .filter(|(item, _)| self.dyes.color_of(item).is_some())
+                            .map(|(item, count)| {
+                                (nw_formats::objectstream::lowercase_crc32(item), *count)
+                            })
+                            .collect();
+                        if player.stored_dyes != stored_dyes {
+                            player.stored_dyes = stored_dyes;
+                            player.entitlements_changed = true;
+                        }
                         player
                             .item_changes
                             .messages(own, &carried, &stored, &totals)
@@ -7438,6 +7857,7 @@ impl Neighbourhood<'_> {
                             self.entitlement_indexes,
                             &player.entitlements,
                             &player.balances,
+                            &player.stored_dyes,
                         )
                     });
                 // The health goes with each card; between cards, a change of it goes as its own
@@ -7497,7 +7917,12 @@ impl Neighbourhood<'_> {
                     max,
                     incapacitated: (was_at_door != player.deaths_door_sent)
                         .then_some(player.deaths_door_sent),
+                    deaths: player.deaths_sent,
                 });
+                // A login of a dead player counts too: its client may have taken the value.
+                if life.is_some_and(|life| life.is_dead()) {
+                    player.deaths_sent = player.deaths_sent.wrapping_add(1);
+                }
                 player.health_sent = Some(health);
                 player.health_max_sent = Some(health_max);
                 let stamina = player.stamina.take_change();
@@ -7580,7 +8005,9 @@ impl Neighbourhood<'_> {
                     slayer,
                     // Retail sent `rotation` and `lookDir` in most own states; the lock holds
                     // only while the client has a current look (lock-on note, section 15.2).
-                    view: player.view.filter(|view| Some(*view) != player.view_sent),
+                    view: player
+                        .own_view()
+                        .filter(|view| Some(*view) != player.view_sent),
                     // Retail's server moves carry no slot 1: a change waits for a plain state.
                     footing: if plain_tick {
                         player.footing.change_since(player.footing_sent)
@@ -9113,6 +9540,43 @@ mod tests {
     }
 
     #[test]
+    fn a_mob_tells_its_target_once_that_it_targets_it_and_when_it_stops() {
+        const STEP_MS: u64 = 33;
+        const FIGHT_TICKS: u64 = 40;
+        let x = CELL_M / 2.0;
+        let mut world = world_with_spawns(vec![test_spawn(x)]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut world, 1, x + 5.0);
+        let mob = crate::mobs::mob_entity(0);
+        let message = |creature| TargetMsg {
+            header: nw_messages::FacetHeader::of(nw_messages::facet::component::AI_TARGETABLE, 1),
+            creature: facet_entity(creature),
+        };
+        let picked = ServerMessage::SelectedAsTarget(SelectedAsTargetMsg(message(mob)));
+        let dropped = ServerMessage::UnselectedAsTarget(UnselectedAsTargetMsg(message(mob)));
+        let count = |world: &mut SimWorld, at: u64, wanted: &ServerMessage| {
+            let wanted = wanted.envelope().expect("envelope");
+            tick(world, at)
+                .messages
+                .iter()
+                .flat_map(|sent| &sent.envelopes)
+                .filter(|envelope| **envelope == wanted)
+                .count()
+        };
+        let told: usize = (0..FIGHT_TICKS)
+            .map(|step| count(&mut world, NOW + STEP_MS * step, &picked))
+            .sum();
+        assert_eq!(world.mobs.target(mob), Some(1), "it fights the player");
+        assert_eq!(told, 1, "told once");
+        let after = NOW + STEP_MS * FIGHT_TICKS;
+        world.mobs.died(mob, after);
+        let told: usize = (0..3)
+            .map(|step| count(&mut world, after + STEP_MS * step, &dropped))
+            .sum();
+        assert_eq!(told, 1, "a dead mob targets no one");
+    }
+
+    #[test]
     fn an_open_world_mob_sends_no_look_target() {
         const TICKS: u64 = 10;
         let x = CELL_M / 2.0;
@@ -9966,6 +10430,16 @@ mod tests {
             lives(&mut world, respawn_at + 33),
             vec![(Some(attack::amount_of(max)), 0)],
             "alive again at full health"
+        );
+        let entity = world.player_by_number(1).expect("player");
+        assert_eq!(
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .deaths_sent,
+            1,
+            "the next death opens the respawn screen with another value"
         );
     }
 
@@ -12146,6 +12620,53 @@ mod tests {
     }
 
     #[test]
+    fn a_login_without_a_tutorial_starts_the_main_story_once() {
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        let beach = StartBeach::Windsward;
+        let running = |done: &[&str], login: bool| -> Vec<String> {
+            let quest = ObjectiveRow {
+                id: beach.objective().to_owned(),
+                root: "ww_root".to_owned(),
+                ..ObjectiveRow::default()
+            };
+            let task = TaskRow {
+                task_id: "ww_root".to_owned(),
+                kind: "TaskHaveItems".to_owned(),
+                item_name: Some("NeverHeld".to_owned()),
+                target_qty: Some(1),
+                ..TaskRow::default()
+            };
+            let mut open = SimWorld::new(
+                settings(MANY, MAX_PLAYERS),
+                WorldIds::random(0).expect("ids"),
+                Arc::new(NoGround),
+                slot("sim-a"),
+                test_combat(),
+                Arc::new(PlayerContent {
+                    quests: QuestBook::build([quest], TaskBook::new(vec![task])),
+                    ..PlayerContent::default()
+                }),
+            );
+            open.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+            let mut admit = admit_at(1, CELL_M / 2.0, login);
+            admit.position = Point::from(beach.start());
+            admit.quests.done = done.iter().map(|&id| id.to_owned()).collect();
+            open.admit(&admit, NOW, SERVER_TIME).expect("admit");
+            open.quests_of_player(1)
+                .iter()
+                .map(|quest| quest.def.id.clone())
+                .collect()
+        };
+        assert_eq!(running(&[], true), [beach.objective()]);
+        let none: [&str; 0] = [];
+        assert_eq!(running(&["06_getoffbeach"], true), none, "done before");
+        assert_eq!(running(&["12_getoffbeach"], true), none, "the other beach");
+        assert_eq!(running(&["06_raisealarm"], true), none, "past the beach");
+        assert_eq!(running(&[], false), none, "a reconnect is not a login");
+    }
+
+    #[test]
     fn a_client_message_after_the_card_ends_the_hold() {
         let mut world = world_with_spawns(Vec::new());
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
@@ -12404,6 +12925,7 @@ mod tests {
             (WOLF, WOLF_BIT),
         ]);
         content.store = StoreTable {
+            emotes: Vec::new(),
             mounts: vec![StoreMount {
                 unlock: StoreEntitlement {
                     entitlement: BEAR.to_owned(),
@@ -15007,13 +15529,12 @@ mod tests {
             .into_iter()
             .find(SlotUpdate::is_local_player)
             .expect("own group");
-        let expected = Gear::starter(
-            &gear::tests::kits(),
-            admit.character,
-            Some(gear::tests::BACKSTORY),
-        )
-        .expect("gear")
-        .states();
+        // No tutorial before this level: the class's gear is worn too (local change).
+        let kits = gear::tests::kits();
+        let expected = Gear::starter(&kits, admit.character, Some(gear::tests::BACKSTORY))
+            .expect("gear")
+            .with_class_gear(kits.bag(gear::tests::BACKSTORY))
+            .states();
         let paperdoll = own
             .members
             .iter()
@@ -19573,6 +20094,41 @@ mod tests {
         assert!(tick(&mut world, NOW + 1).handoffs.is_empty());
         let near = world_with_one_near_the_border();
         assert!(near.is_empty());
+    }
+
+    /// Player report 2026-12-24: harvests that ended 28 to 144 ms after their start. An input
+    /// holds more than one new record: the newest asks for the gather, the ones before it not,
+    /// and one that leaves the field out asks as the newer one next to it.
+    #[test]
+    fn each_record_of_an_input_asks_for_its_own_interaction() {
+        use nw_messages::client_input::Bit8;
+        let record = |counter: u16, own: Option<Bit8>| InputRecord {
+            u16_after_mask: counter,
+            bit_8: own,
+            ..InputRecord::default()
+        };
+        let gather = Bit8::gather([0; nw_messages::RAW_ID_LEN], 1, 2, 3).expect("a gather");
+        let input = ClientInputMsg {
+            records: vec![
+                record(4, Some(gather)),
+                record(3, None),
+                record(2, Some(Bit8::Empty)),
+                record(1, None),
+            ],
+            ..ClientInputMsg::default()
+        };
+        let asked = input.interaction().map(|request| request.kind);
+        let asks: Vec<Option<u8>> = input
+            .filled_records()
+            .iter()
+            .map(|record| record_asks(record, asked))
+            .collect();
+        assert_eq!(asks, [Some(GATHER_KIND), Some(GATHER_KIND), None, None]);
+        assert_eq!(
+            record_asks(&record(5, None), Some(GATHER_KIND)),
+            Some(GATHER_KIND),
+            "a record that says nothing does not end the interaction"
+        );
     }
 
     #[test]

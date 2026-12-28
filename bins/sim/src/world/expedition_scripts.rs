@@ -211,6 +211,9 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
         kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[],
         event_tasks: &[
+            // The first two are Inferred from the tasks' names (explore, the sealed gate).
+            started(0, "dg_enc_windsward_00_entrance_00"),
+            used(1, "interactobject_gate_ancient_low_seal"),
             used(3, "interactobject_azothscipt_prototype_02"),
             started(5, "dg_enc_windsward_00_vestibule"),
             succeeded(6, "dg_enc_windsward_00_vestibule"),
@@ -959,6 +962,41 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     },
 ];
 
+/// An encounter that waits until a player uses an object of its level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UseStart {
+    /// The expedition.
+    pub(super) game_mode: &'static str,
+    /// The file name of the encounter's slice.
+    pub(super) encounter: &'static str,
+    /// The file name of the object's slice.
+    pub(super) object: &'static str,
+}
+
+/// Encounter `encounter` of `game_mode` starts when a player used an object of slice `object`.
+const fn starts_with_use(
+    game_mode: &'static str,
+    encounter: &'static str,
+    object: &'static str,
+) -> UseStart {
+    UseStart {
+        game_mode,
+        encounter,
+        object,
+    }
+}
+
+/// The encounters that wait for a player's use of an object. Observed: the task before Amrine's
+/// foreman (`@dungeon_amrine_task_hallowed_candle`) ends as his encounter starts (the
+/// `event_tasks` tie of done count 9), and the candle is used at the spectral shrine in his room.
+/// Bug before: he stood there as the player came in (live 2026-12-25 02:50 UTC).
+/// `make-gate-rules.py` reads this list: the object starts usable.
+pub(super) const USE_STARTS: [UseStart; 1] = [starts_with_use(
+    "DungeonAmrine",
+    "dg_enc_windsward_00_chamber",
+    "interactobject_spectralshrine",
+)];
+
 /// The script values of game mode `game_mode` (any case); `None` for a game mode that is no
 /// expedition of the table.
 pub(super) fn expedition_script(game_mode: &str) -> Option<&'static ExpeditionScript> {
@@ -1055,8 +1093,9 @@ mod tests {
         );
     }
 
-    /// Every event tie waits before the run's end, the ties of a script in rising order; 118
-    /// ties in the twelve expeditions: batch E2's 115 of 113 steps and F2's three stage ties
+    /// Every event tie waits before the run's end, the ties of a script in rising order; 120
+    /// ties in the twelve expeditions: batch E2's 115 of 113 steps, F2's three stage ties and
+    /// Amrine's two inferred ones (its entrance and its sealed gate)
     /// (Amrine's vestibule starts at 5 and succeeds at 6, retail runs 2, 29 and 38).
     #[test]
     fn the_event_tasks_end_before_the_run_does() {
@@ -1082,10 +1121,10 @@ mod tests {
             .iter()
             .map(|script| script.event_tasks.len())
             .sum();
-        assert_eq!(ties, 118);
+        assert_eq!(ties, 120);
         let amrine = expedition_script("DungeonAmrine").expect("Amrine");
         assert_eq!(
-            amrine.event_tasks[1..3],
+            amrine.event_tasks[3..5],
             [
                 started(5, "dg_enc_windsward_00_vestibule"),
                 succeeded(6, "dg_enc_windsward_00_vestibule"),

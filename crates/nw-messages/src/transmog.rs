@@ -29,8 +29,14 @@ pub const TRANSMOG_STATION_SCREEN_OPEN_TYPE_INDEX: u64 = 6463;
 pub const ARMOR_DYEING_OPEN_TYPE_INDEX: u64 = 6486;
 /// Type index of `CraftingComponentServerFacet_InitiatePaperdollDye`.
 pub const PAPERDOLL_DYE_TYPE_INDEX: u64 = 2224;
+/// Type index of `CraftingComponentServerFacet_InitiateInventoryItemDye` (`typeindex.json`: its
+/// type id `540ce12e-5cfc-48ae-b578-b86b349c743f`).
+pub const INVENTORY_ITEM_DYE_TYPE_INDEX: u64 = 2994;
 /// Type index of `TransmogComponentClientFacet_OnEnableSkinSuccess`.
 pub const ENABLE_SKIN_SUCCESS_TYPE_INDEX: u64 = 5985;
+/// Type index of `TransmogComponentClientFacet_OnEnableSkinError` (`typeindex.json`: its type id
+/// `9f5c78b5-8c5b-4faf-904c-cdfbc585d818`).
+pub const ENABLE_SKIN_ERROR_TYPE_INDEX: u64 = 5694;
 /// Type index of `TransmogComponentClientFacet_OnSkinDye`.
 pub const SKIN_DYE_TYPE_INDEX: u64 = 6147;
 /// Type index of `TransmogComponentClientFacet_OnUnlockTransmogSkin`.
@@ -48,6 +54,22 @@ pub const TRANSMOG_CHILD: u64 = 0x5aee_4c33_3d33_cbea;
 /// Most entries of a dye request (one per paperdoll slot of the dye screen; retail 6).
 const MAX_DYE_ENTRIES: u8 = 32;
 const DYE_FIELD: &str = "paperdoll dye";
+const SKIN_ERROR_FIELD: &str = "skin error";
+
+/// The bag slots of a dye request: a count byte, then each slot.
+fn read_bag_slots(reader: &mut Reader<'_>) -> Result<Vec<u32>, MessageError> {
+    let slots = reader.u8()?;
+    (0..slots).map(|_| reader.u32()).collect()
+}
+
+/// Writes what [`read_bag_slots`] reads.
+fn write_bag_slots(writer: &mut Writer, bag_slots: &[u32]) -> Result<(), MessageError> {
+    writer.u8_count(bag_slots.len())?;
+    for bag_slot in bag_slots {
+        writer.u32(*bag_slot);
+    }
+    Ok(())
+}
 
 /// The transmog header of the player of entity number `player`.
 pub fn transmog_header(player: u64) -> FacetHeader {
@@ -61,8 +83,29 @@ pub struct DyeEntry {
     pub slot: u32,
     /// The `DyeColorData` index of each channel (R, G, B, A); 0 is no dye.
     pub dye: [u8; DYE_BYTES],
-    /// The skin the slot's item shows, when it shows one.
+    /// The skin to dye; `None` dyes the item itself. The client writes a flag and a number for
+    /// every entry, the number also when the flag is off (its writer `142df15f0`; the sixth entry
+    /// of the retail body). Before 2026-12-27 this read the number of a set flag alone, so a
+    /// request with a slot before the last that dyes the item itself did not read at all.
     pub skin: Option<u32>,
+}
+
+impl DyeEntry {
+    /// The bytes of a dye with its skin: four colors, the flag, the number.
+    fn read_look(reader: &mut Reader<'_>) -> Result<([u8; DYE_BYTES], Option<u32>), MessageError> {
+        let dye = reader.array()?;
+        let of_skin = reader.boolean()?;
+        let skin = reader.u32()?;
+        Ok((dye, of_skin.then_some(skin)))
+    }
+
+    /// Writes what [`Self::read_look`] reads.
+    fn write_look(writer: &mut Writer, dye: [u8; DYE_BYTES], skin: Option<u32>) {
+        writer
+            .bytes(&dye)
+            .boolean(skin.is_some())
+            .u32(skin.unwrap_or_default());
+    }
 }
 
 /// A transmog or dye call of the client.
@@ -127,8 +170,19 @@ pub enum TransmogClientMsg {
         header: FacetHeader,
         /// One entry per slot of the dye screen.
         entries: Vec<DyeEntry>,
-        /// A number of unknown meaning (0 in every retail body).
-        extra: u32,
+        /// The bag slots of the dye items the request uses.
+        bag_slots: Vec<u32>,
+    },
+    /// 2994: dye one item of the bag (`ItemDyeingPopup`: the item's menu, "Dye item").
+    InventoryItemDye {
+        /// The header (the crafting component).
+        header: FacetHeader,
+        /// The bag slot of the item.
+        slot: u32,
+        /// The `DyeColorData` index of each channel; 0 is no dye.
+        dye: [u8; DYE_BYTES],
+        /// The skin to dye; `None` dyes the item itself.
+        skin: Option<u32>,
         /// The bag slots of the dye items the request uses.
         bag_slots: Vec<u32>,
     },
@@ -199,25 +253,25 @@ impl TransmogClientMsg {
                 let entries = (0..count)
                     .map(|_| {
                         let slot = reader.u32()?;
-                        let dye = reader.array()?;
-                        let skin = if reader.boolean()? {
-                            Some(reader.u32()?)
-                        } else {
-                            None
-                        };
+                        let (dye, skin) = DyeEntry::read_look(reader)?;
                         Ok(DyeEntry { slot, dye, skin })
                     })
-                    .collect::<Result<_, MessageError>>()?;
-                let extra = reader.u32()?;
-                let slots = reader.u8()?;
-                let bag_slots = (0..slots)
-                    .map(|_| reader.u32())
                     .collect::<Result<_, MessageError>>()?;
                 Ok(Self::PaperdollDye {
                     header,
                     entries,
-                    extra,
-                    bag_slots,
+                    bag_slots: read_bag_slots(reader)?,
+                })
+            }),
+            INVENTORY_ITEM_DYE_TYPE_INDEX => read(|header, reader| {
+                let slot = reader.u32()?;
+                let (dye, skin) = DyeEntry::read_look(reader)?;
+                Ok(Self::InventoryItemDye {
+                    header,
+                    slot,
+                    dye,
+                    skin,
+                    bag_slots: read_bag_slots(reader)?,
                 })
             }),
             _ => return None,
@@ -235,6 +289,7 @@ impl TransmogClientMsg {
             Self::TransmogStationScreenOpen { .. } => TRANSMOG_STATION_SCREEN_OPEN_TYPE_INDEX,
             Self::ArmorDyeingOpen { .. } => ARMOR_DYEING_OPEN_TYPE_INDEX,
             Self::PaperdollDye { .. } => PAPERDOLL_DYE_TYPE_INDEX,
+            Self::InventoryItemDye { .. } => INVENTORY_ITEM_DYE_TYPE_INDEX,
         }
     }
 
@@ -272,7 +327,6 @@ impl TransmogClientMsg {
             Self::PaperdollDye {
                 header,
                 entries,
-                extra,
                 bag_slots,
             } => {
                 if entries.len() > usize::from(MAX_DYE_ENTRIES) {
@@ -284,19 +338,56 @@ impl TransmogClientMsg {
                 header.write(&mut writer);
                 writer.u8_count(entries.len())?;
                 for entry in entries {
-                    writer.u32(entry.slot).bytes(&entry.dye);
-                    match entry.skin {
-                        Some(skin) => writer.boolean(true).u32(skin),
-                        None => writer.boolean(false),
-                    };
+                    writer.u32(entry.slot);
+                    DyeEntry::write_look(&mut writer, entry.dye, entry.skin);
                 }
-                writer.u32(*extra).u8_count(bag_slots.len())?;
-                for bag_slot in bag_slots {
-                    writer.u32(*bag_slot);
-                }
+                write_bag_slots(&mut writer, bag_slots)?;
+            }
+            Self::InventoryItemDye {
+                header,
+                slot,
+                dye,
+                skin,
+                bag_slots,
+            } => {
+                header.write(&mut writer);
+                writer.u32(*slot);
+                DyeEntry::write_look(&mut writer, *dye, *skin);
+                write_bag_slots(&mut writer, bag_slots)?;
             }
         }
         Ok(writer.finish())
+    }
+}
+
+/// Why a skin did not go on: the client's `eTransmogError` numbers (its checks before the request,
+/// `14411d980` and `1441166b0`, name 4, 5, 7 and 8; the others follow the order of its table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SkinError {
+    /// "Inventory Service not ready".
+    NotReady = 0,
+    /// "Invalid Request".
+    InvalidRequest = 3,
+    /// "Skin is not unlocked".
+    NotUnlocked = 4,
+    /// "Slot is empty".
+    NoItem = 5,
+    /// "Cannot equip skin to mismatched types".
+    WrongKind = 7,
+}
+
+impl SkinError {
+    /// The error of number `number`.
+    pub const fn of(number: u32) -> Option<Self> {
+        Some(match number {
+            0 => Self::NotReady,
+            3 => Self::InvalidRequest,
+            4 => Self::NotUnlocked,
+            5 => Self::NoItem,
+            7 => Self::WrongKind,
+            _ => return None,
+        })
     }
 }
 
@@ -311,6 +402,16 @@ pub enum TransmogServerMsg {
         skin: u32,
         /// The paperdoll slot.
         slot: u32,
+    },
+    /// 5694: skin `skin` did not go on. The client waits for this or the 5985: without either its
+    /// skin screen shows the waiting circle for good.
+    EnableSkinError {
+        /// The header (the transmog component).
+        header: FacetHeader,
+        /// The skin of the request.
+        skin: u32,
+        /// Why.
+        error: SkinError,
     },
     /// 6147: skin `skin` was dyed.
     SkinDye {
@@ -335,7 +436,10 @@ impl TransmogServerMsg {
     pub const fn is_type(type_index: u64) -> bool {
         matches!(
             type_index,
-            ENABLE_SKIN_SUCCESS_TYPE_INDEX | SKIN_DYE_TYPE_INDEX | UNLOCK_TRANSMOG_SKIN_TYPE_INDEX
+            ENABLE_SKIN_SUCCESS_TYPE_INDEX
+                | ENABLE_SKIN_ERROR_TYPE_INDEX
+                | SKIN_DYE_TYPE_INDEX
+                | UNLOCK_TRANSMOG_SKIN_TYPE_INDEX
         )
     }
 
@@ -343,6 +447,7 @@ impl TransmogServerMsg {
     pub const fn type_index(&self) -> u64 {
         match self {
             Self::EnableSkinSuccess { .. } => ENABLE_SKIN_SUCCESS_TYPE_INDEX,
+            Self::EnableSkinError { .. } => ENABLE_SKIN_ERROR_TYPE_INDEX,
             Self::SkinDye { .. } => SKIN_DYE_TYPE_INDEX,
             Self::UnlockTransmogSkin { .. } => UNLOCK_TRANSMOG_SKIN_TYPE_INDEX,
         }
@@ -362,6 +467,17 @@ impl TransmogServerMsg {
                 header,
                 skin: reader.u32()?,
                 slot: reader.u32()?,
+            },
+            ENABLE_SKIN_ERROR_TYPE_INDEX => Self::EnableSkinError {
+                header,
+                skin: reader.u32()?,
+                error: {
+                    let number = reader.u32()?;
+                    SkinError::of(number).ok_or(MessageError::BadTag {
+                        field: SKIN_ERROR_FIELD,
+                        tag: u8::try_from(number).unwrap_or(u8::MAX),
+                    })?
+                },
             },
             SKIN_DYE_TYPE_INDEX => Self::SkinDye {
                 header,
@@ -390,6 +506,14 @@ impl TransmogServerMsg {
             Self::EnableSkinSuccess { header, skin, slot } => {
                 header.write(&mut writer);
                 writer.u32(*skin).u32(*slot);
+            }
+            Self::EnableSkinError {
+                header,
+                skin,
+                error,
+            } => {
+                header.write(&mut writer);
+                writer.u32(*skin).u32(*error as u32);
             }
             Self::SkinDye { header, skin, ok } => {
                 header.write(&mut writer);
@@ -439,6 +563,22 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_skin_names_the_skin_then_the_reason() {
+        let refused = TransmogServerMsg::EnableSkinError {
+            header: transmog_header(7),
+            skin: SKIN,
+            error: SkinError::WrongKind,
+        };
+        let body = refused.encode();
+        assert!(body.ends_with(&hex("b051852500000007")));
+        assert!(TransmogServerMsg::is_type(refused.type_index()));
+        assert_eq!(
+            TransmogServerMsg::decode(ENABLE_SKIN_ERROR_TYPE_INDEX, &body).expect("reads"),
+            refused
+        );
+    }
+
+    #[test]
     fn the_transmog_target_is_the_solved_component() {
         assert_eq!(
             (PLAYER_FACET ^ TRANSMOG_CHILD).wrapping_add(TRANSMOG),
@@ -483,10 +623,7 @@ mod tests {
     #[test]
     fn the_dye_request_reads_the_retail_body() {
         let TransmogClientMsg::PaperdollDye {
-            entries,
-            extra,
-            bag_slots,
-            ..
+            entries, bag_slots, ..
         } = decode(PAPERDOLL_DYE_TYPE_INDEX, RETAIL_DYE)
         else {
             panic!("a dye");
@@ -508,7 +645,6 @@ mod tests {
                 skin: None,
             }
         );
-        assert_eq!(extra, 0);
         assert_eq!(bag_slots, [0x52, 0x50, 0x3a, 0x51, 0x53]);
     }
 
@@ -540,6 +676,12 @@ mod tests {
             TransmogClientMsg::PaperdollDye {
                 header,
                 entries: vec![
+                    // An entry that dyes the item itself before one that dyes a skin.
+                    DyeEntry {
+                        slot: 0,
+                        dye: [9, 0, 0, 0],
+                        skin: None,
+                    },
                     DyeEntry {
                         slot: 1,
                         dye: [1, 2, 3, 4],
@@ -551,8 +693,14 @@ mod tests {
                         skin: None,
                     },
                 ],
-                extra: 9,
                 bag_slots: vec![0x52, 0x53],
+            },
+            TransmogClientMsg::InventoryItemDye {
+                header,
+                slot: 12,
+                dye: [1, 0, 0, 4],
+                skin: None,
+                bag_slots: vec![3],
             },
         ];
         for call in calls {
@@ -572,7 +720,6 @@ mod tests {
                 };
                 usize::from(MAX_DYE_ENTRIES) + 1
             ],
-            extra: 0,
             bag_slots: Vec::new(),
         };
         assert!(matches!(

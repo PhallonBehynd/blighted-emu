@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_Spark"
+base = "PerkCharm_Musket_PowerShot"
+socket_type = "Skill"
+perk_bucket = "ACB_Spark"

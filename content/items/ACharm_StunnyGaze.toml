@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_StunnyGaze"
+base = "PerkCharm_DurCC"
+notes = "@place-of:CompassT2"
+name = "@AC_StunnyGaze"
+description = "@AD_StunnyGaze"
+icon_path = "lyshineui/images/icons/items/consumable/foodcondext3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodcondext3.png"
+weight = 0.0

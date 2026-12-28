@@ -92,6 +92,20 @@ impl RightClick {
     }
 }
 
+/// The least left stick tilt that moves and turns the client's body
+/// (`playeractions_nav.actionlist`, condition `AnyNavInput`:
+/// `IfAnalogInput AnalogInput="LeftAnalog" MinInputMagnitude="0.10"`).
+pub(crate) const NAV_STICK_MIN_TILT: f32 = 0.10;
+
+/// The left stick of `record` when it is tilted enough to move the client's body. A smaller tilt
+/// is a stick at rest: read as a move, it walked the server's body where the noise pointed
+/// while the client's stood still, and the client was pulled after it.
+fn nav_stick(record: &InputRecord) -> Option<[f32; 2]> {
+    record
+        .left_stick()
+        .filter(|[right, forward]| right.hypot(*forward) >= NAV_STICK_MIN_TILT)
+}
+
 /// The movement input of `record` with its view `seen`; `None` without view angles (no view
 /// known yet: the record moves nothing). A game pad's stick runs the
 /// body where it points ([`Intent::toward_stick`]) unless `stick_strafes`: then the stick
@@ -113,7 +127,7 @@ pub fn track_input(
         walk: record.walk_held(),
         ..Intent::of_keys(keys.forward, keys.back, keys.left, keys.right)
     }
-    .with_stick(record.left_stick());
+    .with_stick(nav_stick(record));
     let (intent, yaw) = if stick_strafes {
         (intent, look.yaw)
     } else {
@@ -387,6 +401,33 @@ mod tests {
         let [right, forward] = intent.stick.expect("a tilted stick");
         assert!(right.abs() < CLOSE && forward > 0.99, "{intent:?}");
         assert_eq!((intent.forward, intent.right), (1, 0));
+    }
+
+    #[test]
+    fn a_barely_tilted_stick_moves_and_turns_nothing() {
+        const CAMERA_YAW: f32 = 0.5;
+        let seen = RecordView {
+            frame_s: None,
+            view: Some(LookDir {
+                yaw: CAMERA_YAW,
+                pitch: 0.0,
+            }),
+            camera: None,
+        };
+        let read = |axes| {
+            track_input(&stick_record(axes), seen, false, RightClick::Blocks)
+                .expect("a view")
+                .character
+        };
+        for noise in [[0.0, -0.008], [0.05, 0.05], [-0.09, 0.0]] {
+            let input = read(noise);
+            assert!(!input.intent.moves(), "{noise:?}: {input:?}");
+            assert!(
+                (input.yaw - CAMERA_YAW).abs() < CLOSE,
+                "{noise:?}: {input:?}"
+            );
+        }
+        assert!(read([0.0, 0.2]).intent.moves(), "a small push walks");
     }
 
     #[test]

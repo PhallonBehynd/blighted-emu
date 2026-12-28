@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `BlightedLauncher`: the player launcher window.
+//! `PhallonWorldLauncher`: the player launcher window.
 
 // A window program on Windows: no console window opens beside the launcher.
 #![windows_subsystem = "windows"]
@@ -7,16 +7,18 @@
 use std::fmt::Display;
 use std::process::ExitCode;
 
+use launcher::built_in;
 use launcher::commands::{self, AppState};
 use launcher::install_crypto_provider;
 use launcher::news::{NewsCache, NewsState};
+use launcher::patch_client::todays_patched_path;
 use launcher::session::Session;
 use launcher::settings::{Settings, default_settings_path};
 use launcher::steam;
 use launcher::updates::{self, UpdateState};
 
 /// Title of the error box. The window title is in `tauri.conf.json`.
-const APP_NAME: &str = "Blighted New World launcher";
+const APP_NAME: &str = "PhallonWorld launcher";
 
 fn main() -> ExitCode {
     install_crypto_provider();
@@ -35,8 +37,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    built_in::add_server(&mut settings, built_in::SERVER, built_in::NAME);
     let lookup = |name: &str| std::env::var(name).ok();
     settings.options.fill_from_env(lookup);
+    settings.options.game_exe =
+        steam::settled_game_exe(&todays_patched_path(&settings.options.game_exe));
     let found = steam::scan(lookup);
     settings.options.fill_from_scan(&found);
     let session = Session::new(path, settings, found);
@@ -51,6 +56,9 @@ fn main() -> ExitCode {
             commands::rename_server,
             commands::remove_server,
             commands::log_in,
+            commands::recover,
+            commands::new_recovery_code,
+            commands::recovery_code_saved,
             commands::discord_log_in,
             commands::discord_code,
             commands::authenticator_status,

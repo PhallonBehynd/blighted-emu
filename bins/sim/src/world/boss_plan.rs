@@ -73,6 +73,7 @@ impl SimWorld {
                     )
                 } else if run.running_top(index).is_none()
                     && !self.schedule_allows(encounter.schedule.as_ref(), now_ms)
+                    && self.open_world_boss(run.script(), now_ms) != Some(Some(index))
                 {
                     StepPlan::Stop(
                         Outcome::Broken,

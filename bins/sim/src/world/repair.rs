@@ -177,7 +177,7 @@ impl SimWorld {
         if let Some(mut player) = self.world.get_mut::<Player>(entity)
             && let Some(gear) = player.gear.as_mut()
         {
-            gear.wear_at_death(&content.item_rolls, pvp);
+            gear.wear_at_death(&content.item_rolls, &content.perk_effects, pvp);
         }
     }
 
@@ -213,10 +213,11 @@ impl SimWorld {
         if !self.content.gameplay.durability_loss() {
             return;
         }
+        let content = Arc::clone(&self.content);
         if let Some(mut player) = self.world.get_mut::<Player>(entity)
             && let Some(gear) = player.gear.as_mut()
         {
-            gear.wear_slot(slot_id, amount);
+            gear.wear_slot(slot_id, amount, &content.perk_effects);
         }
     }
 }

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_NaturesBlessing"
+base = "PerkCharm_DmgLightning"
+notes = "@place-of:DispellingKitT4"
+name = "@AC_NaturesBlessing"
+description = "@AD_NaturesBlessing"
+icon_path = "lyshineui/images/icons/items/resource/focbonust3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/focbonust3.png"
+weight = 0.0

@@ -599,11 +599,22 @@ impl Launches {
             .any(|(id, started)| started == level && !live(id))
     }
 
+    /// Whether a sim for `level` can still start: it is not held back after a failed start and
+    /// there is a place in the total limit. Another level's start may go first
+    /// ([`MAX_STARTING_SIMS`]).
+    pub fn has_place(&self, settings: &LaunchSettings, level: &str, now: Instant) -> bool {
+        u32::try_from(self.started.len()).unwrap_or(u32::MAX) < settings.max_sims
+            && self
+                .held_back
+                .get(level)
+                .is_none_or(|(retry_at, _)| now >= *retry_at)
+    }
+
     /// The sims to start: for each wanted level, as many as it lacks of its spare count, within
     /// the total limit and [`MAX_STARTING_SIMS`] at a time; a level with no ready sim goes
-    /// first, then the one asked for last. `free` gives the number of a level's free instance
-    /// sims, and `live` whether a sim beats: a started sim that does not beat yet counts as
-    /// free.
+    /// first, then the one asked for last (a level somebody waits for is asked for at each call),
+    /// then one that has no sim at all. `free` gives the number of a level's free instance sims,
+    /// and `live` whether a sim beats: a started sim that does not beat yet counts as free.
     pub fn to_start(
         &mut self,
         settings: &LaunchSettings,
@@ -618,7 +629,10 @@ impl Launches {
             .iter()
             .map(|(level, asked)| (level.clone(), *asked))
             .collect();
-        levels.sort_by_key(|(level, asked)| (free(level) > 0, std::cmp::Reverse(*asked)));
+        levels.sort_by_key(|(level, asked)| {
+            let has_sim = self.started.values().any(|started| started == level);
+            (free(level) > 0, std::cmp::Reverse(*asked), has_sim)
+        });
         for (level, _) in levels {
             if self
                 .started
@@ -1404,6 +1418,84 @@ mod tests {
 
     /// The forget time of the launch tests.
     const FORGET_AFTER: Duration = Duration::from_secs(600);
+
+    /// Local add-on: a second group that asked while another level's sim started was refused as if
+    /// the entrance were busy; it waits as long as a place is left.
+    #[test]
+    fn a_second_level_has_a_place_while_another_starts_until_the_limit() {
+        const OTHER: &str = "nw_dungeon_everfall_00";
+        let mut launches = Launches::default();
+        let settings = LaunchSettings {
+            spare_per_level: 1,
+            max_sims: 2,
+            ..launch_settings()
+        };
+        let now = Instant::now();
+        launches.wanted(LEVEL, now);
+        launches.wanted(OTHER, now);
+        let first = launches.to_start(&settings, |_| 0, |_| false, now);
+        assert_eq!(first.len(), 1, "one start at a time");
+        let waits = if first[0].level == LEVEL {
+            OTHER
+        } else {
+            LEVEL
+        };
+        assert!(!launches.starting(waits, |_| false));
+        assert!(launches.has_place(&settings, waits, now));
+        // The first level's sim beats and its group is in it: the spare of that level does not go
+        // before the level that has no sim at all.
+        let second = launches.to_start(&settings, |_| 0, |id| *id == first[0].id, now);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].level, waits);
+        assert!(!launches.has_place(&settings, "nw_dungeon_reekwater_00", now));
+        // A level whose sim cannot start is held back, so nobody waits for it.
+        launches.exited(&second[0].id, false, now);
+        assert!(!launches.has_place(&settings, waits, now));
+        assert!(launches.has_place(&settings, LEVEL, now) || waits == LEVEL);
+    }
+
+    /// Local finding, lab 2026-12-23: four groups ask for four levels at once. Each gets its sim in
+    /// one of the first four starts; the spares of the groups that have theirs come after.
+    #[test]
+    fn groups_that_wait_get_their_sims_before_any_spare() {
+        const LEVELS: [&str; 4] = [
+            "nw_dungeon_greatcleave_01",
+            "nw_dungeon_restlessshores_01",
+            "nw_dungeon_shattermtn_00",
+            "nw_dungeon_windsward_00",
+        ];
+        const START_S: u64 = 3;
+        let settings = LaunchSettings {
+            spare_per_level: 1,
+            max_sims: 8,
+            ..launch_settings()
+        };
+        for last in 0..LEVELS.len() {
+            let mut launches = Launches::default();
+            let mut now = Instant::now();
+            // The level asked for last changes with the round.
+            for (order, level) in LEVELS.iter().cycle().skip(last + 1).take(4).enumerate() {
+                launches.wanted(level, now + Duration::from_millis(order as u64));
+            }
+            let mut waiting = LEVELS.to_vec();
+            for start in 0..LEVELS.len() {
+                now += Duration::from_secs(START_S);
+                for level in &waiting {
+                    launches.wanted(level, now);
+                }
+                // The sims started before beat and their groups are in them: none is free.
+                let started = launches.to_start(&settings, |_| 0, |_| true, now);
+                let level = started.first().map(|launch| launch.level.clone());
+                let level = level.expect("a start");
+                assert!(
+                    waiting.contains(&level.as_str()),
+                    "start {start}: {level} is a spare, {waiting:?} wait"
+                );
+                waiting.retain(|waits| *waits != level);
+            }
+            assert!(waiting.is_empty());
+        }
+    }
 
     #[test]
     fn wanted_levels_get_their_spare_sims_within_the_limit_and_lose_the_rest() {

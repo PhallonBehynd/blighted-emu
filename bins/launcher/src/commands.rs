@@ -111,11 +111,11 @@ fn run_job(app: &AppHandle, job: Option<Job>) {
     let app = app.clone();
     std::thread::spawn(move || {
         let event = run_guarded(job);
-        let (child, api) = {
+        let (child, api, check) = {
             let state = app.state::<AppState>();
             let mut session = lock(&state.session);
             let child = session.apply(event);
-            (child, session.api().cloned())
+            (child, session.api().cloned(), session.recovery_job())
         };
         if let Some(api) = api {
             start_news(&app, api);
@@ -123,7 +123,12 @@ fn run_job(app: &AppHandle, job: Option<Job>) {
         if let Some(child) = child {
             watch_game(&app, child);
         }
-        send_view(&app);
+        // The quiet check of the account's recovery code, after a login or a start.
+        if let Some(check) = check {
+            run_job(&app, Some(check));
+        } else {
+            send_view(&app);
+        }
     });
 }
 
@@ -185,6 +190,27 @@ pub fn log_in(
 ) {
     let job = lock(&state.session).log_in(username, password, &code, register);
     run_job(&app, job);
+}
+
+/// Sets a new password with a recovery code and logs in.
+#[tauri::command]
+pub fn recover(app: AppHandle, state: State<'_, AppState>, code: String, password: String) {
+    let job = lock(&state.session).recover(&code, password);
+    run_job(&app, job);
+}
+
+/// Makes a new recovery code for the logged-in account.
+#[tauri::command]
+pub fn new_recovery_code(app: AppHandle, state: State<'_, AppState>) {
+    let job = lock(&state.session).new_recovery_code();
+    run_job(&app, job);
+}
+
+/// The player saved the shown recovery code.
+#[tauri::command]
+pub fn recovery_code_saved(app: AppHandle, state: State<'_, AppState>) {
+    lock(&state.session).recovery_code_saved();
+    send_view(&app);
 }
 
 /// Ends a Discord login that waits for the authenticator code.

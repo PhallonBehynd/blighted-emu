@@ -17,8 +17,9 @@ use nw_protocol::launcher_api::{
     AuthMode, DISCORD_CODE_PATH, DISCORD_POLL_PATH, DISCORD_START_PATH, DiscordCode, DiscordPoll,
     DiscordPollReply, DiscordStart, INFO_PATH, LOGIN_PATH, LOGOUT_PATH, LauncherInfo,
     LauncherSession, NEWS_SOURCE_PATH, NewsSource, PLAY_PATH, PasswordCredentials, PlayReply,
-    REGISTER_PATH, RecoveryCodes, TOTP_BEGIN_PATH, TOTP_CONFIRM_PATH, TOTP_OFF_PATH, TOTP_PATH,
-    TotpCode, TotpSetup, TotpStatus,
+    RECOVERY_NEW_PATH, RECOVERY_PATH, RECOVERY_USE_PATH, REGISTER_PATH, RecoveredLogin,
+    RecoveryCode, RecoveryCodes, RecoveryState, RecoveryUse, TOTP_BEGIN_PATH, TOTP_CONFIRM_PATH,
+    TOTP_OFF_PATH, TOTP_PATH, TotpCode, TotpSetup, TotpStatus,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -34,7 +35,8 @@ use crate::store::{
     AccountStore, DiscordAttempt, DiscordStateStore, GameSessionStore, RateLimiter,
 };
 use crate::totp::{
-    matching_step, new_recovery_codes, new_secret, normal_recovery_code, otpauth_uri, secret_text,
+    matching_step, new_recovery_code, new_recovery_codes, new_secret, normal_recovery_code,
+    otpauth_uri, secret_text,
 };
 use nw_common::time::unix_seconds;
 
@@ -49,6 +51,8 @@ const BEARER_PREFIX: &str = "Bearer ";
 const LOGIN_IP_LIMIT_PREFIX: &str = "login-ip:";
 const LOGIN_USER_LIMIT_PREFIX: &str = "login-user:";
 const REGISTER_IP_LIMIT_PREFIX: &str = "register-ip:";
+/// Counts the recovery code tries of one address.
+const RECOVERY_IP_LIMIT_PREFIX: &str = "recovery-ip:";
 const DISCORD_START_IP_LIMIT_PREFIX: &str = "discord-start-ip:";
 /// Rate-limit key prefix of the authenticator code tries of one account.
 const TOTP_LIMIT_PREFIX: &str = "totp-account:";
@@ -108,6 +112,9 @@ where
         )
         .route(DISCORD_POLL_PATH, post(discord_poll::<A, G, R, D, X>))
         .route(DISCORD_CODE_PATH, post(discord_code::<A, G, R, D, X>))
+        .route(RECOVERY_PATH, get(recovery_state::<A, G, R, D, X>))
+        .route(RECOVERY_NEW_PATH, post(recovery_new::<A, G, R, D, X>))
+        .route(RECOVERY_USE_PATH, post(recovery_use::<A, G, R, D, X>))
         .route(TOTP_PATH, get(totp_status::<A, G, R, D, X>))
         .route(TOTP_BEGIN_PATH, post(totp_begin::<A, G, R, D, X>))
         .route(TOTP_CONFIRM_PATH, post(totp_confirm::<A, G, R, D, X>))
@@ -351,6 +358,11 @@ where
     )
     .await?;
     let credentials: PasswordCredentials = parse_json(&body)?;
+    if state.config.auth.invite_code.is_some()
+        && credentials.invite_code != state.config.auth.invite_code
+    {
+        return Err(ApiError::RegistrationClosed);
+    }
     let username = normalize_username(&credentials.username)?;
     check_password(&credentials.password)?;
     let hash = state
@@ -751,6 +763,141 @@ async fn totp_account<A: AccountStore, G, R, D, X>(
     .await
 }
 
+/// A new recovery code and its look-up key.
+fn recovery_code(keys: &ContactKeys) -> Result<(String, Vec<u8>), ApiError> {
+    let code = new_recovery_code().map_err(|_| ApiError::Unavailable)?;
+    let normal = normal_recovery_code(&code).ok_or(ApiError::Unavailable)?;
+    let key = keys.lookup(ContactField::PasswordRecovery, &normal);
+    Ok((code, key))
+}
+
+/// `GET /launcher/recovery`: the account's username and whether it has a recovery code.
+async fn recovery_state<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<RecoveryState>, ApiError>
+where
+    A: AccountStore,
+{
+    require_mode(&state, AuthMode::Password)?;
+    let account = session_account(
+        &state.accounts,
+        &state.config,
+        &state.contact_keys,
+        &headers,
+        peer.ip(),
+    )
+    .await?;
+    let (username, has_code) = state
+        .accounts
+        .recovery_state(account.id)
+        .await?
+        .ok_or(ApiError::WrongMode)?;
+    Ok(Json(RecoveryState { username, has_code }))
+}
+
+/// `POST /launcher/recovery/new`: a new recovery code for the session's account. A logged-in
+/// player who forgot the password makes one here and then sets a new password with it.
+async fn recovery_new<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<RecoveryCode>, ApiError>
+where
+    A: AccountStore,
+{
+    require_mode(&state, AuthMode::Password)?;
+    let account = session_account(
+        &state.accounts,
+        &state.config,
+        &state.contact_keys,
+        &headers,
+        peer.ip(),
+    )
+    .await?;
+    let (code, key) = recovery_code(&state.contact_keys)?;
+    state.accounts.set_recovery_code(account.id, &key).await?;
+    tracing::info!(account = %account.id, "a new password recovery code was made");
+    Ok(Json(RecoveryCode { code }))
+}
+
+/// `POST /launcher/recovery/use`: a recovery code sets a new password. The code alone names the
+/// account (80 random bits), so a player who forgot the username too gets it back. All launcher
+/// sessions of the account end, the code is replaced, and the player is logged in.
+async fn recovery_use<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Result<Json<RecoveredLogin>, ApiError>
+where
+    A: AccountStore,
+    R: RateLimiter,
+{
+    require_mode(&state, AuthMode::Password)?;
+    let request: RecoveryUse = parse_json(&body)?;
+    let limit_key = format!(
+        "{RECOVERY_IP_LIMIT_PREFIX}{}",
+        state.contact_keys.limit_address(peer.ip())
+    );
+    reserve_attempt(&state.limits, &state.config.auth, &limit_key).await?;
+    let normal = normal_recovery_code(&request.code).ok_or(ApiError::RecoveryWrong)?;
+    let old_key = state
+        .contact_keys
+        .lookup(ContactField::PasswordRecovery, &normal);
+    let id = state
+        .accounts
+        .recovery_account(&old_key)
+        .await?
+        .ok_or(ApiError::RecoveryWrong)?;
+    let account = state
+        .accounts
+        .account(id)
+        .await?
+        .ok_or(ApiError::RecoveryWrong)?;
+    admit(&state.accounts, &state.contact_keys, &account, peer.ip()).await?;
+    // A password that is refused must not use up the code or the authenticator code.
+    check_password(&request.new_password)?;
+    if needs_code(&state.accounts, &state.config.auth, account.id).await? {
+        let code = request.totp_code.as_deref().ok_or(ApiError::TotpRequired)?;
+        check_code(
+            &state.accounts,
+            &state.limits,
+            &state.config.auth,
+            &state.contact_keys,
+            account.id,
+            code,
+        )
+        .await?;
+    }
+    let hash = state
+        .hasher
+        .hash(request.new_password)
+        .await
+        .map_err(|_| ApiError::Unavailable)?;
+    let (code, new_key) = recovery_code(&state.contact_keys)?;
+    let username = state
+        .accounts
+        .use_password_recovery(&old_key, &new_key, &hash)
+        .await?
+        .ok_or(ApiError::RecoveryWrong)?;
+    state.limits.release(&limit_key).await?;
+    // Wrong passwords before this must not keep the player out with the new one.
+    state
+        .limits
+        .release(&format!("{LOGIN_USER_LIMIT_PREFIX}{username}"))
+        .await?;
+    tracing::info!(account = %account.id, "a password was set with a recovery code");
+    let session =
+        new_launcher_session(&state.accounts, &state.contact_keys, account.id, peer.ip()).await?;
+    Ok(Json(RecoveredLogin {
+        username,
+        code,
+        launcher_token: session.launcher_token,
+        expires_at: session.expires_at,
+    }))
+}
+
 /// `GET /launcher/totp`: whether the account has the authenticator on.
 async fn totp_status<A, G, R, D, X>(
     State(state): State<LauncherState<A, G, R, D, X>>,
@@ -950,6 +1097,7 @@ pub(crate) mod tests {
             username: username.to_owned(),
             password: password.to_owned(),
             totp_code: code.map(str::to_owned),
+            invite_code: None,
         })
         .expect("json")
     }
@@ -1068,6 +1216,113 @@ pub(crate) mod tests {
             let (found, reply) = send(&app, "POST", REGISTER_PATH, None, &body).await;
             assert_eq!((found, error_code(&reply).as_str()), (status, code));
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_account_needs_the_invitation_code_when_one_is_set() {
+        let mut invited = state(AuthMode::Password);
+        let mut config = (*invited.config).clone();
+        config.auth.invite_code = Some("right-code".to_owned());
+        invited.config = Arc::new(config);
+        let app = app(invited);
+        let body = |code: Option<&str>| {
+            serde_json::to_string(&PasswordCredentials {
+                username: USERNAME.to_owned(),
+                password: PASSWORD.to_owned(),
+                totp_code: None,
+                invite_code: code.map(str::to_owned),
+            })
+            .expect("json")
+        };
+        for wrong in [None, Some(""), Some("wrong-code")] {
+            let (status, reply) = send(&app, "POST", REGISTER_PATH, None, &body(wrong)).await;
+            assert_eq!(
+                (status, error_code(&reply).as_str()),
+                (StatusCode::FORBIDDEN, "registration_closed")
+            );
+        }
+        let (status, _) = send(&app, "POST", REGISTER_PATH, None, &body(Some("right-code"))).await;
+        assert_eq!(status, StatusCode::OK);
+        // An account that exists logs in without the code.
+        let login = credentials(USERNAME, PASSWORD);
+        let (status, _) = send(&app, "POST", LOGIN_PATH, None, &login).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_recovery_code_gives_the_username_back_and_sets_a_new_password_once() {
+        const NEW_PASSWORD: &str = "a new good password";
+        let app = app(state(AuthMode::Password));
+        let (_, body) = send(
+            &app,
+            "POST",
+            REGISTER_PATH,
+            None,
+            &credentials(USERNAME, PASSWORD),
+        )
+        .await;
+        let old: LauncherSession = serde_json::from_slice(&body).expect("session");
+        let token = Some(old.launcher_token.as_str());
+        let recovery = |body: &[u8]| serde_json::from_slice::<RecoveryState>(body).expect("state");
+        let (_, body) = send(&app, "GET", RECOVERY_PATH, token, "").await;
+        assert!(!recovery(&body).has_code);
+        let (status, _) = send(&app, "POST", RECOVERY_NEW_PATH, None, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a code needs a login");
+        let mut codes = Vec::new();
+        for _ in 0..2 {
+            let (_, body) = send(&app, "POST", RECOVERY_NEW_PATH, token, "").await;
+            codes.push(
+                serde_json::from_slice::<RecoveryCode>(&body)
+                    .expect("code")
+                    .code,
+            );
+        }
+        let (_, body) = send(&app, "GET", RECOVERY_PATH, token, "").await;
+        assert!(recovery(&body).has_code);
+        let form = |code: &str, password: &str| {
+            serde_json::to_string(&RecoveryUse {
+                code: code.to_owned(),
+                new_password: password.to_owned(),
+                totp_code: None,
+            })
+            .expect("json")
+        };
+        for (code, password, wanted) in [
+            (codes[0].as_str(), NEW_PASSWORD, "recovery_wrong"),
+            ("nonsense", NEW_PASSWORD, "recovery_wrong"),
+            (codes[1].as_str(), "short", "invalid_password"),
+        ] {
+            let (_, reply) =
+                send(&app, "POST", RECOVERY_USE_PATH, None, &form(code, password)).await;
+            assert_eq!(error_code(&reply), wanted);
+        }
+        let typed = codes[1].to_lowercase().replace('-', " ");
+        let (status, body) = send(
+            &app,
+            "POST",
+            RECOVERY_USE_PATH,
+            None,
+            &form(&typed, NEW_PASSWORD),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let done: RecoveredLogin = serde_json::from_slice(&body).expect("login");
+        assert_eq!(done.username, USERNAME.to_lowercase());
+        assert!(!codes.contains(&done.code));
+        let (status, _) = send(&app, "POST", PLAY_PATH, token, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "old sessions end");
+        let (status, _) = send(&app, "POST", PLAY_PATH, Some(&done.launcher_token), "").await;
+        assert_eq!(status, StatusCode::OK);
+        for (password, wanted) in [
+            (PASSWORD, StatusCode::UNAUTHORIZED),
+            (NEW_PASSWORD, StatusCode::OK),
+        ] {
+            let login = credentials(USERNAME, password);
+            assert_eq!(send(&app, "POST", LOGIN_PATH, None, &login).await.0, wanted);
+        }
+        let again = form(&codes[1], NEW_PASSWORD);
+        let (_, reply) = send(&app, "POST", RECOVERY_USE_PATH, None, &again).await;
+        assert_eq!(error_code(&reply), "recovery_wrong", "a code works once");
     }
 
     #[tokio::test]

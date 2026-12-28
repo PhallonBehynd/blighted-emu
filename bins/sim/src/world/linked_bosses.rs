@@ -11,7 +11,7 @@
 //! `Naga_AncientGuardian` 24.0 to 37.4 s, `Torso_Boss` 48.6 to 64.4 s, `Bog_Monster` 27.1 to
 //! 70.4 s, `Naga_AngryEarth` 33.7 to 63.8 s, the gorilla 28.4 to 58.0 s, the mammoth 42.3 to
 //! 56.9 s, `Legion_GeneralCrassus` 23.3 to 72.3 s (r2 FINDINGS item 3). An intro whose end event
-//! our trees never send ends at the latest [`INTRO_LIMIT_MS`] after the first sight (Inferred:
+//! our trees never send ends at the latest [`INTRO_LIMIT_MS`] after its first intro stage starts (Inferred:
 //! the longest of those turns). A story trial's boss too: `Trial_Quest_Dracula_Boss_Alecksi`
 //! took no hits from his first card (14.5 s) to 99.8 s, the end of `Wave 1 - Intro` 100.075 s
 //! (`quest_18025-To-Face-the-End-2`); live 2026-11-24 09:08-09:16Z a bot killed him in the
@@ -43,6 +43,9 @@ pub(super) const OWNER: &str = "linked_bosses";
 /// The longest intro of an expedition boss, from its first sight (Inferred: the longest retail
 /// first-sight invulnerability, `Legion_GeneralCrassus` 1272.6 -> 1345.0 s in `EXP-The-Ennead`).
 const INTRO_LIMIT_MS: u64 = 72_300;
+/// A living player this near a boss starts its [`INTRO_LIMIT_MS`] too, so that a boss whose intro
+/// never starts can still be fought (Inferred: about the size of a boss room).
+const INTRO_CLOCK_RADIUS_M: f32 = 40.0;
 /// The bosses whose intro end event no tree of ours sends, by vitals row, with the time from the
 /// start of the intro stage that waits for it to the event. Observed: the mammoth's `Intro 1 -
 /// Play` 2.666 s (`EXP-Savage-Divide` 1113.763 -> 1116.429 s) and 2.668 s (`Savage-f7f9...`
@@ -57,6 +60,11 @@ const INTRO_LIMIT_MS: u64 = 72_300;
 /// (`QuestGawain`) `Intro Phase 2 - Intro` 3.066 s (`12a_msq_24_defeatgawain-Lost-Legacy`
 /// 206.103 -> 209.169 s; his tree `lost_monarch_instance_basebehavior` is not in `Server.pak`,
 /// and live 2026-12-19 18:44-18:46Z the trial stayed in this stage).
+///
+/// Simon Grey is none of them: his tree sends `Intro_Complete`, which his stage takes for the
+/// `Intro2_Complete` it waits for ([`super::dungeon_script`]). A time from the length of his clip
+/// ended his stage a moment after his tree had begun the clip again: he stood in it for 18 s more
+/// and took hits (live 2026-12-26 12:22:19Z).
 const INTRO_EVENT_AFTER_MS: [(&str, u64); 6] = [
     ("FL_Mammoth_Boss_DG_FirstLight_01", 2_667),
     ("Evil_Knight_Heavy_CommanderLoth_Boss", 7_002),
@@ -287,6 +295,20 @@ impl SimWorld {
                     .map(move |event| (mob, event))
             })
             .collect();
+        let mut clocks: Vec<(u64, bool)> = bosses
+            .iter()
+            .map(|(mob, _)| (*mob, run.boss_intro_started(*mob)))
+            .collect();
+        for (boss, started) in &mut clocks {
+            if !*started && !self.linked_bosses.intros.contains_key(boss) {
+                *started = self.mobs.places(*boss).is_some_and(|(at, _)| {
+                    !self.players_within(at, INTRO_CLOCK_RADIUS_M).is_empty()
+                });
+            }
+            if *started {
+                self.linked_bosses.intros.entry(*boss).or_insert(now_ms);
+            }
+        }
         for (boss, event) in &intro_events {
             tracing::info!(boss, event, "boss intro event");
         }
@@ -350,10 +372,17 @@ impl SimWorld {
     }
 
     /// Whether the intro of boss `boss` is over at `now_ms`: its encounter says so
-    /// (`intro_over`), or [`INTRO_LIMIT_MS`] passed since its first sight.
-    fn intro_due(&mut self, boss: u64, intro_over: bool, now_ms: u64) -> bool {
-        let seen_ms = *self.linked_bosses.intros.entry(boss).or_insert(now_ms);
-        intro_over || now_ms >= seen_ms.saturating_add(INTRO_LIMIT_MS)
+    /// (`intro_over`), or [`INTRO_LIMIT_MS`] passed since its clock started: its intro stage's
+    /// start, or a player near it. Bug before: the clock ran from the boss's spawn at the run's
+    /// start, so Simon Grey took hits in his intro (spawn + 72 s, 22 min before the fight; live
+    /// 2026-12-25).
+    fn intro_due(&self, boss: u64, intro_over: bool, now_ms: u64) -> bool {
+        intro_over
+            || self
+                .linked_bosses
+                .intros
+                .get(&boss)
+                .is_some_and(|started_ms| now_ms >= started_ms.saturating_add(INTRO_LIMIT_MS))
     }
 
     /// One step of the Goliaths' fight of `brute` and `horus` at `now_ms`.

@@ -8,9 +8,11 @@
 //! a gate part ([`GATE_PARTS`]: a gate, a door, a light bridge, a portal stone, a switch, a
 //! pressure plate, rubble), or when its slice has a replicated position and no gatherable and its
 //! entity or slice names a blocker ([`BLOCKER_PARTS`]: an arena blocker). The name test is
-//! Inferred: the findings' 64 gate-like slice kinds of the captures all pass it. Loot
-//! containers, checkpoints, gathering nodes, encounter slices and mob spawners are left out (the
-//! dungeon script file has the encounters and the chests). Each gate keeps its name, its place
+//! Inferred: the findings' 64 gate-like slice kinds of the captures all pass it. Checkpoints,
+//! gathering nodes, encounter slices and mob spawners are left out (the dungeon script file has
+//! the encounters). An expedition's loot containers are written too, marked as such
+//! ([`Gate::container`]): the level script alone places them (Amrine's six
+//! `dg_lootcontainer_locked_chestelitet3`, on the level's `LootLargeT3` points). Each gate keeps its name, its place
 //! (the level-script placement after the spawner's own transform), its slice asset and the
 //! component numbers of its position, gatherable and timelines, each timeline with its entity
 //! name and length.
@@ -28,10 +30,11 @@ use std::path::PathBuf;
 
 use nw_content::Tables;
 use nw_content::dungeon_gates::{
-    DungeonGates, EntityComponent, Gate, GateLevel, GateTimeline, SliceEntity,
+    DungeonGates, EntityComponent, Gate, GateLevel, GatePart, GateTimeline, SliceEntity,
 };
 use nw_content::layout::{ContentLayout, DUNGEON_GATES};
 use nw_formats::objectstream::Element;
+use nw_world::interact_tags::interact_tags_of;
 use nw_world::level_script::{ReplicatedKind, ScriptEntity, SliceScript, Spawner, Transform};
 
 use crate::collision::PakIndex;
@@ -59,10 +62,23 @@ const GATE_PARTS: [&str; 12] = [
     "pressureplate",
     "rubble",
 ];
+/// The part of a loot container's slice path (lower case).
+const CONTAINER_PART: &str = "lootcontainer";
+/// The start of the game modes that are expeditions: only their containers are written (a
+/// trial's or a raid's would stand open to loot before its boss, and is no instanced one).
+const EXPEDITION_MODE: &str = "Dungeon";
 /// The parts of a slice path that is no gate although it has a gatherable (lower case).
 const NOT_GATE_PARTS: [&str; 3] = ["lootcontainer", "checkpoint", "/master_"];
 /// The parts of an arena blocker's entity or slice name (lower case).
 const BLOCKER_PARTS: [&str; 2] = ["blocker", "barrier"];
+/// The part of the slice path of the object that offers to leave an expedition: beside the stone
+/// itself (`interactobject_portalstone_triggered`, a gate) the level holds a spawner of
+/// `interactobject_portalstone`, without a gatherable, whose interact is `ExitDungeon`.
+const EXIT_PART: &str = "portalstone";
+/// The entity of a loot container's slice that holds its locked state.
+const LOCKED_ENTITY: &str = "Locked";
+/// The picture of a quest object that nobody took yet: its slice draws it by its healthy state.
+const HEALTHY_PICTURE: &str = "Visual_Healthy";
 /// What the file says it was built from.
 const SOURCE: &str = "content-tool dungeon-gates (game paks)";
 
@@ -85,6 +101,12 @@ pub struct DungeonGatesReport {
     pub encounter_entities: usize,
     /// Game modes without a placed script.
     pub skipped_modes: Vec<String>,
+    /// The parts written for loot containers ([`Gate::parts`]).
+    pub parts: usize,
+    /// The parts of other gates, which the server does not send: slice and spawner.
+    pub unsent_parts: Vec<String>,
+    /// The quests' own objects written, of [`Self::gates`].
+    pub quest_objects: Vec<String>,
     /// Slice paths named but not in the paks.
     pub missing_slices: Vec<String>,
     /// The file written.
@@ -151,6 +173,39 @@ impl Reader<'_> {
         }
     }
 
+    /// The objects `spawned` spawns as it starts ([`GatePart`]).
+    fn parts(&mut self, spawned: &SliceScript) -> Result<Vec<GatePart>, DungeonScriptsBuildError> {
+        let mut parts = Vec::new();
+        for entity in &spawned.entities {
+            let Some(slice) = entity
+                .spawner
+                .as_ref()
+                .filter(|spawner| {
+                    (spawner.on_initialize && !spawner.on_trigger) || entity.name == HEALTHY_PICTURE
+                })
+                .and_then(|spawner| spawner.slice.as_ref())
+            else {
+                continue;
+            };
+            let Some(part) = self.script(&slice.path)? else {
+                continue;
+            };
+            let position = part
+                .entities
+                .iter()
+                .flat_map(|entity| &entity.replicated)
+                .find(|component| matches!(component.kind, ReplicatedKind::Position));
+            if let Some(position) = position {
+                parts.push(GatePart {
+                    name: entity.name.clone(),
+                    asset: slice.guid,
+                    position_component: u64::from(position.index),
+                });
+            }
+        }
+        Ok(parts)
+    }
+
     /// The gate that `entity` (a spawner of `spawner`'s slice `slice`, placed at `placed`)
     /// spawns, when the slice is gate-like.
     fn gate(
@@ -175,13 +230,62 @@ impl Reader<'_> {
         let gate = gatherable_component.is_some()
             && named(&GATE_PARTS, &path)
             && !named(&NOT_GATE_PARTS, &path);
+        // A quest's own object, which the level script alone places: Gawain's crown
+        // (`io_worldevent_12a_msq_defeatgawain_crown_b`, live 2026-12-26: a player stood in
+        // its room and had nothing to take). It names its gatherable and an interact tag.
+        let quest_object = !gate
+            && gatherable_component.is_some()
+            && self
+                .slices
+                .root(&slice.path)?
+                .is_some_and(|root| !interact_tags_of(&root).is_empty());
+        let container = (gatherable_component.is_some()
+            && position_component.is_some()
+            && (path.contains(CONTAINER_PART) || quest_object))
+            .then(|| {
+                spawned
+                    .entities
+                    .iter()
+                    .find_map(|entity| entity.gatherable.clone())
+            })
+            .flatten();
         let blocker = gatherable_component.is_none()
             && position_component.is_some()
             && (named(&BLOCKER_PARTS, &path) || named(&BLOCKER_PARTS, &entity.name.to_lowercase()));
-        if !gate && !blocker {
+        let exit = gatherable_component.is_none()
+            && position_component.is_some()
+            && spawned.interact_component().is_some()
+            && path.contains(EXIT_PART);
+        if !gate && !blocker && !exit && container.is_none() {
             return Ok(None);
         }
         let timelines = self.timelines(spawned)?;
+        let mut parts = self.parts(spawned)?;
+        if quest_object && container.is_some() {
+            self.report.quest_objects.push(format!(
+                "{} {} {}",
+                entity.name, slice.path, spawner.on_initialize
+            ));
+        }
+        if container.is_some() {
+            self.report.parts += parts.len();
+        } else {
+            for part in parts.drain(..) {
+                let line = format!("{}: {}", slice.path, part.name);
+                if !self.report.unsent_parts.contains(&line) {
+                    self.report.unsent_parts.push(line);
+                }
+            }
+        }
+        let locked_component = container.as_ref().and_then(|_| {
+            spawned
+                .entities
+                .iter()
+                .filter(|entity| entity.name == LOCKED_ENTITY)
+                .flat_map(|entity| &entity.replicated)
+                .find(|component| matches!(component.kind, ReplicatedKind::Interact))
+                .map(|component| u64::from(component.index))
+        });
         self.report.gates += 1;
         self.report.blockers += usize::from(blocker);
         self.report.timelines += timelines.len();
@@ -198,7 +302,22 @@ impl Reader<'_> {
             position_component,
             gatherable_component,
             timelines,
-            interact_component: spawned.interact_component(),
+            interact_component: if container.is_some() {
+                // Not the `Locked` part's: in some chest slices it comes first.
+                spawned
+                    .entities
+                    .iter()
+                    .filter(|entity| entity.name != LOCKED_ENTITY)
+                    .flat_map(|entity| &entity.replicated)
+                    .find(|component| matches!(component.kind, ReplicatedKind::Interact))
+                    .map(|component| u64::from(component.index))
+            } else {
+                spawned.interact_component()
+            },
+            container,
+            parts,
+            locked_component,
+            entry_state: None,
         }))
     }
 
@@ -292,7 +411,15 @@ pub fn build_dungeon_gates(
                 }
                 continue;
             }
-            if spawned.loot_table().is_some() || spawned.variant().is_some() {
+            let container = slice.path.to_lowercase().contains(CONTAINER_PART);
+            let expedition = level
+                .game_modes
+                .iter()
+                .any(|mode| mode.starts_with(EXPEDITION_MODE));
+            if container && !expedition {
+                continue;
+            }
+            if !container && (spawned.loot_table().is_some() || spawned.variant().is_some()) {
                 continue;
             }
             let placed = script.placement.then(&level_script.placement_of(entity.id));
@@ -311,6 +438,49 @@ pub fn build_dungeon_gates(
     }
     reader.report.path = path;
     Ok(reader.report)
+}
+
+/// One line of text for each entity of the slices `paths` that holds something a server sends:
+/// a local reader for the objects of the locked loot chests (`LootLockSlice`).
+///
+/// # Errors
+///
+/// Returns [`DungeonScriptsBuildError`] when a pak entry cannot be read or decoded.
+pub fn describe_slices(
+    index: &PakIndex,
+    paths: &[String],
+) -> Result<Vec<String>, DungeonScriptsBuildError> {
+    let mut reader = Reader {
+        slices: PakSlices::new(index),
+        lengths: HashMap::new(),
+        report: DungeonGatesReport::default(),
+    };
+    let mut lines = Vec::new();
+    for path in paths {
+        let Some(script) = reader.script(path)? else {
+            lines.push(format!("{path}\tMISSING"));
+            continue;
+        };
+        for timeline in reader.timelines(&script)? {
+            lines.push(format!("{path}\tTIMELINE\t{timeline:?}"));
+        }
+        for part in reader.parts(&script)? {
+            lines.push(format!("{path}\tPART\t{part:?}"));
+        }
+        for entity in &script.entities {
+            if entity.replicated.is_empty()
+                && entity.spawner.is_none()
+                && entity.gatherable.is_none()
+            {
+                continue;
+            }
+            lines.push(format!(
+                "{path}\tENTITY\t{}\t{:?}\t{:?}\t{:?}\t{:?}",
+                entity.name, entity.replicated, entity.gatherable, entity.spawner, entity.world
+            ));
+        }
+    }
+    Ok(lines)
 }
 
 #[cfg(test)]

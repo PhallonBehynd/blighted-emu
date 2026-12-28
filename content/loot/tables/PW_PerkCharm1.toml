@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_PerkCharm1"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "PerkCharm_DurCC", 2 = "PerkCharm_DurDot", 3 = "PerkCharm_DurDebuff", 4 = "PerkCharm_DoTPotencyRed_Haste", 5 = "PerkCharm_RangeDefense_Physical", 6 = "PerkCharm_RangeDefense_Elemental", 7 = "PerkCharm_PvP_DodgeSuccess_Heal", 8 = "PerkCharm_DurFortify", 9 = "PerkCharm_HealOutgoing", 10 = "PerkCharm_Healing", 11 = "PerkCharm_PotionHeal", 12 = "PerkCharm_LifestealHealing", 13 = "PerkCharm_DefGrit", 14 = "PerkCharm_DefBasic", 15 = "PerkCharm_EnergizedPotencyInc", 16 = "PerkCharm_ExhaustPotencyRed", 17 = "PerkCharm_RemoveOnPotion", 18 = "PerkCharm_FortifyOnCrit", 19 = "PerkCharm_Health", 20 = "PerkCharm_DmgFire", 21 = "PerkCharm_DmgIce", 22 = "PerkCharm_DmgLightning", 23 = "PerkCharm_DmgVoid", 24 = "PerkCharm_DmgNature", 25 = "PerkCharm_DmgArcane", 26 = "PerkCharm_DmgSlash", 27 = "PerkCharm_DmgStrike", 28 = "PerkCharm_DmgThrust", 29 = "PerkCharm_DmgBasic", 30 = "PerkCharm_DmgAbility" }

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_GhoulsTouch"
+base = "PerkCharm_DurSlow"
+notes = "@place-of:BearHeartStoneT1"
+name = "@AC_GhoulsTouch"
+description = "@AD_GhoulsTouch"
+icon_path = "lyshineui/images/icons/items/weapon/1hpistolt3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/1hpistolt3.png"
+weight = 0.0

@@ -38,8 +38,8 @@ use nw_bus::{AccountBalances, AdminReply};
 use nw_common::time::iso8601_millis;
 use nw_content::store::EntitlementIndexes;
 use nw_db::{
-    AccountConsumable, AccountEntitlement, DbError, PgPool, Purchase, Wallet, buy_consumable,
-    buy_entitlement, give_marks, save_changed_look, use_consumable,
+    AccountConsumable, AccountEntitlement, DbError, PgPool, Purchase, RenameOrder, Wallet,
+    buy_consumable, buy_entitlement, give_marks, order_rename, save_changed_look, use_consumable,
 };
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::facet::component;
@@ -53,7 +53,8 @@ use nw_messages::{
     EntitlementBalance, EntitlementState, FacetHeader, PlayerLook, RAW_ID_LEN, ServerMessage,
 };
 use nw_protocol::store_api::{
-    STORE_CURRENCY, STORE_CURRENCY_NAME, StoreTable, TRANSMOG_TOKEN, TRANSMOG_TOKENS_HELD,
+    EMOTE_LIST_PRICE, RENAME_TOKEN, STORE_CURRENCY, STORE_CURRENCY_NAME, StoreTable,
+    TRANSMOG_TOKEN, TRANSMOG_TOKENS_HELD,
 };
 use uuid::Uuid;
 
@@ -88,9 +89,23 @@ pub(super) const REASON_NO_TOKEN: &str = "NoToken";
 pub(super) const REASON_NOT_SAVED: &str = "ServiceError";
 /// The 3113 reason of a use of an entitlement that is no status effect token (Inferred).
 const REASON_UNKNOWN_TOKEN: &str = "UnknownToken";
+/// The 3113 reason of a name change bought outside a safe zone (this server's own).
+const REASON_NOT_SAFE: &str = "SafeZoneRequired";
+/// The 3113 reason of a name change while one is unused or the last is too recent (this
+/// server's own).
+const REASON_RENAME_WAITS: &str = "RenameNotAvailable";
+/// At most one new name of a character in so many days (user, 2026-12-25).
+const RENAME_EVERY_DAYS: i32 = 30;
 /// The done flag of a status effect token use's answers (Observed: set on its 5936 and 1285,
 /// `Playthrough_Part_02`).
 const TOKEN_USE_DONE: bool = true;
+
+/// The chat line of a name change that is ready.
+const RENAME_READY: &str = "Your name change is ready. Log out to the main menu: the Play button \
+    there says Rename. To keep your name, type your current name again.";
+/// The chat line of a name change bought outside a safe zone.
+const RENAME_NOT_SAFE: &str = "You can only get a name change in a safe zone: go into a settlement or next to a spirit \
+     shrine, then try again.";
 
 /// What a store request does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +131,17 @@ pub enum GrantKind {
     StatusEffectToken {
         /// The `StatusID` the token starts.
         effect: String,
+    },
+    /// Gives character `character` a name change, which the main menu asks for ([`RENAME_TOKEN`]).
+    Rename {
+        /// The player's character.
+        character: Uuid,
+    },
+    /// Takes `amount` of a consumable that something used up (dyes): no store call of the
+    /// client, so it gets no 5936 or 1285, only its new counts.
+    Spend {
+        /// How many.
+        amount: i64,
     },
     /// A game master gives the account `amount` Marks of Fortune (a negative amount takes
     /// them): no store call of the client, so it gets no 5936 or 1285, only its new wallet.
@@ -158,6 +184,10 @@ pub enum GrantAnswer {
     Barber(Result<Option<AccountConsumable>, DbError>),
     /// The use of a status effect token: the tokens left, or `None` when the account held none.
     StatusEffectToken(Result<Option<AccountConsumable>, DbError>),
+    /// The name change.
+    Rename(Result<RenameOrder, DbError>),
+    /// The use of a consumable: what is left, or `None` when the account held too few.
+    Spend(Result<Option<AccountConsumable>, DbError>),
     /// The gift of Marks of Fortune: the account's wallet after it.
     Gift(Result<Wallet, DbError>),
 }
@@ -231,6 +261,12 @@ impl StoreGrant {
             GrantKind::StatusEffectToken { .. } => {
                 GrantAnswer::StatusEffectToken(self.use_token(global).await)
             }
+            GrantKind::Rename { character } => {
+                GrantAnswer::Rename(order_rename(global, *character, RENAME_EVERY_DAYS).await)
+            }
+            GrantKind::Spend { amount } => GrantAnswer::Spend(
+                use_consumable(global, self.account, &self.entitlement, *amount).await,
+            ),
             GrantKind::Gift { amount } => {
                 GrantAnswer::Gift(give_marks(global, self.account, *amount).await)
             }
@@ -373,6 +409,7 @@ pub(super) fn entitlement_state(
     indexes: &EntitlementIndexes,
     owned: &BTreeSet<String>,
     balances: &AccountBalances,
+    stored_dyes: &[(u32, u32)],
 ) -> EntitlementState {
     let bits = store
         .held_by_all
@@ -395,6 +432,12 @@ pub(super) fn entitlement_state(
         tag: lowercase_crc32(entitlement),
         amount: record_amount(amount),
     })
+    // This server's own: the dyes in the player's storages, under the tag of the dye item. The
+    // color list of our client files adds them to the count of a color (`charms/lua_dyes.py`).
+    .chain(stored_dyes.iter().map(|(tag, amount)| EntitlementBalance {
+        tag: *tag,
+        amount: *amount,
+    }))
     .collect();
     EntitlementState::of_account(version, bits, amounts)
 }
@@ -474,6 +517,21 @@ impl SimWorld {
         let shop = &self.content.shop;
         let (kind, price) = if store.mount_of(&offer).is_some() {
             (GrantKind::Mount, shop.price(&offer))
+        } else if store.emote_of(&offer).is_some() {
+            // Got once and kept, as a mount.
+            (GrantKind::Mount, shop.cost(EMOTE_LIST_PRICE))
+        } else if offer == RENAME_TOKEN && store.token_of(&offer).is_some() {
+            let Some(player) = self.world.get::<Player>(entity) else {
+                return;
+            };
+            let (character, safe) = (player.character, player.pvp_wait.in_sanctuary());
+            if !safe {
+                tracing::info!(player = player.number, "name change refused: no safe zone");
+                self.refuse_purchase(entity, header, purchase.transaction, REASON_NOT_SAFE);
+                self.queue_system_lines(vec![character], vec![RENAME_NOT_SAFE.to_owned()]);
+                return;
+            }
+            (GrantKind::Rename { character }, NO_PRICE)
         } else if let Some(token) = store.token_of(&offer) {
             (
                 GrantKind::Token {
@@ -589,9 +647,66 @@ impl SimWorld {
                 self.status_token_used(grant, answer);
                 false
             }
+            GrantAnswer::Rename(answer) => {
+                self.rename_ordered(grant, answer);
+                false
+            }
+            GrantAnswer::Spend(answer) => {
+                self.spent_from_account(grant, answer);
+                false
+            }
             GrantAnswer::Gift(answer) => {
                 self.marks_given(grant, answer);
                 false
+            }
+        }
+    }
+
+    /// Takes `amount` of the consumable `entitlement` off the account of player `entity`: its
+    /// client sees the new count at once, and the loop saves it.
+    pub(super) fn spend_from_account(&mut self, entity: Entity, entitlement: String, amount: i64) {
+        let transaction = self.next_transaction();
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        if let Some(held) = player.balances.consumables.get_mut(&entitlement) {
+            *held = held.saturating_sub(amount).max(0);
+        }
+        player.entitlements_changed = true;
+        let (number, account) = (player.number, player.account);
+        self.economy.grants.push(StoreGrant {
+            number,
+            account,
+            entitlement,
+            price: NO_PRICE,
+            kind: GrantKind::Spend { amount },
+            header: FacetHeader::of(component::ENTITLEMENT, number),
+            request: [0; RAW_ID_LEN],
+            transaction,
+        });
+    }
+
+    /// The loop took the consumable of `grant` off the account (`answer`): the player, if it is
+    /// still on this sim, holds what is left.
+    fn spent_from_account(
+        &mut self,
+        grant: &StoreGrant,
+        answer: Result<Option<AccountConsumable>, DbError>,
+    ) {
+        match answer {
+            Ok(Some(held)) => {
+                if let Some(mut player) = self
+                    .player_by_number(grant.number)
+                    .and_then(|entity| self.world.get_mut::<Player>(entity))
+                {
+                    player.consumable_changed(&held);
+                }
+            }
+            Ok(None) => {
+                tracing::warn!(account = %grant.account, entitlement = grant.entitlement, "account goods used that were not there");
+            }
+            Err(error) => {
+                tracing::error!(%error, account = %grant.account, entitlement = grant.entitlement, "account goods not taken");
             }
         }
     }
@@ -787,10 +902,12 @@ impl SimWorld {
         let Some(entity) = self.player_by_number(grant.number) else {
             return;
         };
-        let name = self.content.store.mount_of(&held.entitlement).map_or_else(
-            || held.entitlement.clone(),
-            |mount| mount.unlock.name.clone(),
-        );
+        let name = self
+            .content
+            .store
+            .name_of(&held.entitlement)
+            .unwrap_or(&held.entitlement)
+            .to_owned();
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
@@ -826,6 +943,61 @@ impl SimWorld {
         player.wallet_changed(wallet);
         let connection = player.connection.clone();
         send_now(&mut self.combat_messages, &connection, &[done]);
+    }
+
+    /// The loop gave the player of `grant` a name change, or not (`answer`): its store gets the
+    /// answer, and its chat says what to do.
+    fn rename_ordered(&mut self, grant: &StoreGrant, answer: Result<RenameOrder, DbError>) {
+        let GrantKind::Rename { character } = grant.kind else {
+            return;
+        };
+        tracing::info!(player = grant.number, ?answer, "name change bought");
+        let line = match answer {
+            Ok(RenameOrder::Ordered) => {
+                if let Some(entity) = self.player_by_number(grant.number)
+                    && let Some(mut player) = self.world.get_mut::<Player>(entity)
+                {
+                    // The state shows no token again: the purchase is no transmog token.
+                    player.entitlements_changed = true;
+                    let connection = player.connection.clone();
+                    let updated_at_ms = i64::try_from(self.last_now_ms).unwrap_or_default();
+                    let marks = player.balances.marks;
+                    // With the wallet, as every purchase the retail store ended has it (live
+                    // 2026-12-25 05:31Z: without it the store stayed at "transaction in
+                    // progress" though the order was saved).
+                    let done = grant.done(vec![
+                        record_of(
+                            &grant.entitlement,
+                            self.token_name(&grant.entitlement),
+                            CONSUMABLE_ENTITLEMENT_KIND,
+                            ONE,
+                            Vec::new(),
+                            updated_at_ms,
+                        ),
+                        wallet_record(Wallet {
+                            marks,
+                            updated_at_ms,
+                        }),
+                    ]);
+                    send_now(&mut self.combat_messages, &connection, &[done]);
+                }
+                RENAME_READY.to_owned()
+            }
+            Ok(RenameOrder::Unused) => {
+                self.store_request_failed(grant, REASON_RENAME_WAITS, None);
+                RENAME_READY.to_owned()
+            }
+            Ok(RenameOrder::Wait(days)) => {
+                self.store_request_failed(grant, REASON_RENAME_WAITS, None);
+                format!("You can change this character's name again in {days} day(s).")
+            }
+            Err(error) => {
+                tracing::error!(%error, player = grant.number, "name change not saved");
+                self.store_request_failed(grant, REASON_NOT_SAVED, None);
+                "The name change did not work. Please try again later.".to_owned()
+            }
+        };
+        self.queue_system_lines(vec![character], vec![line]);
     }
 
     /// The name of the consumable `entitlement`: the store table's, else the entitlement.
@@ -941,6 +1113,91 @@ mod tests {
         let player = world.world.get::<Player>(entity).expect("player");
         assert_eq!(player.balances.marks, MARKS);
         assert!(player.entitlements_changed, "its client gets the wallet");
+    }
+
+    #[test]
+    fn a_name_change_is_for_nothing_and_only_in_a_safe_zone() {
+        use std::sync::Arc;
+
+        use nw_protocol::store_api::{StoreEntitlement, StoreTable, StoreToken};
+
+        use crate::player_content::PlayerContent;
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+
+        const PLAYER: u64 = 7;
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            store: StoreTable {
+                tokens: vec![StoreToken {
+                    token: StoreEntitlement {
+                        entitlement: RENAME_TOKEN.to_owned(),
+                        name: "Character Rename (Single-Use)".to_owned(),
+                    },
+                    product: "Token_Transmog_X1".to_owned(),
+                    product_name: "Character Rename (Single-Use)".to_owned(),
+                    amount: 1,
+                    list_price: 0,
+                }],
+                ..StoreTable::default()
+            },
+            ..PlayerContent::default()
+        });
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let character = world.world.get::<Player>(entity).expect("player").character;
+        let header = FacetHeader::of(component::ENTITLEMENT, PLAYER);
+        let purchase = StorePurchase {
+            language: b"en-US".to_vec(),
+            currency: b"USD".to_vec(),
+            country: b"US".to_vec(),
+            word_a: 1,
+            transaction: [7; RAW_ID_LEN],
+            offer: RENAME_TOKEN.as_bytes().to_vec(),
+            offer_again: RENAME_TOKEN.as_bytes().to_vec(),
+            byte_b: 0,
+            product: STORE_CURRENCY.as_bytes().to_vec(),
+            price: 0,
+            byte_c: 1,
+        };
+        world.store_purchase(entity, header, &purchase);
+        assert!(world.take_store_grants().is_empty(), "not in the wild");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .pvp_wait
+            .set_in_sanctuary(true);
+        world.store_purchase(entity, header, &purchase);
+        let grants = world.take_store_grants();
+        let [grant] = &grants[..] else {
+            panic!("one grant");
+        };
+        assert_eq!(
+            (&grant.kind, grant.price),
+            (&GrantKind::Rename { character }, 0)
+        );
+        for answer in [
+            RenameOrder::Ordered,
+            RenameOrder::Unused,
+            RenameOrder::Wait(3),
+        ] {
+            world.combat_messages.clear();
+            assert!(!world.store_answered(grant, GrantAnswer::Rename(Ok(answer))));
+            assert!(!world.combat_messages.is_empty(), "{answer:?} is answered");
+            if matches!(answer, RenameOrder::Ordered) {
+                let wallet = STORE_CURRENCY.as_bytes();
+                let told = world
+                    .combat_messages
+                    .iter()
+                    .flat_map(|sent| &sent.envelopes)
+                    .any(|bytes| bytes.windows(wallet.len()).any(|part| part == wallet));
+                assert!(told, "the answer holds the wallet");
+            }
+        }
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.entitlements_changed && player.balances.consumables.is_empty());
     }
 
     #[test]

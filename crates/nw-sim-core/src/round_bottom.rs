@@ -12,7 +12,7 @@ use crate::movement::{CapsuleContact, Ground, Position};
 /// `ground` with its floors where a round bottom of radius `radius_m` rests, within `rise_m`
 /// ([`Ground::round_floor_at`]); every other answer is the ground's own.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RoundBottom<'a, G: ?Sized> {
+pub struct RoundBottom<'a, G: ?Sized> {
     ground: &'a G,
     radius_m: f32,
     rise_m: f32,
@@ -21,7 +21,7 @@ pub(crate) struct RoundBottom<'a, G: ?Sized> {
 impl<'a, G: Ground + ?Sized> RoundBottom<'a, G> {
     /// `ground` for a round bottom of radius `radius_m` that rests within `rise_m`
     /// ([`Ground::round_floor_at`]).
-    pub(crate) const fn new(ground: &'a G, radius_m: f32, rise_m: f32) -> Self {
+    pub const fn new(ground: &'a G, radius_m: f32, rise_m: f32) -> Self {
         Self {
             ground,
             radius_m,

@@ -355,6 +355,41 @@ impl SimWorld {
         self.place_game_mode_entity_with(component, namespace, asset, position, state, Vec::new())
     }
 
+    /// Places the game mode entity that the level itself holds, with its `GdeRef` `gde_ref`
+    /// (its capital's id, then the instance's phase). A card with no asset names an entity of
+    /// the level: with an id of our own the client finds none, and its match screen gets no
+    /// timer, score or ready prompt (players 2026-12-27). Observed: the facet entity of retail's
+    /// Outpost Rush matches is the id of the capital `GameMode_OutpostRush_005_Vertical`
+    /// (`581828d411cfec1b`, `opr_que_and_lost`), and a second half that is not zero follows it.
+    pub(super) fn place_level_game_mode_entity(
+        &mut self,
+        gde_ref: [u8; RAW_ID_LEN],
+        position: Position,
+        state: GameModeState,
+    ) -> u64 {
+        let entity = self.stations.place_camp(|_| Station {
+            gde_ref,
+            position,
+            station_type: String::new(),
+            name: Vec::new(),
+            members: vec![
+                BundleMember {
+                    component: CARD_COMPONENT,
+                    state: MemberState::GdeMetadata(GdeMetadataReplicatedState {
+                        asset: None,
+                        gde_ref: Some(gde_ref),
+                    }),
+                },
+                BundleMember {
+                    component: GAME_MODE_COMPONENT,
+                    state: MemberState::GameMode(Box::new(state)),
+                },
+            ],
+        });
+        self.stations.show_everywhere(entity);
+        entity
+    }
+
     /// [`Self::place_game_mode_entity_on`] with the members `extra` after the game mode state
     /// (an expedition's objectives, [`super::expedition_mode`]).
     pub(super) fn place_game_mode_entity_with(
@@ -397,6 +432,10 @@ impl SimWorld {
                 .collect(),
             }
         });
+        // An instance's players all play its mode, wherever they are; a duel's stays near it.
+        if self.instance_run.is_some() {
+            self.stations.show_everywhere(entity);
+        }
         (entity, gde_ref)
     }
 

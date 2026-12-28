@@ -66,6 +66,9 @@ pub enum ApiError {
     /// No world with that id.
     #[error("unknown world")]
     UnknownWorld,
+    /// The password recovery code is wrong or was used.
+    #[error("that recovery code is not right, or a newer one replaced it")]
+    RecoveryWrong,
     /// Too many attempts.
     #[error("too many attempts, try again later")]
     RateLimited,
@@ -103,9 +106,11 @@ impl ApiError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest | Self::InvalidName(_) => StatusCode::BAD_REQUEST,
-            Self::InvalidCredentials | Self::NoSession | Self::TotpRequired | Self::TotpWrong => {
-                StatusCode::UNAUTHORIZED
-            }
+            Self::InvalidCredentials
+            | Self::NoSession
+            | Self::TotpRequired
+            | Self::TotpWrong
+            | Self::RecoveryWrong => StatusCode::UNAUTHORIZED,
             Self::Banned | Self::RegistrationClosed | Self::NotGuildMember | Self::NotAllowed => {
                 StatusCode::FORBIDDEN
             }
@@ -141,6 +146,7 @@ impl ApiError {
             Self::TotpRequired => TOTP_REQUIRED_CODE,
             Self::TotpWrong => TOTP_WRONG_CODE,
             Self::TotpOff => TOTP_OFF_CODE,
+            Self::RecoveryWrong => "recovery_wrong",
             Self::TotpActive => "totp_active",
             Self::TotpNotStarted => "totp_not_started",
             Self::RegistrationClosed => "registration_closed",
@@ -184,6 +190,16 @@ impl From<StoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        // A player sees only "login malfunction" for these; the log says which rule it was.
+        if matches!(
+            self,
+            Self::BadRequest
+                | Self::InvalidName(_)
+                | Self::CharacterNameTaken
+                | Self::CharacterLimit
+        ) {
+            tracing::info!(code = self.code(), "request refused");
+        }
         let body = ErrorBody {
             code: self.code().to_owned(),
             message: self.to_string(),

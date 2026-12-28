@@ -74,6 +74,13 @@ impl SimWorld {
         let Some(&entity) = self.by_connection.get(connection) else {
             return;
         };
+        if let Some(player) = self.world.get::<Player>(entity) {
+            tracing::info!(
+                player = player.number,
+                notification,
+                "the client showed a notification itself"
+            );
+        }
         let Some(sync) = self
             .world
             .get_mut::<Player>(entity)

@@ -29,6 +29,12 @@ use serde::{Deserialize, Serialize};
 use crate::layout::{ContentLayout, DUNGEON_GATE_RULES, DUNGEON_GATES, write_atomic};
 use crate::town_props::ASSET_ID_LEN;
 
+/// [`GateTimeline::plays_in`] of a timeline that the `Depleted` group starts.
+const PLAYS_IN_DEPLETED: u8 = 8;
+/// [`GateTimeline::plays_in`] of a timeline that the `Healthy` group starts.
+const PLAYS_IN_HEALTHY: u8 = 4;
+/// The part of a bridge's slice name.
+const BRIDGE_PART: &str = "bridge";
 /// The name parts of a gate's open and close timelines (Observed: `Timeline_Open` and
 /// `Timeline_Close` of the ancient gates, `TimelineToDepleted` and `TimelineToHealthy` of the
 /// Dynasty boss door; lower case).
@@ -95,11 +101,22 @@ pub struct GateTimeline {
     /// Its length, seconds: the latest clip end of its `.timeline` asset (Inferred; Observed
     /// equal to the retail end bodies: Amrine 8.0, Starstone 7.0, Dynasty 2.125 and 1.5).
     pub length_s: f32,
+    /// The gatherable state whose group of the slice starts it: 8 (`Depleted`), 4 (`Healthy`);
+    /// `None` when neither or not read (`recovered/state-timelines.py` reads the slices: the
+    /// light bridge's `Depleted` starts `Timeline_Bridge`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plays_in: Option<u8>,
 }
 
 impl GateTimeline {
-    /// Whether it opens or closes its gate, by its name.
+    /// Whether it plays as its gate turns to 8 (open) or to 4 (close): by the slice
+    /// ([`Self::plays_in`]), else by its name.
     pub fn role(&self) -> TimelineRole {
+        match self.plays_in {
+            Some(PLAYS_IN_DEPLETED) => return TimelineRole::Open,
+            Some(PLAYS_IN_HEALTHY) => return TimelineRole::Close,
+            _ => {}
+        }
         let name = self.name.to_lowercase();
         if OPEN_TIMELINE_PARTS.iter().any(|part| name.contains(part)) {
             TimelineRole::Open
@@ -109,6 +126,20 @@ impl GateTimeline {
             TimelineRole::Other
         }
     }
+}
+
+/// An object that a gate's slice spawns when it starts, at the gate's own place: the slice's
+/// `PrefabSpawnerComponent` leaves it to the server (`m_isClientAuthoratative` unset), so it
+/// needs a card of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatePart {
+    /// The spawner's entity in the gate's slice (`Visual_Chest`).
+    pub name: String,
+    /// The slice asset's id (the card's asset).
+    #[serde(with = "hex_asset")]
+    pub asset: [u8; ASSET_ID_LEN],
+    /// The component of its position state.
+    pub position_component: u64,
 }
 
 /// One gate-like object of a level script.
@@ -136,9 +167,53 @@ pub struct Gate {
     /// The component of its interact state (a switch's); `None` for a gate without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interact_component: Option<u64>,
+    /// A loot container of an expedition (`LockedChest_Entrance`), not a gate: it stands closed
+    /// without a rule, and its gather is a chest's, not a switch's. The gatherable that its
+    /// slice names (`LootLargeT3`); `None` for a gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// The objects a loot container's slice spawns to be seen (`Visual_Chest`, `Visual_Loot`):
+    /// without them the chest is invisible (Amrine, live 2026-12-25).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<GatePart>,
+    /// The interact component of a loot container's `Locked` state (`@LockedChest`), which its
+    /// slice starts with; `None` for a gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_component: Option<u64>,
+    /// The gatherable state a player can pass it in, when that is not 8: a bridge that is whole
+    /// at 4 and gone at 8 (`basilica_corruptionbridge_b`), a door its slice opens at 4
+    /// (Reekwater's monster closets). `None` for 8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_state: Option<u8>,
 }
 
 impl Gate {
+    /// Whether it is a pressure plate: a player who stands on it uses it.
+    pub fn is_plate(&self) -> bool {
+        let name = self.slice.rsplit('/').next().unwrap_or_default();
+        (name.contains("pressureplate") || name.contains("pressure_plate"))
+            && !name.contains("door")
+    }
+
+    /// Whether it is the object that offers to leave an expedition: a portal stone's object with
+    /// an interact state and no gatherable (`ExitDungeon`); the stone itself has a gatherable.
+    pub fn offers_exit(&self) -> bool {
+        self.gatherable_component.is_none()
+            && self.interact_component.is_some()
+            && self.slice.contains(EXIT_PART)
+    }
+
+    /// Whether it is a door that stands open while healthy ([`Self::entry_state`] 4): its doors'
+    /// solids, which its slice moves aside, block nobody then. A bridge's are its floor.
+    pub fn opens_healthy(&self) -> bool {
+        self.entry_state == Some(PLAYS_IN_HEALTHY)
+            && !self
+                .slice
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.contains(BRIDGE_PART))
+    }
+
     /// Its timeline that plays at `role`.
     pub fn timeline(&self, role: TimelineRole) -> Option<&GateTimeline> {
         self.timelines
@@ -283,6 +358,15 @@ impl DungeonGates {
         write(path, &serde_json::to_string_pretty(&file)?)
     }
 
+    /// The loot containers of level `level`: the gatherable and place of each.
+    pub fn containers_of(&self, level: &str) -> impl Iterator<Item = (&str, [f32; 3])> {
+        self.levels
+            .iter()
+            .filter(move |script| script.level == level)
+            .flat_map(|script| &script.gates)
+            .filter_map(|gate| Some((gate.container.as_deref()?, gate.position)))
+    }
+
     /// The gates of game mode `game_mode`'s level script.
     pub fn of_mode(&self, game_mode: &str) -> Option<&GateLevel> {
         self.by_mode
@@ -302,6 +386,9 @@ impl DungeonGates {
         self.levels.iter().map(|level| level.gates.len()).sum()
     }
 }
+
+/// The part of the slice path of a portal stone and of its exit ([`Gate::offers_exit`]).
+const EXIT_PART: &str = "portalstone";
 
 /// A gate's state when the instance starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +468,9 @@ pub enum GateAction {
 pub struct GateRule {
     /// When it fires.
     pub when: Trigger,
+    /// What must have happened too: it fires with the last of these and `when`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub and: Vec<Trigger>,
     /// What it does.
     pub then: GateAction,
 }
@@ -557,12 +647,36 @@ mod tests {
         assert_eq!(DungeonGates::load(&layout).expect("load"), gates);
     }
 
+    /// The state that the slice names beats the timeline's name.
+    #[test]
+    fn a_timeline_s_role_is_the_state_that_its_slice_starts_it_in() {
+        let timeline = |name: &str, plays_in| GateTimeline {
+            name: name.to_owned(),
+            component: 3,
+            length_s: 6.0,
+            plays_in,
+        };
+        assert_eq!(
+            timeline("Timeline_Bridge", None).role(),
+            TimelineRole::Other
+        );
+        assert_eq!(
+            timeline("Timeline_Bridge", Some(8)).role(),
+            TimelineRole::Open
+        );
+        assert_eq!(
+            timeline("Timeline_Bridge_Open", Some(4)).role(),
+            TimelineRole::Close
+        );
+    }
+
     #[test]
     fn timeline_roles_follow_the_retail_names() {
         let timeline = |name: &str| GateTimeline {
             name: name.to_owned(),
             component: 3,
             length_s: 1.5,
+            plays_in: None,
         };
         assert_eq!(timeline("TimelineToDepleted").role(), TimelineRole::Open);
         assert_eq!(timeline("TimelineToHealthy").role(), TimelineRole::Close);
@@ -580,6 +694,7 @@ mod tests {
         assert_eq!(
             door.rules[1],
             GateRule {
+                and: Vec::new(),
                 when: Trigger::EncounterEngaged {
                     encounter: "EncounterBoss".to_owned()
                 },

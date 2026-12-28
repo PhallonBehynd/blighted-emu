@@ -43,6 +43,7 @@ use nw_messages::{
     facet_entity, facet_of_raw_id,
 };
 use nw_sim_core::Position;
+use nw_sim_core::cage_body::MusicFacts;
 use uuid::Uuid;
 
 use super::slots::Slot;
@@ -435,13 +436,106 @@ pub(super) struct PlayerMusicState {
     observing: Option<u64>,
     /// Server time (ms since 2000-01-01) when its lockout ends.
     lockout_until_ms: Option<u64>,
+    /// What its action list tests of the performance ([`MusicFacts`]), as of the last tick.
+    pub(super) facts: MusicFacts,
+    /// Until when the start its client asked for by [`ACTIVATE_KEY`] may still be on its way.
+    asked_until_ms: Option<u64>,
     /// The changes of its own state not yet sent.
     change: PerformancePlayerState,
     /// The versions of the performances its client got, by slot key.
     pub(super) seen: HashMap<u64, Seen>,
 }
 
+/// The input that starts the game's `MusicalPerformance` action.
+pub(super) const ACTIVATE_KEY: &str = "musicalactions_activate";
+/// How long the action waits for the performance its key asked for. Live 2026-12-26 17:10 UTC
+/// (a player, four tries): the client's create (4891) and our own facts came about 100 ms
+/// after each other; the action list ends the action in state `Unknown`, so ours ended it a
+/// record after the key, our own state took the client over and it left (4881) 65 to 170 ms
+/// after its create. Inferred: the length; a create or a refusal ends the wait before.
+const START_WAIT_MS: u64 = 2_000;
+
+impl Player {
+    /// Notes the music key of one record: with an instrument worn and no lockout the start of a
+    /// performance is on its way.
+    pub(super) fn note_music_key(&mut self, pressed: bool, now_ms: u64, server_ms: u64) {
+        let instrument = self.gear.as_ref().is_some_and(|gear| {
+            INSTRUMENT_SLOTS
+                .into_iter()
+                .any(|slot_id| gear.worn_item(slot_id).is_some())
+        });
+        let locked = self
+            .music
+            .lockout_until_ms
+            .is_some_and(|until| until > server_ms);
+        if pressed && instrument && !locked {
+            self.music.asked_until_ms = Some(now_ms.saturating_add(START_WAIT_MS));
+        }
+    }
+}
+
+/// The instrument slot rows and the grades the action list names.
+const INSTRUMENT_ROWS: [&str; 5] = [
+    "instrument-flute-slot",
+    "instrument-guitar-slot",
+    "instrument-mandolin-slot",
+    "instrument-uprightbass-slot",
+    "instrument-drums-slot",
+];
+const RANKS: [&str; 4] = ["Amazing", "Great", "Okay", "Bad"];
+
+/// The name of `stage` in the client enum `MusicalPerformanceState`.
+const fn stage_name(stage: PerformanceStage) -> &'static str {
+    match stage {
+        PerformanceStage::Unknown => "Unknown",
+        PerformanceStage::WaitingToJoin => "WaitingToJoin",
+        PerformanceStage::Idle => "Idle",
+        PerformanceStage::PreShow => "PreShow",
+        PerformanceStage::PreLoad => "PreLoad",
+        PerformanceStage::Playing => "Playing",
+        PerformanceStage::Results => "Results",
+        PerformanceStage::PostShow => "PostShow",
+        PerformanceStage::Done => "Done",
+        PerformanceStage::Ending => "Ending",
+    }
+}
+
+/// What the action list of the performer of `performance` tests of it.
+fn performer_facts(performance: &Performance, music: &nw_content::music::MusicRules) -> MusicFacts {
+    let named = |names: &[&'static str], name: &str| {
+        names
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(name))
+            .copied()
+    };
+    MusicFacts {
+        state: stage_name(performance.stage),
+        instrument: performance
+            .sheet
+            .and_then(|sheet| music.sheet(sheet))
+            .and_then(|sheet| named(&INSTRUMENT_ROWS, &sheet.instrument))
+            .unwrap_or(MusicFacts::default().instrument),
+        rank: music
+            .grade(f64::from(performance.performance_score()))
+            .and_then(|(_, grade)| named(&RANKS, &grade.name))
+            .unwrap_or_default(),
+    }
+}
+
 impl PlayerMusicState {
+    /// What its action list tests at `now_ms`: the performance it plays in, or one that waits to
+    /// be joined while the start it asked for is on its way.
+    pub(super) fn facts_at(&self, now_ms: u64) -> MusicFacts {
+        let none = self.facts == MusicFacts::default();
+        if none && self.asked_until_ms.is_some_and(|until| now_ms < until) {
+            return MusicFacts {
+                state: stage_name(PerformanceStage::WaitingToJoin),
+                ..self.facts
+            };
+        }
+        self.facts
+    }
+
     /// The state of a player that arrives with `saved`: a lockout that has not ended goes on.
     pub(super) fn of(saved: &PlayerMusic) -> Self {
         Self {
@@ -526,6 +620,22 @@ impl SimWorld {
         if call.header() != music_header(number) {
             tracing::debug!(player = number, ?call, "music call of another target");
             return;
+        }
+        // Player report 2026-12-26 (`04A_Side05_02_PlayForTown`): no song and no instrument to
+        // pick, then the lockout. The notes of a song are left out: several a second.
+        if !matches!(call, MusicClientMsg::ValidateInput { .. }) {
+            let worn = self.worn_instrument_slots(entity);
+            let shown = self
+                .performances
+                .of_performer(number)
+                .map(|(_, performance)| {
+                    (
+                        performance.stage as u8,
+                        performance.song,
+                        performance.pages.clone(),
+                    )
+                });
+            tracing::info!(player = number, ?call, ?worn, ?shown, "music call");
         }
         match call {
             MusicClientMsg::CreatePerformance { .. } => {
@@ -727,6 +837,9 @@ impl SimWorld {
         let answer = match refusal {
             Some(error) => {
                 tracing::debug!(player = number, ?error, "performance refused");
+                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                    player.music.asked_until_ms = None;
+                }
                 MusicServerMsg::PerformanceFailed {
                     header,
                     error: error as u8,
@@ -850,6 +963,7 @@ impl SimWorld {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             let music = &mut player.music;
             music.performing = None;
+            music.asked_until_ms = None;
             music.lockout_until_ms = Some(server_ms.saturating_add(LOCKOUT_MS));
             music.change.performance = Some(NO_PERFORMANCE);
             music.change.lockout = Some(LOCKOUT);
@@ -873,10 +987,34 @@ impl SimWorld {
                 player.music.lockout_due(server_ms);
             }
         }
+        self.performers_facts();
         for performance in self.performances.by_number.values_mut() {
             if !performance.pending.is_empty() {
                 performance.published = std::mem::take(&mut performance.pending);
                 performance.version = performance.version.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Gives every player the facts of the performance it plays in, as its client knows them:
+    /// from the moment its own state names the performance until it leaves.
+    fn performers_facts(&mut self) {
+        let content = Arc::clone(&self.content);
+        let entities: Vec<Entity> = self.by_connection.values().copied().collect();
+        for entity in entities {
+            let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+                continue;
+            };
+            let facts = player
+                .music
+                .performing
+                .and_then(|_| self.performances.of_performer(player.number))
+                .map_or_else(MusicFacts::default, |(_, performance)| {
+                    performer_facts(performance, &content.music)
+                });
+            if player.music.facts != facts {
+                tracing::info!(player = player.number, ?facts, "music state");
+                player.music.facts = facts;
             }
         }
     }

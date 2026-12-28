@@ -101,6 +101,8 @@ use nw_world::slice_data::GUID_LEN;
 use uuid::Uuid;
 
 use super::encounter_roots::EncounterObjects;
+use super::expedition_mode::slice_stem;
+use super::expedition_scripts::{USE_STARTS, UseStart};
 use super::gear::ItemReason;
 use super::loot_bag::LimitsSent;
 use super::{Body, Player, SimWorld, Vitals};
@@ -239,6 +241,10 @@ pub(super) trait ScriptHost {
     /// Mob `mob`, just spawned by an open world encounter, takes the nearest living player for
     /// whom `in_volume` holds as its target. A host without players does nothing.
     fn engage(&mut self, _mob: u64, _in_volume: &dyn Fn(Position) -> bool) {}
+    /// Where encounter mob `mob` stands; a host without mob bodies knows none.
+    fn mob_place(&self, _mob: u64) -> Option<Position> {
+        None
+    }
     /// The place of start object `entity` while it is a defended object that has not broken
     /// ([`super::encounter_roots::EncounterObjects::defended_place`]); a host without defended
     /// objects has none.
@@ -261,6 +267,8 @@ pub(super) struct ScriptView {
     pub(super) living: Vec<Position>,
     /// The places of every player, living or dead.
     pub(super) everyone: Vec<Position>,
+    /// The places of the dead players.
+    pub(super) fallen: Vec<Position>,
     /// Some player is in the instance (living or dead).
     pub(super) present: bool,
     /// The encounter events the mobs' trees sent: (mob, event id).
@@ -560,6 +568,11 @@ struct EncounterRun {
     reported: bool,
     /// Open world: since when no player is near.
     left_since_ms: Option<u64>,
+    /// Open world: since when every player at it is dead ([`WIPE_WAIT_MS`]).
+    fell_ms: Option<u64>,
+    /// Open world: the last tick of that wait, up to which its times moved
+    /// ([`EncounterRun::shift`]).
+    held_ms: u64,
     /// Open world: when it ended.
     done_ms: Option<u64>,
     /// When its last top stage ended.
@@ -612,6 +625,9 @@ pub(crate) struct DungeonRun {
     group_of: Vec<Option<usize>>,
     /// Whether it runs the daily twin of each encounter that has one ([`trial_variant`]).
     daily: bool,
+    /// The world boss encounter that is up ([`super::world_bosses`]): it shows on the map
+    /// before a player is near.
+    world_boss: Option<usize>,
     /// The players who were at the end of each encounter that ended, by encounter index
     /// ([`DungeonRun::note_win`]); kept through its resets.
     wins: std::collections::BTreeSet<(usize, u64)>,
@@ -621,6 +637,11 @@ pub(crate) struct DungeonRun {
     /// The encounters of an instance's script that never start ([`never_starts`]): they stay
     /// idle and the run ends without them. All false in the open world.
     dormant: Vec<bool>,
+    /// The encounters that wait for a player's use of an object, each with the file name of the
+    /// object's slice ([`super::expedition_scripts::USE_STARTS`]).
+    waiting: Vec<(usize, &'static str)>,
+    /// The cutscene stages that ended and were told to the quests: (encounter, stage).
+    cutscenes_told: std::collections::BTreeSet<(usize, usize)>,
 }
 
 /// Whether `encounter` never starts by itself: the first stage it runs (its first top stage, or
@@ -901,16 +922,68 @@ impl DungeonRun {
             groups,
             group_of,
             daily: false,
+            world_boss: None,
             wins: std::collections::BTreeSet::new(),
             held_by,
             dormant,
+            waiting: Vec::new(),
+            cutscenes_told: std::collections::BTreeSet::new(),
         }
     }
 
+    /// The cutscenes whose stage ended since the last call, by id.
+    fn cutscenes_over(&mut self) -> Vec<u32> {
+        let mut over = Vec::new();
+        for (index, (encounter, run)) in self
+            .script
+            .encounters
+            .iter()
+            .zip(&self.encounters)
+            .enumerate()
+        {
+            for (stage, (def, known)) in encounter.stages.iter().zip(&run.stages).enumerate() {
+                if known.status != StageStatus::Done {
+                    continue;
+                }
+                for objective in &def.objectives {
+                    if let ObjectiveSpec::CutsceneFinished { cutscene } = &objective.kind
+                        && self.cutscenes_told.insert((index, stage))
+                    {
+                        over.push(lowercase_crc32(cutscene));
+                    }
+                }
+            }
+        }
+        over
+    }
+
+    /// The run with each encounter of `starts` held until its object is used
+    /// ([`Self::object_used`]).
+    fn waiting_for<'a>(mut self, starts: impl Iterator<Item = &'a UseStart>) -> Self {
+        for start in starts {
+            let index = self
+                .script
+                .encounters
+                .iter()
+                .position(|encounter| slice_stem(&encounter.slice) == start.encounter);
+            self.waiting
+                .extend(index.map(|index| (index, start.object)));
+        }
+        self
+    }
+
+    /// A player used an object of the slice with file name `object`: the encounters that waited
+    /// for it may start, and do not wait again after a reset.
+    pub(super) fn object_used(&mut self, object: &str) {
+        self.waiting.retain(|(_, waits_for)| *waits_for != object);
+    }
+
     /// Whether encounter `index` does not run now: it waits for the encounter before it in its
-    /// script's wave order ([`wave_order`]), or it never starts ([`never_starts`]).
+    /// script's wave order ([`wave_order`]) or for the use of an object
+    /// ([`Self::waiting_for`]), or it never starts ([`never_starts`]).
     pub(super) fn held(&self, index: usize) -> bool {
         self.dormant.get(index).copied().unwrap_or_default()
+            || self.waiting.iter().any(|(waits, _)| *waits == index)
             || self
                 .held_by
                 .get(index)
@@ -962,7 +1035,7 @@ impl DungeonRun {
         let shown = if grouped {
             self.chosen(index) && run.status != EncounterStatus::Done
         } else {
-            running
+            running || self.world_boss == Some(index)
         };
         shown.then_some(running)
     }
@@ -1270,6 +1343,23 @@ impl DungeonRun {
             .unwrap_or_default()
     }
 
+    /// Whether encounter `index` runs.
+    pub(super) fn is_running(&self, index: usize) -> bool {
+        self.encounters
+            .get(index)
+            .is_some_and(|run| run.status == EncounterStatus::Running)
+    }
+
+    /// The mobs of encounter `index` whose bodies stand.
+    pub(super) fn encounter_mobs(&self, index: usize) -> impl Iterator<Item = u64> + '_ {
+        self.encounters
+            .get(index)
+            .into_iter()
+            .flat_map(|run| &run.mobs)
+            .filter(|mob| !mob.gone)
+            .map(|mob| mob.entity)
+    }
+
     /// The live mobs of every encounter.
     pub(super) fn mobs(&self) -> impl Iterator<Item = u64> + '_ {
         self.encounters
@@ -1321,6 +1411,27 @@ impl DungeonRun {
         let started = intros.iter().any(|status| *status != StageStatus::Pending);
         let running = intros.contains(&StageStatus::Running);
         Some(started && !running)
+    }
+
+    /// Whether an intro stage of the encounter that spawned mob `mob` has started, other than one
+    /// that waits for the players (an `EntityActiveState` objective, as `Intro 0 - Wait`): that
+    /// one runs from the opening of the instance. Bug before: it started the clock, which was
+    /// over before the players came; Isabella of the Dynasty Shipyard took hits in her intro,
+    /// began it again and again, and her fight never went on (live 2026-12-27 17:08 UTC).
+    pub(super) fn boss_intro_started(&self, mob: u64) -> bool {
+        self.encounter_of_mob(mob).is_some_and(|(encounter, run)| {
+            encounter
+                .stages
+                .iter()
+                .zip(&run.stages)
+                .any(|(stage, state)| {
+                    state.status != StageStatus::Pending
+                        && stage.name.to_lowercase().contains(INTRO_STAGE_MARK)
+                        && !stage.objectives.iter().any(|objective| {
+                            matches!(objective.kind, ObjectiveSpec::EntityActiveState { .. })
+                        })
+                })
+        })
     }
 
     /// When the stage named `stage` of the encounter that spawned mob `mob` started, while it
@@ -1619,9 +1730,110 @@ impl EncounterState {
     }
 }
 
+/// How long an open world encounter whose players all died waits for one of them to come back
+/// before it resets (user rule, 2026-12-27; the game's own grace periods are 0 to 10 s).
+const WIPE_WAIT_MS: u64 = 5 * 60 * MS_PER_S;
+/// The shortest time from the end of a Soulwarden event ([`super::world_bosses::scales_too`]) to
+/// its next start (user rule, 2026-12-27: "at least 5 minutes, maybe 10"; the game's own: 2).
+const EVENT_REST_MS: u64 = 10 * 60 * MS_PER_S;
+
+/// Whether a dead player lies in `encounter`'s volume or at its edge ([`FIGHT_EDGE_M`]).
+fn fell_at(encounter: &Encounter, view: &ScriptView, near_m: f32) -> bool {
+    let middle = volume_middle(encounter);
+    let radius_m = if encounter.detector.is_some() {
+        volume_radius_m(encounter)
+    } else {
+        near_m
+    };
+    view.fallen.iter().any(|at| {
+        detects(encounter, *at, near_m) || at.horizontal_distance(middle) <= radius_m + FIGHT_EDGE_M
+    })
+}
+
+impl EncounterRun {
+    /// Moves every time of the run `by_ms` later: the time the run stood still does not count
+    /// for its stages' limits, its spawns' delays or its comebacks.
+    fn shift(&mut self, by_ms: u64) {
+        let move_on = |at: &mut u64| *at = at.saturating_add(by_ms);
+        for stage in &mut self.stages {
+            move_on(&mut stage.started_ms);
+            stage.due.iter_mut().for_each(|(at, _)| move_on(at));
+        }
+        for mob in &mut self.mobs {
+            mob.died_ms.iter_mut().for_each(move_on);
+            mob.ends_ms.iter_mut().for_each(move_on);
+        }
+        self.refills
+            .iter_mut()
+            .for_each(|refill| move_on(&mut refill.due_ms));
+        for timed in &mut self.timed {
+            move_on(&mut timed.due_ms);
+            timed.ends_ms.iter_mut().for_each(move_on);
+        }
+        for area in &mut self.hazard_areas {
+            move_on(&mut area.on_ms);
+            move_on(&mut area.off_ms);
+        }
+        for picked in &mut self.picked {
+            picked.due_ms.iter_mut().for_each(move_on);
+            picked.leaves_ms.iter_mut().for_each(move_on);
+        }
+        for deactivator in &mut self.deactivators {
+            deactivator.ends_ms.iter_mut().for_each(move_on);
+        }
+        for trigger in &mut self.area_triggers {
+            trigger.fired_ms.iter_mut().for_each(move_on);
+        }
+        self.gather_clocks
+            .iter_mut()
+            .for_each(|clock| move_on(&mut clock.last_ms));
+        self.entity_events
+            .iter_mut()
+            .for_each(|(_, _, at)| move_on(at));
+        self.events.iter_mut().for_each(|(_, at)| move_on(at));
+        self.cutscenes_ended
+            .iter_mut()
+            .for_each(|(_, at)| move_on(at));
+    }
+}
+
+/// Whether `run`, whose players all died, still waits for one of them at `now_ms`
+/// ([`WIPE_WAIT_MS`]): its stages and their times stand still then and its mobs stay. `None`
+/// when no such wait runs; `Some(false)` when it is over.
+fn waits_after_wipe(
+    encounter: &Encounter,
+    run: &mut EncounterRun,
+    view: &ScriptView,
+    (living, near_m): (bool, f32),
+    now_ms: u64,
+) -> Option<bool> {
+    if living {
+        if run.fell_ms.take().is_some() {
+            tracing::info!(encounter = %encounter.name, "a player is back at the open world event");
+        }
+        return None;
+    }
+    if run.fell_ms.is_none() {
+        let fell = run.status == EncounterStatus::Running
+            && fell_at(encounter, view, near_m)
+            && !only_timed_stages_left(encounter, run);
+        if !fell {
+            return None;
+        }
+        tracing::info!(encounter = %encounter.name, "every player at the open world event is dead: it waits");
+        run.fell_ms = Some(now_ms);
+        run.held_ms = now_ms;
+    }
+    run.shift(now_ms.saturating_sub(run.held_ms));
+    run.held_ms = now_ms;
+    let since = run.fell_ms.unwrap_or(now_ms);
+    Some(now_ms.saturating_sub(since) < WIPE_WAIT_MS)
+}
+
 /// The open world's part of an encounter's tick: whether the encounter runs its stages in this
 /// tick. It waits idle until a player is near, resets when every player left for its grace
-/// period while a fight of it is still open ([`only_timed_stages_left`]), and starts again
+/// period while a fight of it is still open ([`only_timed_stages_left`]), waits for its players
+/// when they all died ([`waits_after_wipe`]), and starts again
 /// [`OpenWorldRules::respawn_ms`] after its end.
 fn open_world_step(
     encounter: &Encounter,
@@ -1640,12 +1852,28 @@ fn open_world_step(
         EncounterStatus::Done => {
             bury(run, host, now_ms);
             let done = *run.done_ms.get_or_insert(now_ms);
-            if now_ms.saturating_sub(done) >= respawn_ms(encounter, rules, done) {
+            if now_ms.saturating_sub(done) >= rest_ms(encounter, rules, done) {
                 reset(run, host, now_ms);
             }
             false
         }
         EncounterStatus::Due(_) | EncounterStatus::Running => {
+            let edge = fights_at_the_edge(encounter, run, host, view, rules.near_m);
+            let living = edge
+                || view
+                    .living
+                    .iter()
+                    .any(|player| detects(encounter, *player, rules.near_m));
+            match waits_after_wipe(encounter, run, view, (living, rules.near_m), now_ms) {
+                Some(true) => return false,
+                Some(false) => {
+                    tracing::info!(encounter = %encounter.name, "no player came back: the open world event resets");
+                    reset(run, host, now_ms);
+                    return false;
+                }
+                None => {}
+            }
+            let near = near || edge;
             run.left_since_ms = (!near).then(|| run.left_since_ms.unwrap_or(now_ms));
             let grace_ms = u64::from(encounter.grace_period_s).saturating_mul(MS_PER_S);
             let left = run
@@ -1658,6 +1886,48 @@ fn open_world_step(
             !left
         }
     }
+}
+
+/// A living player this near a living mob of an encounter fights it, m (our choice: the reach of
+/// a melee swing with a step or two).
+const FIGHT_REACH_M: f32 = 10.0;
+/// How far past its encounter's volume a mob may stand for that, m (our choice: a mob led
+/// farther off does not hold the encounter).
+const FIGHT_EDGE_M: f32 = 25.0;
+
+/// Whether a living player stands beside a living mob of `run` that is at most a little outside
+/// the encounter's volume: the player has not left the fight.
+///
+/// Bug, lab 2026-12-25 18:36:40Z (`WorldEvent_SpawnGroup_Enc_1625_LegionAttack`, a sphere of
+/// 50 m, grace 1 s): the last archer of `Wave_02 - Objective: Kill AI` stood 52.6 m from the
+/// middle and holds its range, so the player who stepped up to it with a sword was out of the
+/// volume; the fight started over with one mob left at 1,975 health.
+fn fights_at_the_edge(
+    encounter: &Encounter,
+    run: &EncounterRun,
+    host: &impl ScriptHost,
+    view: &ScriptView,
+    near_m: f32,
+) -> bool {
+    let middle = volume_middle(encounter);
+    // As [`detects`]: an encounter without a detector holds the players within `near_m`.
+    let radius_m = if encounter.detector.is_some() {
+        volume_radius_m(encounter)
+    } else {
+        near_m
+    };
+    let edge_m = radius_m + FIGHT_EDGE_M;
+    run.mobs
+        .iter()
+        .filter(|mob| !mob.of_object && !mob.gone && mob.died_ms.is_none())
+        .filter(|mob| host.health(mob.entity).is_some_and(|health| health > 0))
+        .filter_map(|mob| host.mob_place(mob.entity))
+        .filter(|at| at.horizontal_distance(middle) <= edge_m)
+        .any(|at| {
+            view.living
+                .iter()
+                .any(|player| player.distance(at) <= FIGHT_REACH_M)
+        })
 }
 
 /// Whether every top stage of `encounter` that is not done ends by itself: each of its
@@ -1733,8 +2003,27 @@ pub(super) fn volume_middle(encounter: &Encounter) -> Position {
         .map_or(position(encounter.position), |detector| Position {
             x: detector.place[0][PLACE],
             y: detector.place[1][PLACE],
-            z: encounter.position[2],
+            z: volume_height(encounter, detector.place[2][PLACE]),
         })
+}
+
+/// The height of `encounter`'s floor under its detector at height `detector_z`: its place's, or
+/// for a detector far over or under that ([`APART_M`]) the nearest spawn's
+/// (`WorldEvent_SpawnGroup_Single_10223`: its root at a tower's foot, the fight on top).
+fn volume_height(encounter: &Encounter, detector_z: f32) -> f32 {
+    const APART_M: f32 = 20.0;
+    let own = encounter.position[2];
+    if (detector_z - own).abs() <= APART_M {
+        return own;
+    }
+    encounter
+        .stages
+        .iter()
+        .flat_map(|stage| &stage.spawns)
+        .flat_map(|spawn| &spawn.locations)
+        .map(|at| at[2])
+        .min_by(|a, b| (a - detector_z).abs().total_cmp(&(b - detector_z).abs()))
+        .unwrap_or(own)
 }
 
 /// The height of the middle of a standing player body over its feet, m (half the standing
@@ -1753,6 +2042,17 @@ pub(super) fn volume_levels(encounter: &Encounter) -> Option<(f32, f32)> {
     let upright = from[0] == to[0] && from[1] == to[1] && detector.place[UP][UP] > 0.0;
     let base = detector.place[UP][PLACE];
     upright.then(|| (base + from[UP].min(to[UP]), base + from[UP].max(to[UP])))
+}
+
+/// How long an open world encounter rests after its end at `done_ms`: its respawn time
+/// ([`respawn_ms`]), and a Soulwarden event [`EVENT_REST_MS`] at the least.
+fn rest_ms(encounter: &Encounter, rules: OpenWorldRules, done_ms: u64) -> u64 {
+    let own = respawn_ms(encounter, rules, done_ms);
+    if super::world_bosses::scales_too(&encounter.name) {
+        own.max(EVENT_REST_MS)
+    } else {
+        own
+    }
 }
 
 /// How long after its end at `done_ms` an open world encounter starts again: a time in its
@@ -1793,6 +2093,20 @@ pub(super) const fn mixed(seed: u64) -> u64 {
     mixed = (mixed ^ (mixed >> 30)).wrapping_mul(SPLITMIX_MUL_A);
     mixed = (mixed ^ (mixed >> 27)).wrapping_mul(SPLITMIX_MUL_B);
     mixed ^ (mixed >> 31)
+}
+
+/// The event a boss's tree sends at the end of its intro animation (`bossintro.behaviortree`).
+const TREE_INTRO_EVENT: &str = "Intro_Complete";
+/// The event that the intro stage of Simon Grey and of the ice golem waits for: no tree sends it
+/// (all 72 boss slices of the encounters that wait for events, build 25810808).
+const OTHER_INTRO_EVENT: &str = "Intro2_Complete";
+
+/// Whether the event `sent` is the one an objective waits for (`awaited`): the same, or the end
+/// of the boss's intro for a stage that waits for the name no tree sends.
+fn ends_wait(sent: &str, awaited: &str) -> bool {
+    sent.eq_ignore_ascii_case(awaited)
+        || (awaited.eq_ignore_ascii_case(OTHER_INTRO_EVENT)
+            && sent.eq_ignore_ascii_case(TREE_INTRO_EVENT))
 }
 
 fn tick_encounter(
@@ -1860,7 +2174,8 @@ fn tick_encounter(
     if run.status != EncounterStatus::Running {
         return;
     }
-    let wiped = view.present && view.living.is_empty();
+    // The open world has its own wait ([`waits_after_wipe`]).
+    let wiped = !run.open_world && view.present && view.living.is_empty();
     run.wiped_since_ms = wiped.then(|| run.wiped_since_ms.unwrap_or(now_ms));
     let grace_ms = u64::from(encounter.grace_period_s).saturating_mul(MS_PER_S);
     let wipe_over = run
@@ -2316,7 +2631,9 @@ fn step_stage(
         let started = run.stages[stage].started_ms;
         let limit_ms = u64::from(objective.time_limit_s).saturating_mul(MS_PER_S);
         let timed_out = objective.time_limit_s > 0 && now_ms.saturating_sub(started) >= limit_ms;
-        let met = objective_met(encounter, run, &*host, stage, &objective.kind, started);
+        let met = objective_met(encounter, run, &*host, stage, &objective.kind, started)
+            || fell_before(encounter, run, stage, &objective.kind)
+            || held_by_objects_of_a_won_fight(encounter, run, stage, &objective.kind);
         // A failure objective that runs out unmet is survived, never failed.
         let timed_out_unmet =
             timed_out && !objective.succeed_on_timeout && !met && !objective.failure;
@@ -3295,6 +3612,89 @@ fn is_under(encounter: &Encounter, stage: usize, ancestor: usize) -> bool {
         })
 }
 
+/// Whether the one mob that objective `kind` of stage `stage` wants destroyed, which another
+/// stage spawned, fell before the stage began: no mob of it lives and none comes. Live
+/// 2026-12-26 19:20 UTC (`QuestHeartforge`): the guardian died while `Light_Fires` ran, its
+/// kill stage never ended, so its cutscene never came and the quest stood still.
+fn fell_before(
+    encounter: &Encounter,
+    run: &EncounterRun,
+    stage: usize,
+    kind: &ObjectiveSpec,
+) -> bool {
+    let ObjectiveSpec::SliceDestroyed {
+        target: Some(target),
+        required,
+    } = kind
+    else {
+        return false;
+    };
+    if run.open_world || *required > ONE {
+        return false;
+    }
+    let own: Vec<&EncounterMob> = run
+        .mobs
+        .iter()
+        .filter(|mob| is_of(encounter, mob, *target))
+        .collect();
+    let comes = |mob: &EncounterMob| {
+        encounter
+            .stages
+            .iter()
+            .zip(&run.stages)
+            .any(|(def, known)| {
+                def.spawns.iter().any(|spawn| spawn.target == mob.target)
+                    && (known.status == StageStatus::Pending || !known.due.is_empty())
+            })
+    };
+    !own.is_empty()
+        && own.iter().all(|mob| {
+            mob.died_ms.is_some()
+                && !is_under(encounter, mob.stage, stage)
+                && encounter
+                    .targets
+                    .get(mob.target)
+                    .and_then(|own| own.slices.get(mob.slice))
+                    .is_some_and(|own| mob_at(own, encounter.difficulty).is_some())
+                && !comes(mob)
+        })
+}
+
+/// Whether objective `kind` of top stage `stage` waits for objects (the guardian's fires) while
+/// the mob that a later top stage wants destroyed fell already ([`fell_before`]).
+fn held_by_objects_of_a_won_fight(
+    encounter: &Encounter,
+    run: &EncounterRun,
+    stage: usize,
+    kind: &ObjectiveSpec,
+) -> bool {
+    let ObjectiveSpec::SliceDestroyed {
+        target: Some(target),
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    let objects = encounter.targets.get(*target).is_some_and(|target| {
+        !target.slices.is_empty()
+            && target
+                .slices
+                .iter()
+                .all(|slice| mob_at(slice, encounter.difficulty).is_none())
+    });
+    let Some(place) = encounter.top_stages.iter().position(|top| *top == stage) else {
+        return false;
+    };
+    objects
+        && encounter.top_stages[place + 1..].iter().any(|later| {
+            encounter.stages.get(*later).is_some_and(|def| {
+                def.objectives
+                    .iter()
+                    .any(|objective| fell_before(encounter, run, *later, &objective.kind))
+            })
+        })
+}
+
 /// The mobs an objective of stage `stage` tracks: those of `target` (Inferred: when no mob
 /// of the encounter is of it, the target is a creature the stage's spawner slices pick by
 /// their own alias, so the stage's own mobs), or the stage's own mobs without a target.
@@ -3355,7 +3755,19 @@ fn spawns_for(
         return own.mob.is_some() && target.is_some_and(same_slice);
     }
     match target {
-        Some(target) => same_slice(target),
+        // The target may name the creature slice that the stage's spawner spawns. Live 2026-12-26
+        // (`QuestHeartforge`): `Wave_00 - Setup` waits for `ai_heartforge_guardian`, which
+        // `pointspawner_1wp_stand_heartforge` spawns; the stage never ended, so the trial had
+        // no cutscene and no exit.
+        Some(target) => {
+            same_slice(target)
+                || encounter.targets.get(target).is_some_and(|wanted| {
+                    wanted
+                        .slices
+                        .iter()
+                        .any(|slice| own.spawned_slices.contains(&slice.path))
+                })
+        }
         None => is_under(encounter, mob.stage, stage),
     }
 }
@@ -3445,7 +3857,7 @@ fn objective_met(
         ObjectiveSpec::EncounterEvent { event } => run
             .events
             .iter()
-            .any(|(sent, at)| *at >= started_ms && sent.eq_ignore_ascii_case(event)),
+            .any(|(sent, at)| *at >= started_ms && ends_wait(sent, event)),
         ObjectiveSpec::EntityActiveState {
             entity,
             on_activated,
@@ -3619,6 +4031,10 @@ impl ScriptHost for SimHost<'_> {
                 None
             }
         }
+    }
+
+    fn mob_place(&self, mob: u64) -> Option<Position> {
+        self.world.mobs.places(mob).map(|(at, _)| at)
     }
 
     fn engage(&mut self, mob: u64, in_volume: &dyn Fn(Position) -> bool) {
@@ -3858,7 +4274,25 @@ impl SimWorld {
                     chests = script.chests.len(),
                     "dungeon script"
                 );
-                Some(DungeonRun::of_trial(instance, script, daily))
+                // An encounter waits only for an object that stands ready to be used: one the
+                // level lacks or that starts used would keep it from starting at all.
+                let ready = |object: &str| {
+                    let gates = &self.content.dungeon_gates;
+                    gates.of_mode(&game_mode).is_some_and(|level| {
+                        let rules = self
+                            .content
+                            .dungeon_gate_rules
+                            .of_level(&level.script_slice);
+                        level.gates.iter().any(|gate| {
+                            slice_stem(&gate.slice) == object
+                                && rules.is_some_and(|rules| rules.of_gate(&gate.name).is_some())
+                        })
+                    })
+                };
+                let starts = USE_STARTS.iter().filter(|start| {
+                    start.game_mode.eq_ignore_ascii_case(&game_mode) && ready(start.object)
+                });
+                Some(DungeonRun::of_trial(instance, script, daily).waiting_for(starts))
             });
             self.encounter_roots = self.dungeon_run.as_ref().map_or_else(
                 super::encounter_roots::EncounterRoots::default,
@@ -3890,6 +4324,7 @@ impl SimWorld {
             mutated: true,
         };
         let outcomes = run.tick(host, &view, &owned, now_ms);
+        self.cutscenes_over(&mut run, now_ms);
         let owned = vec![true; run.script.encounters.len()];
         self.show_encounters(&mut run, &owned, now_ms);
         self.tick_gates(&run, now_ms);
@@ -3929,6 +4364,22 @@ impl SimWorld {
             }
         }
         self.dungeon_run = Some(run);
+    }
+
+    /// Each cutscene whose stage of `run` ended counts as seen for the quests of every player of
+    /// the instance: a client that never played it sends no end, and its quest would stand still.
+    fn cutscenes_over(&mut self, run: &mut DungeonRun, now_ms: u64) {
+        for cutscene in run.cutscenes_over() {
+            let mut query = self.world.query::<&Player>();
+            let players: Vec<u64> = query
+                .iter(&self.world)
+                .map(|player| player.number)
+                .collect();
+            tracing::info!(cutscene, players = players.len(), "cutscene stage over");
+            for number in players {
+                self.quest_event(number, Event::CutsceneEnded(cutscene), now_ms);
+            }
+        }
     }
 
     /// The instance's run ended for `why`: a mutated run's rewards, the expedition's end time
@@ -3976,7 +4427,9 @@ impl SimWorld {
             let at = body.motion.position();
             view.present = true;
             view.everyone.push(at);
-            if !vitals.health.is_dead() {
+            if vitals.health.is_dead() {
+                view.fallen.push(at);
+            } else {
                 view.living.push(at);
             }
         }
@@ -4025,6 +4478,9 @@ impl SimWorld {
         };
         self.see_players(&mut view);
         let owned = self.runs_here(&run, self.unix_now_ms());
+        run.world_boss = self
+            .open_world_boss(&run.script, self.unix_now_ms())
+            .flatten();
         self.note_event_players(&mut run, now_ms);
         let host = &mut SimHost {
             world: self,
@@ -4036,7 +4492,15 @@ impl SimWorld {
                     encounter = %run.script.encounters[index].name,
                     "open world encounter done"
                 );
-                if let Some((at, radius_m, event)) = run.rewards_of(index) {
+                let encounter = &run.script.encounters[index];
+                if self.combat.world_bosses.enabled && Self::is_world_boss(&encounter.name) {
+                    let event = encounter
+                        .rewards
+                        .as_ref()
+                        .and_then(|rewards| rewards.events.first())
+                        .map(String::as_str);
+                    self.world_boss_won(&encounter.name, event, now_ms);
+                } else if let Some((at, radius_m, event)) = run.rewards_of(index) {
                     let event = event.to_owned();
                     self.reward_encounter(position(at), radius_m, &event, now_ms);
                 }
@@ -4053,6 +4517,7 @@ impl SimWorld {
             }
         }
         self.show_encounters(&mut run, &owned, now_ms);
+        self.follow_world_boss(&run);
         self.world_events = Some(run);
     }
 
@@ -4073,11 +4538,13 @@ impl SimWorld {
     /// another sim's cell does; one that runs keeps running.
     fn runs_here(&self, run: &DungeonRun, unix_ms: u64) -> Vec<bool> {
         let phase = self.day_phase();
+        let boss = self.open_world_boss(&run.script, unix_ms);
         run.script
             .encounters
             .iter()
             .zip(&run.encounters)
-            .map(|(encounter, state)| {
+            .enumerate()
+            .map(|(index, (encounter, state))| {
                 let [x, y, z] = encounter.position;
                 let running = state.status != EncounterStatus::Idle;
                 self.owns(Point { x, y, z })
@@ -4085,7 +4552,9 @@ impl SimWorld {
                         .content
                         .time_of_day
                         .slice_holds(&encounter.slice, phase, running)
-                    && (running || self.schedule_allows(encounter.schedule.as_ref(), unix_ms))
+                    && (running
+                        || boss == Some(Some(index))
+                        || self.schedule_allows(encounter.schedule.as_ref(), unix_ms))
             })
             .collect()
     }
@@ -4252,6 +4721,8 @@ mod tests {
     /// A test host: spawned mobs by entity with their health and phase.
     #[derive(Default)]
     struct Host {
+        /// Where its mobs stand, when a test places them.
+        mob_places: HashMap<u64, [f32; 3]>,
         next: u64,
         /// The last slice area handle: apart from the entity numbers, which `kill` reads as the
         /// order of `spawned`.
@@ -4366,6 +4837,10 @@ mod tests {
         }
         fn close_slice_areas(&mut self, handle: u64) {
             self.open_areas.retain(|(open, _)| *open != handle);
+        }
+
+        fn mob_place(&self, mob: u64) -> Option<Position> {
+            self.mob_places.get(&mob).copied().map(position)
         }
 
         fn engage(&mut self, mob: u64, in_volume: &dyn Fn(Position) -> bool) {
@@ -5135,13 +5610,34 @@ mod tests {
         run.tick(&mut host, &view(&[far]), &[], T0);
         run.tick(&mut host, &view(&[far]), &[], T0 + 1);
         assert_eq!(run.boss_intro_over(BOSS_MOB), Some(false), "no intro yet");
+        assert!(!run.boss_intro_started(BOSS_MOB), "its clock waits");
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 2);
         assert_eq!(run.boss_intro_over(BOSS_MOB), Some(false), "the intro runs");
+        assert!(run.boss_intro_started(BOSS_MOB), "its clock runs");
         let mut events = view(&[PLACE]);
         events.events.push((BOSS_MOB, "Intro2_Complete".to_owned()));
         run.tick(&mut host, &events, &[], T0 + 3);
         assert_eq!(run.boss_intro_over(BOSS_MOB), Some(true));
         assert_eq!(run.boss_intro_over(BOSS_MOB + 100), None, "no mob of it");
+    }
+
+    /// `Intro 0 - Wait` runs from the opening of the instance: the clock waits for the intro
+    /// that plays.
+    #[test]
+    fn an_intro_stage_that_waits_for_players_starts_no_clock() {
+        const BOSS_MOB: u64 = 1;
+        let mut encounter = boss_encounter();
+        "Intro 0 - Wait".clone_into(&mut encounter.stages[1].name);
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        let far = [0.0, 0.0, 0.0];
+        run.tick(&mut host, &view(&[far]), &[], T0);
+        run.tick(&mut host, &view(&[far]), &[], T0 + 1);
+        assert_eq!(stage_status(&run, 1), StageStatus::Running, "it waits");
+        assert!(!run.boss_intro_started(BOSS_MOB), "its clock waits");
+        assert_eq!(run.boss_intro_over(BOSS_MOB), Some(false));
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 2);
+        assert!(run.boss_intro_started(BOSS_MOB), "the intro plays");
     }
 
     /// Retail `DungeonFirstLight01` `Encounter_SecondBoss`: the main wave ends with the
@@ -5366,6 +5862,146 @@ mod tests {
         );
     }
 
+    /// Live 2026-12-26 19:20 UTC (`QuestHeartforge`): a boss shot dead before its kill stage
+    /// began, while a stage waited for fires, ends both; the cutscene stage ends at its limit
+    /// and is told once.
+    #[test]
+    fn a_boss_that_fell_early_ends_its_fight_and_the_cutscene_is_told() {
+        const FIRES: usize = 1;
+        const LIMIT_S: u32 = 63;
+        let destroyed = |target| ObjectiveSpec::SliceDestroyed {
+            target: Some(target),
+            required: 1,
+        };
+        let spawn = |target| Spawn {
+            target,
+            count: 1,
+            locations: vec![PLACE],
+            ..Spawn::default()
+        };
+        let stage = |spawns, objectives| Stage {
+            spawns,
+            objectives,
+            ..Stage::default()
+        };
+        let mut encounter = boss_encounter();
+        let boss = encounter.targets[BOSS].clone();
+        let fires = Target {
+            name: "Fire".to_owned(),
+            slices: vec![TargetSlice {
+                path: "slices/fire.dynamicslice".to_owned(),
+                mob: None,
+                ..TargetSlice::default()
+            }],
+        };
+        encounter.targets = vec![boss, fires];
+        encounter.stages = vec![
+            stage(
+                vec![spawn(0), spawn(FIRES)],
+                vec![objective(ObjectiveSpec::InvasionWave, 1, true)],
+            ),
+            stage(vec![], vec![objective(destroyed(FIRES), 0, false)]),
+            stage(vec![], vec![objective(destroyed(0), 0, false)]),
+            stage(
+                vec![],
+                vec![objective(
+                    ObjectiveSpec::CutsceneFinished {
+                        cutscene: GAWAIN_CUTSCENE.to_owned(),
+                    },
+                    LIMIT_S,
+                    true,
+                )],
+            ),
+        ];
+        encounter.top_stages = vec![0, 1, 2, 3];
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        for ms in [0, 1, 1_100, 1_101] {
+            run.tick(&mut host, &view(&[PLACE]), &[], T0 + ms);
+        }
+        assert_eq!(
+            stage_status(&run, 1),
+            StageStatus::Running,
+            "the fires wait"
+        );
+        let boss = run.encounters[0]
+            .mobs
+            .iter()
+            .find(|mob| mob.target == 0)
+            .expect("boss")
+            .entity;
+        host.health.insert(boss, 0);
+        for ms in 2_000..2_005 {
+            run.tick(&mut host, &view(&[PLACE]), &[], T0 + ms);
+        }
+        assert_eq!(stage_status(&run, 1), StageStatus::Done);
+        assert_eq!(stage_status(&run, 2), StageStatus::Done);
+        assert_eq!(stage_status(&run, 3), StageStatus::Running);
+        assert!(run.cutscenes_over().is_empty());
+        run.tick(
+            &mut host,
+            &view(&[PLACE]),
+            &[],
+            T0 + 3_000 + u64::from(LIMIT_S) * MS_PER_S,
+        );
+        assert_eq!(run.cutscenes_over(), [lowercase_crc32(GAWAIN_CUTSCENE)]);
+        assert!(run.cutscenes_over().is_empty(), "told once");
+    }
+
+    /// The guardian's real trial (`QuestHeartforge`): the boss dies from the hallway, or after the
+    /// player came in; the fight ends with its cutscene either way.
+    #[test]
+    #[ignore = "needs the script of the QuestHeartforge level as heartforge.json in NW_CONTENT_DIR"]
+    fn the_heartforge_trial_ends_wherever_its_guardian_falls() {
+        const HALLWAY: [f32; 3] = [9542.1, 3168.3, 134.9];
+        const ROOM: [f32; 3] = [9545.0, 3160.0, 134.2];
+        for (falls_s, inside) in [(40, false), (40, true), (5, false)] {
+            let level: LevelScript =
+                serde_json::from_str(
+                    &std::fs::read_to_string(
+                        nw_content::layout::content_dir().join("heartforge.json"),
+                    )
+                    .expect("heartforge.json"),
+                )
+                .expect("level");
+            let mut run = DungeonRun::of_trial(Uuid::nil(), level, false);
+            let mut host = Host::default();
+            let at = if inside { ROOM } else { HALLWAY };
+            let mut over = Vec::new();
+            for step in 0..1_600_u64 {
+                let second = step / 10;
+                if second == falls_s {
+                    for (entity, (vitals, _)) in (1..).zip(host.spawned.clone()) {
+                        if vitals.contains("Boss") {
+                            host.health.insert(entity, 0);
+                        }
+                    }
+                }
+                run.tick(&mut host, &view(&[at]), &[], T0 + step * 100);
+                over.extend(run.cutscenes_over());
+                if step % 100 == 0 {
+                    println!(
+                        "{falls_s} {inside} {second} s: {:?}",
+                        run.encounters
+                            .iter()
+                            .map(|known| (
+                                known.top,
+                                known.status,
+                                known
+                                    .stages
+                                    .iter()
+                                    .map(|stage| stage.status)
+                                    .collect::<Vec<_>>()
+                            ))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+            println!("spawned {:?}", host.spawned);
+            assert_eq!(over.len(), 1, "{falls_s} {inside}");
+        }
+    }
+
     /// Retail `QuestGawain`: a skip of the IGC (the client's 6705 5.23 and 12.83 s in) ended its
     /// stage at once, and `Intro Phase 2 - Intro` started ([`ObjectiveSpec::CutsceneFinished`]).
     /// With two players the stage waits for the second one (Inferred).
@@ -5580,6 +6216,27 @@ mod tests {
             StageStatus::Done,
             "the summoner died"
         );
+    }
+
+    /// A Soulwarden event rests 10 minutes after its end instead of its spawner's 2; every other
+    /// encounter keeps its own time, and a longer own time stays.
+    #[test]
+    fn a_soulwarden_event_rests_ten_minutes() {
+        const TEN_MINUTES_MS: u64 = 600_000;
+        const LONGER_MS: u64 = 900_000;
+        let rules = |respawn_ms| OpenWorldRules {
+            near_m: 100.0,
+            respawn_ms,
+        };
+        let named = |name: &str| Encounter {
+            name: name.to_owned(),
+            ..boss_encounter()
+        };
+        let soulwarden = named("WorldEvent_SpawnGroup_SoulwardenB");
+        assert_eq!(rest_ms(&soulwarden, rules(120_000), T0), TEN_MINUTES_MS);
+        assert_eq!(rest_ms(&soulwarden, rules(LONGER_MS), T0), LONGER_MS);
+        let other = named("WorldEvent_SpawnGroup_MidnightMass");
+        assert_eq!(rest_ms(&other, rules(120_000), T0), 120_000);
     }
 
     /// A spawn group's area spawner gives the respawn range of its encounter, and one that does
@@ -5838,6 +6495,88 @@ mod tests {
         run.tick(&mut host, &view(&[PLACE]), &[], back + 8 + RESPAWN_MS);
         run.tick(&mut host, &view(&[PLACE]), &[], back + 9 + RESPAWN_MS);
         assert_eq!(host.spawned.len(), spawned + 1, "it starts again");
+    }
+
+    /// User rule 2026-12-27: an event whose players all died keeps its mobs and its stage for
+    /// five minutes, a player who comes back goes on with it, and past them it resets.
+    #[test]
+    fn an_open_world_encounter_waits_five_minutes_for_its_dead_players() {
+        let grace = u64::from(GRACE_S) * MS_PER_S;
+        let far = [PLACE[0] + 300.0, PLACE[1], PLACE[2]];
+        let dead = ScriptView {
+            living: Vec::new(),
+            fallen: vec![position(PLACE)],
+            ..view(&[PLACE])
+        };
+        let mut run =
+            DungeonRun::of_open_world(script(vec![boss_encounter()]), open_rules(), &|_| false);
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        assert_eq!(host.spawned.len(), 1);
+        let started = run.encounters[0].stages[0].started_ms;
+        // Dead at the event, then back at a far respawn point.
+        run.tick(&mut host, &dead, &[], T0 + 2);
+        run.tick(&mut host, &dead, &[], T0 + 2 + grace * 2);
+        run.tick(&mut host, &view(&[far]), &[], T0 + 2 + WIPE_WAIT_MS - 1);
+        assert!(host.removed.is_empty(), "it waits");
+        assert_eq!(
+            run.encounters[0].stages[0].started_ms,
+            started + WIPE_WAIT_MS - 1,
+            "its times stood still"
+        );
+        // Back in time: the same mob, no new start.
+        let back = T0 + 2 + WIPE_WAIT_MS;
+        run.tick(&mut host, &view(&[PLACE]), &[], back);
+        assert!(
+            host.removed.is_empty() && host.spawned.len() == 1,
+            "it goes on"
+        );
+        // Dead again, and nobody comes: it resets after the wait, even with the body there.
+        run.tick(&mut host, &dead, &[], back + 1);
+        run.tick(&mut host, &dead, &[], back + WIPE_WAIT_MS);
+        assert!(host.removed.is_empty(), "a new wait");
+        run.tick(&mut host, &dead, &[], back + 1 + WIPE_WAIT_MS);
+        assert_eq!(host.removed, [1]);
+    }
+
+    /// Lab 2026-12-25 (`WorldEvent_SpawnGroup_Enc_1625_LegionAttack`): the last archer stood 3 m
+    /// outside the volume, and the fight started over under the sword of its player.
+    #[test]
+    fn a_fight_with_a_mob_at_the_edge_of_the_volume_does_not_start_over() {
+        const NEAR_M: f32 = 100.0;
+        let rules = OpenWorldRules {
+            near_m: NEAR_M,
+            respawn_ms: 60_000,
+        };
+        let grace = u64::from(GRACE_S) * MS_PER_S;
+        // (the mob past the detection radius, the player past the mob, the fight stays)
+        for (mob_m, player_m, stays) in [
+            (3.0, 2.0, true),
+            (3.0, FIGHT_REACH_M + 1.0, false),
+            (FIGHT_EDGE_M + 5.0, 2.0, false),
+        ] {
+            let encounter = boss_encounter();
+            let middle = volume_middle(&encounter);
+            let edge = middle.x + NEAR_M;
+            let mut run =
+                DungeonRun::of_open_world(script(vec![encounter.clone()]), rules, &|_| false);
+            let mut host = Host::default();
+            run.tick(&mut host, &view(&[PLACE]), &[], T0);
+            run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+            assert_eq!(host.spawned.len(), 1);
+            let mob_x = edge + mob_m;
+            host.mob_places.insert(1, [mob_x, middle.y, middle.z]);
+            let player = [mob_x + player_m, middle.y, middle.z];
+            assert!(!detects(&encounter, position(player), NEAR_M), "outside");
+            run.tick(&mut host, &view(&[player]), &[], T0 + 2);
+            run.tick(&mut host, &view(&[player]), &[], T0 + 2 + grace);
+            assert_eq!(
+                run.encounters[0].status != EncounterStatus::Idle,
+                stays,
+                "mob {mob_m} m out, player {player_m} m from it"
+            );
+        }
     }
 
     /// Game VM 2026-11-28 (`WorldEvent_SpawnGroup_Enc_1625_LegionAttack`): the encounter reset
@@ -7246,6 +7985,23 @@ mod tests {
             "the solo trial's script is not changed"
         );
         assert!(!solo_run.held(0), "the boss's encounter runs");
+    }
+
+    /// Amrine's foreman waits for the candle: nothing spawns until a player used the shrine,
+    /// and another object does not start him (live 2026-12-25).
+    #[test]
+    fn an_encounter_that_waits_for_an_object_starts_when_a_player_used_it() {
+        let start = USE_STARTS[0];
+        let mut encounter = boss_encounter();
+        encounter.slice = format!("slices/encounters/{}.dynamicslice", start.encounter);
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter, boss_encounter()]))
+            .waiting_for([start].iter());
+        assert!(run.held(0));
+        assert!(!run.held(1), "only its own encounter waits");
+        run.object_used("interactobject_gate_ancient_low_seal");
+        assert!(run.held(0), "another object");
+        run.object_used(start.object);
+        assert!(!run.held(0));
     }
 
     /// The Hatchery's order (retail `Hatchery`): the Gruntmaster's encounter starts when the

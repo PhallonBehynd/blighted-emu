@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_JaggedSpikes"
+base = "PerkCharm_DurFortify"
+notes = "@place-of:AppetizerT5"
+name = "@AC_JaggedSpikes"
+description = "@AD_JaggedSpikes"
+icon_path = "lyshineui/images/icons/items/mount/mount_horse_3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/mount_horse_3.png"
+weight = 0.0

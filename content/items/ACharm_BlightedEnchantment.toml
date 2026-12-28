@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_BlightedEnchantment"
+base = "PerkCharm_DmgLightning"
+notes = "@place-of:SpiderFangCorruptedT1"
+name = "@AC_BlightedEnchantment"
+description = "@AD_BlightedEnchantment"
+icon_path = "lyshineui/images/icons/items/resource/sandt2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/sandt2.png"
+weight = 0.0

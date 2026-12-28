@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_HeavyBurden"
+base = "PerkCharm_DurWeaken"
+notes = "@place-of:NagaScalesLostT1"
+name = "@AC_HeavyBurden"
+description = "@AD_HeavyBurden"
+icon_path = "lyshineui/images/icons/items/weapon/1hpistolt4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/1hpistolt4.png"
+weight = 0.0

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_ShrugOff"
+base = "PerkCharm_RemoveOnPotion"
+notes = "@place-of:BrewKegT3"
+name = "@AC_ShrugOff"
+description = "@AD_ShrugOff"
+icon_path = "lyshineui/images/icons/items/weapon/1hbrokenoart1.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/1hbrokenoart1.png"
+weight = 0.0

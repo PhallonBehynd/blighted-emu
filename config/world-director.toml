@@ -30,9 +30,10 @@ client_build_config = "config/client-build.toml"
 level = "newworld_vitaeeterna"
 # Where a new character appears the first time it enters the world. With more than one entry,
 # new characters take the entries in turn. The height comes from the ground of the map. This
-# entry is next to a fast travel shrine near Edengrove. Add more { x = ..., y = ... } entries to
+# entry is on the Windsward beach, 11 m from Aelstrom and inside the trigger of his opening scene
+# (Aelstrom_IGC_Trigger), so the main story starts at once. Add more { x = ..., y = ... } entries to
 # spread new players over the map.
-start_positions = [{ x = 11132.5, y = 7305.9 }]
+start_positions = [{ x = 9614.0, y = 2318.3 }]
 # The edge length of one map cell, in metres. 2048 is one region of the map file.
 cell_size_m = 2048.0
 # The longest wait, in milliseconds, for a sim to take a player who logs in. Keep it below
@@ -94,11 +95,11 @@ open_timeout_ms = 1000
 # The longest wait, in milliseconds, for the social service to answer a question about a group.
 group_timeout_ms = 500
 
-# The 3v3 arena queue. match_size is the number of players in one match: 6 for a 3v3. With 2,
+# The arena queue: 1v1 on this server. match_size is the number of players in one match: 6 for a 3v3. With 2,
 # the queue makes 1v1 matches, as retail did when few players queued. accept_timeout_ms is how
 # long the players have to accept a match that the queue found. match_size must be even.
 [instances.arena]
-match_size = 6
+match_size = 2
 accept_timeout_ms = 45000
 
 # The Outpost Rush queue: two teams of half the match size each (retail: 40, two teams of 20). A
@@ -130,18 +131,18 @@ accept_timeout_ms = 45000
 
 # The director can start the instance sims itself, on this machine, and stop the ones it started
 # when they stay free. Leave this section out to start instance sims by hand.
-# [instances.launch]
+[instances.launch]
 # The sim program and its arguments.
-# program = "target/release/sim"
-# args = ["--config", "config/sim.toml"]
+program = "target/release/sim"
+args = ["--config", "config/sim.toml"]
 # How many free instance sims each level keeps ready while players ask for it.
-# spare_per_level = 1
+spare_per_level = 1
 # The most instance sims that run at one time.
-# max_sims = 64
+max_sims = 8
 # The start of the names of the sims the director starts.
-# id_prefix = "inst"
+id_prefix = "inst"
 # A level that nobody asked for in this many milliseconds keeps no free sim ready.
-# forget_after_ms = 600000
+forget_after_ms = 600000
 # How long, in milliseconds, a player waits for a sim that the director starts for the player.
 # Keep it below instance_request_timeout_ms of config/sim.toml. Left out, it is 60000.
 # start_wait_ms = 60000

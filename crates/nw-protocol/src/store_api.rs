@@ -22,9 +22,18 @@ pub const STORE_CURRENCY_NAME: &str = "New World - Marks of Fortune";
 /// spinner until the client holds its balance (`GetEntitlementBalance` of the CRC of
 /// `transmog_token`); retail's entitlement list and its entitlement state both held it.
 pub const TRANSMOG_TOKEN: &str = "Transmog_Token";
+/// The entitlement the store sells as the free name change (user, 2026-12-25). The game data has
+/// no product of a rename, and the client shows only offers of products it knows; the transmog
+/// token is one this server grants and charges for nothing, so its single pack carries the name
+/// change. The launcher gives that product its texts.
+pub const RENAME_TOKEN: &str = TRANSMOG_TOKEN;
 /// The transmog tokens of every account. Inferred: this server grants none and charges none (a
 /// skin of the collection is applied for free, `bins/sim/src/world/transmog.rs`).
 pub const TRANSMOG_TOKENS_HELD: i64 = 0;
+
+/// The listed price of an emote, Marks of Fortune (our choice: no retail emote offer was
+/// recorded).
+pub const EMOTE_LIST_PRICE: u32 = 5_000;
 
 /// An entitlement and its English name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +75,16 @@ pub struct StoreToken {
     pub list_price: u32,
 }
 
+/// Goods an account buys once and keeps (an emote).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreUnlock {
+    /// The entitlement it gives.
+    #[serde(flatten)]
+    pub unlock: StoreEntitlement,
+    /// Its store product, the offer's `alias`.
+    pub product: String,
+}
+
 /// The store table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreTable {
@@ -74,6 +93,9 @@ pub struct StoreTable {
     /// Every consumable the store sells (a table written before tokens were sold has none).
     #[serde(default)]
     pub tokens: Vec<StoreToken>,
+    /// Every emote the store sells (a table written before 2026-12-28 has none).
+    #[serde(default)]
+    pub emotes: Vec<StoreUnlock>,
     /// The entitlements every account holds: those the store mounts require (the expansion,
     /// `Ent_Xpack_RiseOfTheAngryEarth_Owner`).
     pub held_by_all: Vec<StoreEntitlement>,
@@ -138,6 +160,24 @@ impl StoreTable {
             .find(|mount| mount.unlock.entitlement == entitlement)
     }
 
+    /// The emote offer whose entitlement is `entitlement`.
+    pub fn emote_of(&self, entitlement: &str) -> Option<&StoreUnlock> {
+        self.emotes
+            .iter()
+            .find(|emote| emote.unlock.entitlement == entitlement)
+    }
+
+    /// The English name of the entitlement `entitlement` that an account keeps (a mount, an
+    /// emote); `None` for one the store does not sell.
+    pub fn name_of(&self, entitlement: &str) -> Option<&str> {
+        self.mount_of(entitlement)
+            .map(|mount| mount.unlock.name.as_str())
+            .or_else(|| {
+                self.emote_of(entitlement)
+                    .map(|emote| emote.unlock.name.as_str())
+            })
+    }
+
     /// The token pack whose consumable entitlement is `entitlement`.
     pub fn token_of(&self, entitlement: &str) -> Option<&StoreToken> {
         self.tokens
@@ -176,6 +216,13 @@ mod tests {
                 product_name: "Barbershop Token X1".to_owned(),
                 amount: 1,
                 list_price: 10_000,
+            }],
+            emotes: vec![StoreUnlock {
+                unlock: StoreEntitlement {
+                    entitlement: "Emote_Disco".to_owned(),
+                    name: "Disco".to_owned(),
+                },
+                product: "Emote_DiscoDance".to_owned(),
             }],
             held_by_all: vec![StoreEntitlement {
                 entitlement: "Ent_Xpack_RiseOfTheAngryEarth_Owner".to_owned(),

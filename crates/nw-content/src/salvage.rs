@@ -51,6 +51,8 @@ pub struct SalvageRule {
     pub tier: u32,
     /// `ForceRarity`: the rarity of an item that has one; 0 (common) otherwise.
     pub rarity: u32,
+    /// `ContainerLevel`: the player level a loot container is made for; 0 without one.
+    pub container_level: u32,
     /// Its items' source; `None` without `SalvageResources` or a `RepairRecipe`.
     pub source: Option<SalvageSource>,
     /// `SalvageGameEventID`.
@@ -107,6 +109,8 @@ pub struct SalvageRow {
     pub tier: Option<i64>,
     /// `ForceRarity`.
     pub rarity: Option<i64>,
+    /// `ContainerLevel`.
+    pub container_level: Option<i64>,
 }
 
 /// The salvage rule of every salvageable item, by lowercase item id.
@@ -164,6 +168,7 @@ impl Salvage {
                 achievement: row.salvage_achievement.clone(),
                 tier: row.tier,
                 rarity: row.force_rarity,
+                container_level: row.container_level,
             });
         Self::build(rows, recipes)
     }
@@ -197,6 +202,7 @@ impl Salvage {
                 .or_insert(SalvageRule {
                     tier: count(row.tier),
                     rarity: count(row.rarity),
+                    container_level: count(row.container_level),
                     source,
                     event: row.event.filter(|event| !event.is_empty()),
                     achievement: row
@@ -254,6 +260,7 @@ mod tests {
                 achievement: None,
                 tier: Some(tier),
                 rarity: None,
+                container_level: None,
             };
         Salvage::build(
             [

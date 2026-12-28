@@ -521,6 +521,42 @@ def plan_typed_chat(data: bytes) -> "list[tuple[str, int, bytes]]":
     return [("typed chat", site, DEFAULT_OFF)]
 
 
+# Dagger skins patch. The check whether a skin fits the weapon in a slot (build 25810808: 0x14411766E) asks
+# for the skin's weapon type; dagger looks have none (0). None now counts as a dagger (0x96), in the same room.
+SKIN_FITS_WEAPON = bytes.fromhex(
+    "488d8868ffffff4883f90276184883f82175c88b87b002000083c0d083f801400f96c7eb0b83bfb00200001b400f94c7"
+)
+SKIN_FITS_WEAPON_OR_DAGGER = bytes.fromhex(
+    "85c07502b0968d8868ffffff83f902761283f82175c58b87b002000024fe83f830eb0783bfb00200001b400f94c79090"
+)
+
+
+def plan_dagger_skins(data: bytes) -> "list[tuple[str, int, bytes]]":
+    """The edit that lets a skin without a weapon type fit a dagger."""
+    return [("dagger skins", find_unique(data, SKIN_FITS_WEAPON, "skin fits weapon"), SKIN_FITS_WEAPON_OR_DAGGER)]
+
+
+# Weapon dye patch. The dye call (build 25810808: 0x1449A6C42) writes six fixed slots, the last one the off hand
+# (27). Our dye screen puts 400 + slot behind the dyes' bag slots for a weapon; the new code, in the room of an
+# error text behind the check of the bag slots, takes that number as the sixth slot and off the list.
+DYE_SIXTH_SLOT = bytes.fromhex("4c896d38c745401b0000004c897d48")
+DYE_SLOT_WRITE, DYE_CHECK_DISTANCE = 4, 100
+DYE_BAG_SLOT_CHECK = bytes.fromhex("0f86af0000008bd6488d8dc0000000e8")
+DYE_SLOT_JUMP = bytes.fromhex("e9650000009090")
+DYE_SLOT_CODE = bytes.fromhex("90e9af000000"
+    "488b8528090000488b5808483b18741a8b5bfc81eb9001000083fb18"
+    "740583fb19750748834008fceb05bb1b000000895d40e966ffffff")
+
+
+def plan_weapon_dye(data: bytes) -> "list[tuple[str, int, bytes]]":
+    """The edits that take the sixth slot of the dye call from the menu script."""
+    site = find_unique(data, DYE_SIXTH_SLOT, "sixth dye slot") + DYE_SLOT_WRITE
+    check = site + DYE_CHECK_DISTANCE
+    if data[check : check + len(DYE_BAG_SLOT_CHECK)] != DYE_BAG_SLOT_CHECK:
+        sys.exit("bag slot check of the dye call: not found")
+    return [("weapon dye slot", site, DYE_SLOT_JUMP), ("weapon dye code", check, DYE_SLOT_CODE)]
+
+
 def plan_account_link(data: bytes) -> "list[tuple[str, int, bytes]]":
     """The edit that turns the Amazon account link pop-up off: the shadow account check
     answers 0."""
@@ -568,6 +604,8 @@ def plan_patches(data: bytes, aws_proxy: bool) -> "list[tuple[str, int, bytes]]"
         *plan_offline_ticket(data),
         *plan_typed_chat(data),
         *plan_account_link(data),
+        *plan_dagger_skins(data),
+        *plan_weapon_dye(data),
         *plan_account_link_gates(data),
     ]
     return edits + plan_aws_proxy(data) if aws_proxy else edits

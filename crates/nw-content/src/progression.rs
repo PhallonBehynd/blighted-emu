@@ -49,6 +49,10 @@ pub enum MasteryKind {
     /// the balance, at most its rank 0 `MaximumInfluence` (Observed, content bundle 25810808:
     /// 2,500 for `AzothCurrency`), and no gain ranks it up.
     Currency,
+    /// What a tradeskill's experience fills past its top rank (`PostSkillCapSkill`,
+    /// `RepeatMaxLevel` true: `Harvesting_PostCap`): every rank costs the same
+    /// `TradeSkillRewardXP` and the ranks never end ([`Progression::post_cap`]).
+    PostCap,
     /// A faction's reputation (`ProgressionType` `FactionReputation`, `AutoRankUp` false): its
     /// points never start again at a rank, a gain stops at the `MaximumInfluence` of the rank it
     /// has, and only a quest's `ProgressionReward` raises its rank. Observed, retail
@@ -165,6 +169,11 @@ impl Mastery {
             let points = experience - self.experience_for_rank(rank);
             return (rank, u64::from(points.min(self.cap(rank))));
         }
+        if self.kind == MasteryKind::PostCap {
+            let cap = self.cap(0).max(1);
+            let rank = u16::try_from(experience / cap).unwrap_or(u16::MAX);
+            return (rank, u64::from(experience % cap));
+        }
         let mut left = experience;
         for rank in 0..self.max_rank {
             let cap = self.cap(rank);
@@ -178,6 +187,9 @@ impl Mastery {
 
     /// The total experience at which `rank` starts; the top rank's for a higher one.
     pub fn experience_for_rank(&self, rank: u16) -> u32 {
+        if self.kind == MasteryKind::PostCap {
+            return self.cap(0).saturating_mul(u32::from(rank));
+        }
         (0..rank.min(self.max_rank))
             .map(|below| self.rank_span(below))
             .fold(0, u32::saturating_add)
@@ -274,6 +286,9 @@ impl Mastery {
         if self.kind == MasteryKind::Currency {
             return self.cap(0);
         }
+        if self.kind == MasteryKind::PostCap {
+            return u32::MAX;
+        }
         if self.kind == MasteryKind::Reputation {
             return self
                 .experience_for_rank(self.max_rank)
@@ -352,6 +367,54 @@ pub struct ProgressionSource {
     pub ranks: Vec<(i64, i64)>,
 }
 
+/// A reward on the way through one rank of a tradeskill's post cap progression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostCapReward {
+    /// The points inside the rank at which it is given (the whole rank for its last one).
+    pub points: u32,
+    /// The item given.
+    pub item: String,
+    /// The game event fired with it.
+    pub event: String,
+}
+
+/// A `TradeSkillPostCapData` row with the tradeskill whose `PostSkillCapSkill` it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostCapSource {
+    /// The tradeskill's `CategoricalProgressionId`.
+    pub tradeskill: String,
+    /// The post cap progression's id (`TradeSkillType`).
+    pub id: String,
+    /// `TradeSkillRewardXP`: what each rank costs.
+    pub rank_points: u32,
+    /// The rewards of each rank.
+    pub rewards: Vec<PostCapReward>,
+}
+
+/// The rewards a gain gives that takes a post cap progression of `rank_points` a rank from
+/// `before` to `after` points in all: each reward and how often it is reached.
+pub fn post_cap_rewards(
+    rewards: &[PostCapReward],
+    rank_points: u32,
+    before: u32,
+    after: u32,
+) -> Vec<(&PostCapReward, u32)> {
+    let step = u64::from(rank_points.max(1));
+    // How many ranks have reached the reward at `points` with `total` points in all.
+    let reached = |total: u32, points: u32| {
+        (u64::from(total) + step).saturating_sub(u64::from(points)) / step
+    };
+    rewards
+        .iter()
+        .filter_map(|reward| {
+            let times =
+                reached(after, reward.points).saturating_sub(reached(before, reward.points));
+            let times = u32::try_from(times).ok().filter(|times| *times > 0)?;
+            Some((reward, times))
+        })
+        .collect()
+}
+
 /// The level table, the weapon masteries and the tradeskills.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Progression {
@@ -363,6 +426,9 @@ pub struct Progression {
     tradeskills: Vec<Mastery>,
     /// The other ranked progressions and the currencies, in table order.
     others: Vec<Mastery>,
+    /// The post cap progression of each tradeskill with one: the id of its entry of `others`
+    /// and its rewards, by the tradeskill's lowercase id.
+    post_caps: BTreeMap<String, (String, Vec<PostCapReward>)>,
     /// The azoth a weapon tree respec costs at each weapon rank (`AzothRespecCost` of the
     /// `WeaponMastery` rank table), by rank.
     respec_costs: BTreeMap<u16, u32>,
@@ -419,6 +485,7 @@ impl Progression {
         }
         .with_tradeskills(tradeskill_sources(tables))
         .with_progressions(progression_sources(tables))
+        .with_post_caps(post_cap_sources(tables))
         .with_reputations(reputation_sources(tables))
         .with_respec_costs(respec_costs)
         .with_rank_rewards(rank_reward_sources(tables))
@@ -559,6 +626,39 @@ impl Progression {
         self
     }
 
+    /// This progression with the post cap progressions `sources` after its others; a source
+    /// without a cost is left out.
+    #[must_use]
+    pub fn with_post_caps(mut self, sources: impl IntoIterator<Item = PostCapSource>) -> Self {
+        for source in sources {
+            if source.rank_points == 0 || self.categorical(&source.id).is_some() {
+                continue;
+            }
+            self.others.push(Mastery {
+                crc: lowercase_crc32(&source.id),
+                id: source.id.clone(),
+                rank_caps: vec![source.rank_points],
+                max_rank: u16::MAX,
+                kind: MasteryKind::PostCap,
+                perks: Vec::new(),
+                rank_rewards: Vec::new(),
+                rank_events: BTreeMap::new(),
+            });
+            self.post_caps.insert(
+                source.tradeskill.to_lowercase(),
+                (source.id, source.rewards),
+            );
+        }
+        self
+    }
+
+    /// The progression the experience of tradeskill `id` (any case) fills past its top rank,
+    /// and the rewards of each of its ranks; `None` for a tradeskill that just ends.
+    pub fn post_cap(&self, id: &str) -> Option<(&Mastery, &[PostCapReward])> {
+        let (post, rewards) = self.post_caps.get(&id.to_lowercase())?;
+        Some((self.categorical(post)?, rewards))
+    }
+
     /// This progression with the weapon tree respec costs `costs` (rank, `AzothRespecCost`),
     /// in any order.
     #[must_use]
@@ -673,6 +773,7 @@ impl Progression {
                 .collect(),
             tradeskills: Vec::new(),
             others: Vec::new(),
+            post_caps: BTreeMap::new(),
             respec_costs: BTreeMap::new(),
             points: CharacterPoints::default(),
             camp_tier_levels: Vec::new(),
@@ -748,6 +849,54 @@ fn clamp_float(value: f64) -> u32 {
     } else {
         0
     }
+}
+
+/// The post cap progressions of `tables`: each `TradeSkillPostCapData` row with the tradeskill
+/// that names it. The rewards are those of `Level02` (`Level02ExpansionId` `Expansion2023`): the
+/// characters of this server have the expansion, as their top ranks show
+/// ([`TradeskillSource::max_levels`]).
+fn post_cap_sources(tables: &Tables) -> Vec<PostCapSource> {
+    tables
+        .trade_skill_post_cap_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let tradeskill = tables
+                .categorical_progression_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .find(|skill| {
+                    skill
+                        .post_skill_cap_skill
+                        .as_deref()
+                        .is_some_and(|post| post.eq_ignore_ascii_case(&row.trade_skill_type))
+                })?;
+            let rank_points = clamp(row.trade_skill_reward_xp);
+            let reward = |share: f64, item: &str, event: &str| PostCapReward {
+                points: clamp_float((f64::from(rank_points) * share).ceil()),
+                item: item.to_owned(),
+                event: event.to_owned(),
+            };
+            Some(PostCapSource {
+                tradeskill: tradeskill.categorical_progression_id.clone(),
+                id: row.trade_skill_type.clone(),
+                rank_points,
+                rewards: vec![
+                    reward(
+                        row.sub_reward_perc1,
+                        &row.level02_sub_reward1,
+                        &row.level02_game_event1,
+                    ),
+                    reward(
+                        row.sub_reward_perc2,
+                        &row.level02_sub_reward2,
+                        &row.level02_game_event2,
+                    ),
+                    reward(1.0, &row.level02_reward, &row.level02_game_event),
+                ],
+            })
+        })
+        .collect()
 }
 
 /// The tradeskills of `tables`: the `CategoricalProgressionData` rows whose `RankTableId` names
@@ -913,9 +1062,18 @@ fn reputation_sources(tables: &Tables) -> Vec<(String, i64)> {
 /// `MaximumInfluence`). The `SeasonPass` progression names `SeasonPass_Season1`; every season's
 /// table has 2,750 points a level (content bundle 25810808), and retail's 911 entry of it matched
 /// that (Observed, newchar 2026-09-18 9.37 s: rank 39 with 433 points for 107,683 season
-/// experience).
+/// experience). The PvP experience (`PvP_XP`) has its ranks in a table type of its own
+/// (`PvPRankData`, table `PvPXP`: levels 0 to 200, `MaximumInfluence` 10,000 each).
 fn progression_sources(tables: &Tables) -> Vec<ProgressionSource> {
     let season_levels = tables.season_pass_rank_data.iter().map(|table| {
+        let rows = table
+            .rows
+            .iter()
+            .map(|row| (row.level, row.maximum_influence))
+            .collect();
+        (table.unique_id.to_lowercase(), rows)
+    });
+    let pvp_ranks = tables.pv_p_rank_data.iter().map(|table| {
         let rows = table
             .rows
             .iter()
@@ -940,6 +1098,7 @@ fn progression_sources(tables: &Tables) -> Vec<ProgressionSource> {
             (table.unique_id.to_lowercase(), rows)
         })
         .chain(season_levels)
+        .chain(pvp_ranks)
         .collect();
     tables
         .categorical_progression_data
@@ -1068,6 +1227,57 @@ pub(crate) mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_post_cap_progression_repeats_and_gives_each_reward_once_a_rank() {
+        // Content bundle 25810808: `Harvesting_PostCap` costs 80,235 a rank, its crates come at
+        // 0.33, 0.66 and the whole rank.
+        const COST: u32 = 80_235;
+        let reward = |points: u32, item: &str| PostCapReward {
+            points,
+            item: item.to_owned(),
+            event: String::new(),
+        };
+        let rewards = vec![
+            reward(26_478, "T1"),
+            reward(52_956, "T2"),
+            reward(COST, "T3"),
+        ];
+        let progression = progression()
+            .with_tradeskills([skinning()])
+            .with_post_caps([PostCapSource {
+                tradeskill: "Skinning".to_owned(),
+                id: "Skinning_PostCap".to_owned(),
+                rank_points: COST,
+                rewards: rewards.clone(),
+            }]);
+        let (post, _) = progression.post_cap("SKINNING").expect("a post cap");
+        assert_eq!(post.rank_of(COST - 1), (0, u64::from(COST) - 1));
+        assert_eq!(post.rank_of(COST * 3 + 7), (3, 7));
+        assert_eq!(post.gained(COST, COST), COST * 2, "it never ends");
+        assert_eq!(post.experience_for_rank(2), COST * 2);
+        assert!(progression.post_cap("Mining").is_none());
+        let given = |before: u32, after: u32| -> Vec<(String, u32)> {
+            post_cap_rewards(&rewards, COST, before, after)
+                .into_iter()
+                .map(|(reward, times)| (reward.item.clone(), times))
+                .collect()
+        };
+        let one = |item: &str| (item.to_owned(), 1);
+        assert_eq!(given(0, 26_477), []);
+        assert_eq!(given(26_477, 26_478), [one("T1")]);
+        assert_eq!(given(26_478, 26_479), []);
+        assert_eq!(given(COST - 1, COST), [one("T3")]);
+        assert_eq!(given(COST, COST + 26_478), [one("T1")], "the next rank");
+        assert_eq!(
+            given(0, COST * 2),
+            [
+                ("T1".to_owned(), 2),
+                ("T2".to_owned(), 2),
+                ("T3".to_owned(), 2)
+            ]
+        );
     }
 
     #[test]

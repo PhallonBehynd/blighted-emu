@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_PoisonAffinity"
+base = "PerkCharm_DmgBasic"
+socket_type = "Offense"
+perk_bucket = "ACB_PoisonAffinity"

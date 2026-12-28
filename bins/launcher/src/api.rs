@@ -8,8 +8,9 @@ use nw_protocol::launcher_api::{
     DISCORD_AUTHORIZE_URL, DISCORD_CODE_PATH, DISCORD_POLL_PATH, DISCORD_START_PATH, DiscordCode,
     DiscordPoll, DiscordPollReply, DiscordStart, ErrorBody, INFO_PATH, LOGIN_PATH, LOGOUT_PATH,
     LauncherInfo, LauncherSession, NEWS_SOURCE_PATH, NewsSource, PLAY_PATH, PasswordCredentials,
-    PlayReply, REGISTER_PATH, RecoveryCodes, TOTP_BEGIN_PATH, TOTP_CONFIRM_PATH, TOTP_OFF_PATH,
-    TOTP_PATH, TotpCode, TotpSetup, TotpStatus,
+    PlayReply, RECOVERY_NEW_PATH, RECOVERY_PATH, RECOVERY_USE_PATH, REGISTER_PATH, RecoveredLogin,
+    RecoveryCode, RecoveryCodes, RecoveryState, RecoveryUse, TOTP_BEGIN_PATH, TOTP_CONFIRM_PATH,
+    TOTP_OFF_PATH, TOTP_PATH, TotpCode, TotpSetup, TotpStatus,
 };
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::{StatusCode, Url};
@@ -124,6 +125,29 @@ impl LauncherApi {
     /// Logs in with a password.
     pub fn login(&self, credentials: &PasswordCredentials) -> Result<LauncherSession, ApiError> {
         self.call(self.client.post(self.url(LOGIN_PATH)).json(credentials))
+    }
+
+    /// The username of the account and whether it has a recovery code.
+    pub fn recovery(&self, launcher_token: &str) -> Result<RecoveryState, ApiError> {
+        self.call(
+            self.client
+                .get(self.url(RECOVERY_PATH))
+                .bearer_auth(launcher_token),
+        )
+    }
+
+    /// Makes a new recovery code; the old one ends.
+    pub fn recovery_new(&self, launcher_token: &str) -> Result<RecoveryCode, ApiError> {
+        self.call(
+            self.client
+                .post(self.url(RECOVERY_NEW_PATH))
+                .bearer_auth(launcher_token),
+        )
+    }
+
+    /// Sets a new password with a recovery code and logs in.
+    pub fn recovery_use(&self, body: &RecoveryUse) -> Result<RecoveredLogin, ApiError> {
+        self.call(self.client.post(self.url(RECOVERY_USE_PATH)).json(body))
     }
 
     /// A game session key for one client start.
@@ -321,6 +345,7 @@ mod tests {
             username: "ada".to_owned(),
             password: "password-ok".to_owned(),
             totp_code: None,
+            invite_code: None,
         };
         assert_eq!(api.login(&credentials).expect("login"), session());
         assert_eq!(api.play(TOKEN).expect("play").game_session_key, KEY);

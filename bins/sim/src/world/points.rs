@@ -146,6 +146,38 @@ impl Attributes {
         Ok(())
     }
 
+    /// Spends the points as the attribute values `values` ([`Self::values`], base included) of a
+    /// saved gear set say, for a character of `level`: all of them or, when the level's points
+    /// do not reach or a value is out of range, none. Points it leaves over are unspent.
+    pub(super) fn take_values(
+        &mut self,
+        rules: &CharacterPoints,
+        level: u32,
+        values: &[AttributeValue],
+    ) -> Result<(), SpendRefusal> {
+        let mut spends = Vec::new();
+        for (id, value) in values {
+            let range = rules.attribute(*id).ok_or(SpendRefusal::UnknownAttribute)?;
+            let points = value.saturating_sub(range.base);
+            if points > 0 {
+                spends.push((*id, points));
+            }
+        }
+        let (ids, points): (Vec<u32>, Vec<u32>) = spends.into_iter().unzip();
+        let mut next = Self {
+            spent: Vec::new(),
+            ..self.clone()
+        };
+        next.spend(rules, level, &ids, &points)?;
+        if (0..)
+            .zip(0..ATTRIBUTE_COUNT)
+            .any(|(id, _)| next.spent_on(id) != self.spent_on(id))
+        {
+            *self = next;
+        }
+        Ok(())
+    }
+
     /// The state for the client of a character of `level`: whole with the first card and
     /// after a spend, the points alone after a level change; `None` without a change.
     pub(super) fn take_state(
@@ -269,6 +301,15 @@ impl SimWorld {
                     .status_effects
                     .attribute_bonus(&content.status_effects, CONSTITUTION as usize),
             );
+            // A share of a few tenths of some thousand points.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a max health of some thousands"
+            )]
+            let max = (f64::from(max) * (1.0 + player.status_effects.standing.max_health))
+                .round()
+                .max(1.0) as u32;
             if vitals.health.max() != max {
                 vitals.health.set_max(max);
             }
@@ -411,6 +452,38 @@ mod tests {
             [],
             std::iter::empty::<PointRow<'_>>(),
         )
+    }
+
+    #[test]
+    fn a_gear_set_brings_its_attribute_values_back() {
+        let rules = rules();
+        let mut attributes = Attributes::of(&[(STRENGTH, 10)], 7);
+        let melee = attributes.values(&rules);
+        attributes.refund().expect("refund");
+        attributes
+            .spend(&rules, 3, &[0, 1], &[4, 8])
+            .expect("spend");
+        let magic = attributes.values(&rules);
+        assert_ne!(melee, magic);
+        for (values, spent) in [
+            (&melee, vec![(STRENGTH, 10)]),
+            (&magic, vec![(1, 8), (0, 4)]),
+        ] {
+            assert_eq!(attributes.take_values(&rules, 3, values), Ok(()));
+            assert_eq!(attributes.carried(), spent);
+            assert_eq!(&attributes.values(&rules), values);
+        }
+        // Too many points for the level, or an unknown attribute: all stays.
+        let before = attributes.clone();
+        assert_eq!(
+            attributes.take_values(&rules, 1, &melee),
+            Err(SpendRefusal::NotEnoughPoints)
+        );
+        assert_eq!(
+            attributes.take_values(&rules, 3, &[(9, 6)]),
+            Err(SpendRefusal::UnknownAttribute)
+        );
+        assert_eq!(attributes, before);
     }
 
     #[test]
@@ -860,6 +933,76 @@ mod tests {
                 .masteries
                 .set(&standing, standing.experience_for_rank(1));
             assert_eq!(spend(&mut world), [(RETAIL_POOL, RETAIL_HOUSE_POINT, 1)]);
+        }
+
+        #[test]
+        fn each_gear_set_keeps_and_brings_its_own_attribute_points() {
+            use nw_messages::ItemCallMsg;
+            let mut world = world();
+            {
+                let entity = world.player_by_number(PLAYER).expect("player");
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.gear = crate::world::gear::tests::starter_gear();
+                assert!(player.gear.is_some());
+            }
+            point_states(&mut world, NOW, CARD_TICKS);
+            let own = connection(PLAYER);
+            let spend = |world: &mut SimWorld, id: u32, points: u32| {
+                let entity = world.player_by_number(PLAYER).expect("player");
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                let _ = player.attributes.refund();
+                drop(player);
+                world.points_call(
+                    &connection(PLAYER),
+                    PointsClientMsg::SpendAttributePoints {
+                        header: HEADER,
+                        attributes: vec![id],
+                        points: vec![points],
+                    },
+                );
+            };
+            let carried = |world: &mut SimWorld| {
+                let entity = world.player_by_number(PLAYER).expect("player");
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .attributes
+                    .carried()
+            };
+            for (loadout, id, points) in [(1, STRENGTH, 10), (2, CONSTITUTION, 7), (10, 1, 4)] {
+                spend(&mut world, id, points);
+                assert_eq!(carried(&mut world), [(id, points)]);
+                world.item_call(
+                    &own,
+                    ItemCallMsg::SavePaperdollToLoadout {
+                        header: HEADER,
+                        loadout,
+                    },
+                    NOW,
+                );
+            }
+            let mut at = NOW + CARD_TICKS * TICK_MS;
+            for (loadout, id, points) in [(1, STRENGTH, 10), (10, 1, 4), (2, CONSTITUTION, 7)] {
+                world.item_call(
+                    &own,
+                    ItemCallMsg::SwitchToLoadout {
+                        header: HEADER,
+                        loadout,
+                    },
+                    at,
+                );
+                assert_eq!(carried(&mut world), [(id, points)], "set {loadout}");
+                let states = point_states(&mut world, at, STATE_TICKS);
+                assert_eq!(
+                    states.iter().find_map(unspent),
+                    Some(10 - points),
+                    "the client is told"
+                );
+                at += STATE_TICKS * TICK_MS;
+            }
+            let saved = progress(&mut world).expect("the progress changed");
+            assert_eq!(saved.attributes, [(CONSTITUTION, 7)]);
         }
 
         #[test]

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_ShirkingBlessing"
+base = "PerkCharm_ExhaustPotencyRed"
+notes = "@place-of:BellowsT5"
+name = "@AC_ShirkingBlessing"
+description = "@AD_ShirkingBlessing"
+icon_path = "lyshineui/images/icons/items/resource/turkeyitemt2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/turkeyitemt2.png"
+weight = 0.0

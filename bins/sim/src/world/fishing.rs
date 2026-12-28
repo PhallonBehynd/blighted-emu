@@ -114,8 +114,22 @@ const FISH_SIZE: (&str, u8) = ("FishSize", 0);
 const FISH_RARITY: (&str, u8) = ("FishRarity", 1);
 const SUMMER_FISH_RARITY: (&str, u8) = ("SummerFishRarity", 2);
 const LOOT_TABLE_DIVERTED: (&str, u8) = ("LootTableDiverted", 3);
+/// The player's action with the pole in the hands (`player-cage.json`).
+const FISHING_ACTION: &str = "Fishing_SubState";
+/// How long that action may be gone before the pole goes away (Inferred).
+const ACTION_LOST_MS: u64 = 300;
+/// How long a step waits for the client's acknowledgement (Inferred).
+const UNHEARD_MS: u64 = 2_000;
+/// How many input records (30 a second) after a chosen bait a bait window key does nothing
+/// (Inferred). a player's video of 2026-12-26 17:01 UTC: the window closed on Confirm and came
+/// back a second later by itself.
+const BAIT_AGAIN_RECORDS: u16 = 18;
 /// Milliseconds per second.
 const MS_PER_S: f64 = 1_000.0;
+/// The input records a client makes each second (live 2026-12-26: 120 in 4.007 s).
+const RECORDS_PER_S: u64 = 30;
+/// The most a late packet moves the measured hold of a cast (Inferred).
+const LATE_PACKET_MS: u64 = 300;
 /// One firing of a game event.
 const ONCE: u32 = 1;
 /// One bait goes on the hook.
@@ -259,7 +273,11 @@ enum Phase {
     /// The bait window is open.
     ApplyingBait,
     /// The cast charges since `since_ms`.
-    Charging { since_ms: u64 },
+    Charging {
+        since_ms: u64,
+        /// The counter of the press's input record.
+        counter: u16,
+    },
     /// The bobber flies until `at_ms`.
     Flying { at_ms: u64, cast: Cast },
     /// Waiting for the nibble at `at_ms`.
@@ -335,8 +353,14 @@ impl Default for Steps {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PlayerFishing {
     phase: Phase,
-    /// The newest state entered: what the action lists' `IfFishingIsInState` reads.
+    /// The newest state entered.
     state: FishingState,
+    /// The newest state the client acknowledged ([`Self::client_state`]).
+    client_state: FishingState,
+    /// Since when the client owes an acknowledgement.
+    unheard_ms: Option<u64>,
+    /// The input record a bait was chosen at.
+    bait_chosen_at: Option<u16>,
     steps: Steps,
     /// The counter of the newest input record read.
     last_counter: Option<u16>,
@@ -348,6 +372,12 @@ pub(super) struct PlayerFishing {
     hooked_bait: Option<String>,
     /// The bites without each quest fish (by lowercase item id) since it last bit.
     quest_misses: HashMap<String, u32>,
+    /// The client hears of the applied bait next ([`Self::take_bait_to_tell`]).
+    tell_bait: bool,
+    /// The fishing action ran since the pole came out.
+    in_action: bool,
+    /// Since when it runs no more, with the pole still out.
+    action_lost_ms: Option<u64>,
 }
 
 impl Default for PlayerFishing {
@@ -355,12 +385,18 @@ impl Default for PlayerFishing {
         Self {
             phase: Phase::Unequipped,
             state: FishingState::FishingUnequipped,
+            client_state: FishingState::FishingUnequipped,
+            unheard_ms: None,
+            bait_chosen_at: None,
             steps: Steps::default(),
             last_counter: None,
             held: false,
             bait: None,
             hooked_bait: None,
             quest_misses: HashMap::new(),
+            tell_bait: false,
+            in_action: false,
+            action_lost_ms: None,
         }
     }
 }
@@ -395,6 +431,14 @@ impl PlayerFishing {
         !matches!(self.phase, Phase::Unequipped)
     }
 
+    /// The bait the client has to hear of, once after its own card: the bait it applied before
+    /// it logged in (Inferred: no capture logs in with one; without it the client shows none).
+    fn take_bait_to_tell(&mut self) -> Option<String> {
+        std::mem::take(&mut self.tell_bait)
+            .then(|| self.bait.clone())
+            .flatten()
+    }
+
     /// The bait applied, when one is.
     pub(super) fn bait(&self) -> Option<&str> {
         self.bait.as_deref()
@@ -422,9 +466,48 @@ impl PlayerFishing {
 
     /// The client has every step before `next_sequence`: they leave the list.
     pub(super) fn acknowledge(&mut self, next_sequence: u16) {
+        if let Some(heard) = self
+            .steps
+            .unacknowledged
+            .iter()
+            .rfind(|step| next_sequence.wrapping_sub(step.sequence) as i16 > 0)
+        {
+            self.client_state = heard.state;
+            self.unheard_ms = None;
+        }
         self.steps
             .unacknowledged
             .retain(|step| next_sequence.wrapping_sub(step.sequence) as i16 <= 0);
+    }
+
+    /// The state the client's own action lists read by now: what `IfFishingIsInState` answers
+    /// here too. The client learns of a step a trip later; a runner that went on at once played
+    /// another fragment than the client, which took the server's and lost its fishing action
+    /// (live 2026-12-26 17:01 to 17:06 UTC: a sword swung at every reel, from the hook on).
+    pub(super) const fn client_state(&self) -> FishingState {
+        self.client_state
+    }
+
+    /// The client has the pole in the hands ([`Self::client_state`]).
+    pub(super) const fn client_has_pole(&self) -> bool {
+        !matches!(
+            self.client_state,
+            FishingState::FishingDisabled
+                | FishingState::FishingUnequipped
+                | FishingState::StartedEquippingFishing
+        )
+    }
+
+    /// The client has every step.
+    #[cfg(test)]
+    pub(super) fn hear_all(&mut self) {
+        self.acknowledge(self.steps.next);
+    }
+
+    /// The sequence of the next step.
+    #[cfg(test)]
+    pub(super) const fn next_step(&self) -> u16 {
+        self.steps.next
     }
 
     /// The own fishing state for the next bundle: the whole list with the first card, the list
@@ -437,6 +520,7 @@ impl PlayerFishing {
             self.steps.version += 1;
         }
         self.steps.changed = false;
+        self.tell_bait |= first;
         Some(BundleMember {
             component: FISHING_COMPONENT,
             state: MemberState::Fishing(FishingComponentState::listing(
@@ -470,13 +554,19 @@ impl PlayerFishing {
         } else if keys.press {
             self.press(now_ms, &mut actions);
         } else if keys.release
-            && let Phase::Charging { since_ms } = self.phase
+            && let Phase::Charging {
+                since_ms,
+                counter: pressed,
+            } = self.phase
         {
             actions.push(FishingAction::Cast {
-                hold_ms: now_ms.saturating_sub(since_ms),
+                hold_ms: held_ms(pressed, counter, now_ms.saturating_sub(since_ms)),
             });
         }
-        self.held = keys.press || (keys.held && !keys.release);
+        // The reel starts with the hold, a record after the press: the list goes from the resting
+        // to the reeling fragment while the state is still `ReelingRecover`
+        // (`Fishing_Reel_Recover`: `fishing_primary_hold`).
+        self.held = keys.held && !keys.press && !keys.release;
         actions
     }
 
@@ -502,8 +592,17 @@ impl PlayerFishing {
         }
     }
 
+    /// Whether the last record read is one of the [`BAIT_AGAIN_RECORDS`] after a bait was chosen.
+    fn bait_just_chosen(&self) -> bool {
+        self.bait_chosen_at
+            .zip(self.last_counter)
+            .is_some_and(|(at, last)| last.wrapping_sub(at) < BAIT_AGAIN_RECORDS)
+    }
+
     fn bait_window(&mut self) {
         match self.phase {
+            // The key record that closed the window comes after the 2309 it sent.
+            Phase::Equipped if self.bait_just_chosen() => {}
             Phase::Equipped => {
                 self.enter(FishingState::ApplyingBait);
                 self.phase = Phase::ApplyingBait;
@@ -525,6 +624,7 @@ impl PlayerFishing {
         if self.phase == Phase::ApplyingBait {
             self.enter(FishingState::FishingEquipped);
             self.phase = Phase::Equipped;
+            self.bait_chosen_at = self.last_counter;
         }
     }
 
@@ -532,7 +632,10 @@ impl PlayerFishing {
         match &self.phase {
             Phase::Equipped => {
                 self.enter(FishingState::CastStart);
-                self.phase = Phase::Charging { since_ms: now_ms };
+                self.phase = Phase::Charging {
+                    since_ms: now_ms,
+                    counter: self.last_counter.unwrap_or_default(),
+                };
             }
             // A press while waiting ends the cast without a failure (retail gather_node:
             // `FishingEnded` and `FishingEquipped` 67 ms after the press, after 18.7 s).
@@ -647,8 +750,52 @@ impl PlayerFishing {
         actions
     }
 
+    /// The client swings a weapon or gathers although the pole is out here: it lost its fishing
+    /// action, and it takes a new one only from `FishingUnequipped` (`Fishing_SubState`). The
+    /// pole goes away at once, so that the fishing key works again. Not while the pole comes out
+    /// or goes away: the client may be a moment behind.
+    pub(super) fn client_dropped_it(&mut self) -> Vec<FishingAction> {
+        match self.phase {
+            Phase::Equipping { .. } | Phase::Ending { unequip: true, .. } => Vec::new(),
+            _ => self.pole_gone(),
+        }
+    }
+
+    /// A fish is on the hook.
+    pub(super) const fn reels(&self) -> bool {
+        matches!(self.phase, Phase::Hooked { .. } | Phase::Reeling { .. })
+    }
+
+    /// Whether the player's fishing action `runs` at `now_ms`: when it is over for
+    /// [`ACTION_LOST_MS`] with the pole still out, the pole goes away. The action starts only
+    /// from `FishingUnequipped`, so nothing brings it back while the server says otherwise.
+    /// Live 2026-12-26 16:41 and 16:49 UTC: after the inventory was open the attack key drew
+    /// the bow at each cast and reel, and the bait window did not end.
+    pub(super) fn note_action(&mut self, runs: bool, now_ms: u64) -> Vec<FishingAction> {
+        if !self.pole_out() || runs {
+            self.in_action = runs && self.pole_out();
+            self.action_lost_ms = None;
+            return Vec::new();
+        }
+        if !self.in_action {
+            return Vec::new();
+        }
+        let since_ms = *self.action_lost_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since_ms) < ACTION_LOST_MS {
+            return Vec::new();
+        }
+        self.client_dropped_it()
+    }
+
     /// Moves the machine on to `now_ms`.
     pub(super) fn tick(&mut self, now_ms: u64) -> Vec<FishingAction> {
+        if self.client_state == self.state {
+            self.unheard_ms = None;
+        } else if now_ms.saturating_sub(*self.unheard_ms.get_or_insert(now_ms)) >= UNHEARD_MS {
+            // A client that acknowledges nothing holds nothing up.
+            self.client_state = self.state;
+            self.unheard_ms = None;
+        }
         let mut actions = Vec::new();
         match std::mem::replace(&mut self.phase, Phase::Unequipped) {
             Phase::Equipping { at_ms } if now_ms >= at_ms => {
@@ -776,6 +923,18 @@ impl PlayerFishing {
                 last_ms: now_ms,
             };
         }
+    }
+}
+
+/// How long the client held the key: its own input records from the press `pressed` to the
+/// release `released` ([`RECORDS_PER_S`]), so that a late packet changes no cast. When they do
+/// not go with `arrived_ms`, the time between their arrivals (lost records), that counts.
+fn held_ms(pressed: u16, released: u16, arrived_ms: u64) -> u64 {
+    let of_records = u64::from(released.wrapping_sub(pressed)) * 1_000 / RECORDS_PER_S;
+    if of_records.abs_diff(arrived_ms) <= LATE_PACKET_MS {
+        of_records
+    } else {
+        arrived_ms
     }
 }
 
@@ -936,6 +1095,41 @@ impl SimWorld {
             return;
         };
         let pole = self.worn_pole(entity).is_some();
+        // Player report 2026-12-25 ("in a fight with the water"): the client swung its weapon at
+        // each press while the pole was out here.
+        let swings = records
+            .iter()
+            .filter_map(InputRecord::slayer_input)
+            .find(|input| {
+                // The client counts its sequences from 1 (0: none). Live 2026-12-26 17:01 UTC: its
+                // 3728, the second swing of a sword and shield, was read as 3728 from 0, a drink:
+                // the server reeled a fish in while the player swung the sword.
+                u32::try_from(input.sequence)
+                    .ok()
+                    .and_then(|number| number.checked_sub(1))
+                    .is_some_and(|number| {
+                        self.combat
+                            .data
+                            .player_sequences()
+                            .slayer_shared()
+                            .is_some_and(|slayer| slayer.uses_weapon(number))
+                    })
+            });
+        if let Some(input) = swings {
+            // With a fish on the hook the pole stays: the player may still reel it in.
+            let reels = self
+                .world
+                .get::<Player>(entity)
+                .is_some_and(|player| player.fishing.reels());
+            if reels {
+                tracing::info!(
+                    sequence = input.sequence,
+                    "the client swings its weapon while it reels"
+                );
+            } else {
+                self.end_lost_fishing(entity, input.sequence, now_ms);
+            }
+        }
         for record in records.iter().rev() {
             let actions = match self.world.get_mut::<Player>(entity) {
                 Some(mut player) => player.fishing.keys(
@@ -948,6 +1142,26 @@ impl SimWorld {
             };
             self.fishing_actions(entity, actions, now_ms);
         }
+    }
+
+    /// The client of player `entity` plays `sequence` (0: a gather), not its fishing action: the
+    /// pole goes away here too ([`PlayerFishing::client_dropped_it`]).
+    pub(super) fn end_lost_fishing(&mut self, entity: Entity, sequence: u64, now_ms: u64) {
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let state = player.fishing.state();
+        let actions = player.fishing.client_dropped_it();
+        if actions.is_empty() {
+            return;
+        }
+        tracing::info!(
+            player = player.number,
+            sequence,
+            ?state,
+            "the client fishes no more: the pole goes away"
+        );
+        self.fishing_actions(entity, actions, now_ms);
     }
 
     /// Whether the attack key of the client of `connection` fishes: its pole is out.
@@ -992,9 +1206,13 @@ impl SimWorld {
                             .as_ref()
                             .is_some_and(|gear| gear.bag_count(id) > 0)
                     });
-                if carried.is_none() {
-                    tracing::debug!(player = player.number, bait, "bait not carried");
-                }
+                tracing::info!(
+                    player = player.number,
+                    bait,
+                    ?carried,
+                    state = ?player.fishing.state(),
+                    "bait chosen"
+                );
                 let answer = carried.is_some().then_some(ServerMessage::Fishing(
                     FishingServerMsg::BaitData { header, bait },
                 ));
@@ -1009,6 +1227,7 @@ impl SimWorld {
     /// Moves every player's fishing on to `now_ms`.
     pub(super) fn tick_fishing(&mut self, now_ms: u64) {
         let entities: Vec<Entity> = self.by_connection.values().copied().collect();
+        let runner = Arc::clone(&self.cage_runner);
         for entity in entities {
             let pole = self.worn_pole(entity).is_some();
             let actions = match self.world.get_mut::<Player>(entity) {
@@ -1018,7 +1237,38 @@ impl SimWorld {
                     } else {
                         player.fishing.pole_gone()
                     };
+                    let runs = runner.runs(player.slayer.cage_state(), FISHING_ACTION);
+                    let before = player.fishing.state();
+                    let lost = player.fishing.note_action(runs, now_ms);
+                    if !lost.is_empty() {
+                        tracing::info!(
+                            player = player.number,
+                            ?before,
+                            "the fishing action is over: the pole goes away"
+                        );
+                    }
+                    actions.extend(lost);
                     actions.extend(player.fishing.tick(now_ms));
+                    let state = player.fishing.state();
+                    if state != before {
+                        tracing::info!(player = player.number, ?before, ?state, "fishing step");
+                    }
+                    if let Some(bait) = player
+                        .fishing
+                        .take_bait_to_tell()
+                        .and_then(|item| self.content.fishing.bait_of_item(&item))
+                    {
+                        let header = FacetHeader::of(FISHING_FACET, player.number);
+                        let told = FishingServerMsg::BaitData {
+                            header,
+                            bait: bait.crc,
+                        };
+                        send_now(
+                            &mut self.combat_messages,
+                            &player.connection,
+                            &[ServerMessage::Fishing(told)],
+                        );
+                    }
                     actions
                 }
                 None => continue,
@@ -1281,7 +1531,7 @@ impl SimWorld {
             bite_ms,
             flight_ms: flight_ms(distance),
         };
-        tracing::debug!(?cast, hold_ms, "cast");
+        tracing::info!(?cast, hold_ms, "cast");
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.fishing.cast(Some(cast), bait, now_ms);
         }
@@ -1525,7 +1775,14 @@ impl SimWorld {
             );
             rank_events = gain_progression(&mut player, &content, mastery, gain);
         }
-        tracing::info!(target: PLAY_TARGET, player = number, item = %fight.item, "fish caught");
+        tracing::info!(
+            target: PLAY_TARGET,
+            player = number,
+            item = %fight.item,
+            reel_m = fight.reel_m,
+            fight_ms = now_ms.saturating_sub(fight.hooked_ms),
+            "fish caught"
+        );
         for rank_event in rank_events {
             self.fire_game_event(number, &rank_event, now_ms);
         }
@@ -1592,13 +1849,13 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::world) mod tests {
     use super::*;
 
     const NOW: u64 = 1_000_000;
     /// A pole's fight values (T5: reel 8 s, gain 12.5/s, recovery 47/s) on a medium salmon
     /// (swim 0.15 m/s, tension x1.2) of the `SporadicEasy` behavior, 20 m out.
-    fn fight(bits: u8) -> Fight {
+    pub(in crate::world) fn fight(bits: u8) -> Fight {
         Fight {
             item: "FishingSalmonMediumT1".to_owned(),
             fishing_xp: 110,
@@ -1623,7 +1880,7 @@ mod tests {
         }
     }
 
-    fn cast(water: Option<WaterType>) -> Cast {
+    pub(in crate::world) fn cast(water: Option<WaterType>) -> Cast {
         Cast {
             bobber: [10.0, 20.0, 40.0],
             water,
@@ -1672,6 +1929,36 @@ mod tests {
         );
         fishing.acknowledge(fishing.steps.next);
         (fishing, 2)
+    }
+
+    /// Live 2026-12-25 17:48 to 17:50 UTC: the client lost its fishing action and swung its
+    /// weapon at each press, while the server cast; the pole goes away, and the key takes it out.
+    #[test]
+    fn a_client_that_swings_its_weapon_has_no_pole_out_and_can_take_it_again() {
+        let toggle = FishingKeys {
+            toggle: true,
+            ..FishingKeys::default()
+        };
+        let mut coming = PlayerFishing::default();
+        coming.keys(1, toggle, true, NOW);
+        assert!(
+            coming.client_dropped_it().is_empty(),
+            "the pole still comes out"
+        );
+        let (mut fishing, counter) = equipped();
+        assert_eq!(
+            fishing.client_dropped_it(),
+            [FishingAction::PoleInHand(false)]
+        );
+        assert_eq!(
+            states(&fishing),
+            [FishingState::FishingEnded, FishingState::FishingUnequipped]
+        );
+        assert!(fishing.client_dropped_it().is_empty(), "only once");
+        assert_eq!(
+            fishing.keys(counter, toggle, true, NOW),
+            [FishingAction::PutWeaponAway]
+        );
     }
 
     #[test]
@@ -1878,6 +2165,107 @@ mod tests {
             states(&fishing).last(),
             Some(&FishingState::FailedLineBreak)
         );
+    }
+
+    #[test]
+    fn a_bait_window_key_right_after_a_chosen_bait_does_not_open_it_again() {
+        let (mut fishing, counter) = equipped();
+        let window = FishingKeys {
+            bait_window: true,
+            ..FishingKeys::default()
+        };
+        let mut press = |fishing: &mut PlayerFishing, after: u16| {
+            fishing.keys(counter + after, window, true, NOW);
+            fishing.state()
+        };
+        assert_eq!(press(&mut fishing, 1), FishingState::ApplyingBait);
+        fishing.apply_bait(Some("BaitFishT4".to_owned()));
+        assert_eq!(fishing.state(), FishingState::FishingEquipped);
+        assert_eq!(press(&mut fishing, 2), FishingState::FishingEquipped);
+        assert_eq!(press(&mut fishing, 18), FishingState::FishingEquipped);
+        assert_eq!(press(&mut fishing, 19), FishingState::ApplyingBait);
+    }
+
+    #[test]
+    fn a_pole_whose_action_is_over_goes_away_and_comes_out_again() {
+        let (mut fishing, counter) = equipped();
+        assert!(fishing.note_action(false, NOW).is_empty(), "it never ran");
+        assert!(fishing.note_action(true, NOW).is_empty());
+        assert!(fishing.note_action(false, NOW + 1).is_empty());
+        assert!(
+            fishing.note_action(true, NOW + 2).is_empty(),
+            "back in time"
+        );
+        assert!(fishing.note_action(false, NOW + 3).is_empty());
+        assert_eq!(
+            fishing.note_action(false, NOW + 3 + ACTION_LOST_MS),
+            [FishingAction::PoleInHand(false)]
+        );
+        assert_eq!(fishing.state(), FishingState::FishingUnequipped);
+        let toggle = FishingKeys {
+            toggle: true,
+            ..FishingKeys::default()
+        };
+        assert_eq!(
+            fishing.keys(counter, toggle, true, NOW + 9_000),
+            [FishingAction::PutWeaponAway]
+        );
+    }
+
+    /// Live 2026-12-26 17:01 to 17:02 UTC, a sword and shield player: what the client started
+    /// while the server fished. Its attacks take the weapon; its stand (4063) and its own
+    /// fishing do not.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_client_s_swings_while_it_fishes_are_known_as_weapon_use() {
+        let slayer =
+            nw_content::player_slayer::PlayerSlayer::load(&nw_content::layout::repo_layout())
+                .expect("the sequences");
+        for client in [1_595, 3_728, 5_034] {
+            assert!(slayer.uses_weapon(client - 1), "{client}");
+        }
+        for client in [4_063, 1_821, 1_946, 2_266, 4_131] {
+            assert!(!slayer.uses_weapon(client - 1), "{client}");
+        }
+    }
+
+    #[test]
+    fn the_action_lists_read_the_step_the_client_has() {
+        let (mut fishing, _) = equipped();
+        assert_eq!(fishing.client_state(), FishingState::FishingEquipped);
+        fishing.enter(FishingState::HookHit);
+        fishing.enter(FishingState::ReelingRecover);
+        assert_eq!(fishing.client_state(), FishingState::FishingEquipped);
+        fishing.acknowledge(fishing.next_step().wrapping_sub(1));
+        assert_eq!(fishing.client_state(), FishingState::HookHit);
+        fishing.hear_all();
+        assert_eq!(fishing.client_state(), FishingState::ReelingRecover);
+        fishing.enter(FishingState::FishingEnded);
+        fishing.tick(NOW);
+        assert_eq!(fishing.client_state(), FishingState::ReelingRecover);
+        fishing.tick(NOW + UNHEARD_MS);
+        assert_eq!(
+            fishing.client_state(),
+            FishingState::FishingEnded,
+            "a silent client holds nothing up"
+        );
+    }
+
+    #[test]
+    fn a_late_packet_changes_no_cast() {
+        assert_eq!(held_ms(100, 130, 1_180), 1_000, "the release came late");
+        assert_eq!(held_ms(65_530, 24, 950), 1_000, "the counter starts again");
+        assert_eq!(held_ms(100, 101, 2_000), 2_000, "records were lost");
+    }
+
+    #[test]
+    fn the_client_hears_of_its_saved_bait_once_after_its_own_card() {
+        const BAIT: &str = "BaitFreshFireflyT3";
+        let mut fishing = PlayerFishing::continuing(1, 1, Some(BAIT.to_owned()));
+        assert_eq!(fishing.take_bait_to_tell(), None, "no card yet");
+        fishing.take_own_member(true);
+        assert_eq!(fishing.take_bait_to_tell().as_deref(), Some(BAIT));
+        assert_eq!(fishing.take_bait_to_tell(), None);
     }
 
     #[test]

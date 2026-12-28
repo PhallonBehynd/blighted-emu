@@ -26,9 +26,10 @@ pub const MAX_REQUESTED_PLAYERS: u64 = 100;
 /// The guild id of a player in no guild: 16 zero bytes (272 of 350 retail entries).
 pub const NO_GUILD: [u8; RAW_ID_LEN] = [0; RAW_ID_LEN];
 /// The platform of an entry without platform data: -1, with an empty platform user id and a
-/// presence byte of 0 (113 of 350 retail entries).
+/// presence byte of 0, offline (113 of 350 retail entries).
 pub const NO_PLATFORM: i32 = -1;
-/// The presence byte of an entry without platform data.
+/// The presence byte of an entry without platform data: offline
+/// ([`crate::social::players::ONLINE_STATE_OFFLINE`]).
 pub const NO_PLATFORM_PRESENCE: u8 = 0;
 /// The byte after the faction: 0 in all 350 retail entries (meaning Unknown).
 pub const FACTION_TAIL: u8 = 0;
@@ -126,7 +127,9 @@ pub struct PlayerDataView {
     pub faction: u8,
     /// The world id, as dashed lowercase UUID text.
     pub world: Vec<u8>,
-    /// The presence byte ([`NO_PLATFORM_PRESENCE`] without platform data).
+    /// The online state, as in a 4128: 0 offline, 1 online, 2 in an Outpost Rush (the client's
+    /// `eOnlineState_*`). The friend list has no other source for it when it opens: with 0 for
+    /// everyone each friend showed as offline (live server, 2026-12-24).
     pub presence: u8,
     /// The platform ([`NO_PLATFORM`] for none).
     pub platform: i32,

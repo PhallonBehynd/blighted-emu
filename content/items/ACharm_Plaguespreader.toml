@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Plaguespreader"
+base = "PerkCharm_DmgThrust"
+notes = "@place-of:SewingNeedlesT5"
+name = "@AC_Plaguespreader"
+description = "@AD_Plaguespreader"
+icon_path = "lyshineui/images/icons/items/resource/strbonust3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/strbonust3.png"
+weight = 0.0

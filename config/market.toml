@@ -1,0 +1,114 @@
+# THE MARKET - what the trading post's merchant sells and buys.
+#
+# Change a number and save the file: the server reads it again within a few seconds, no restart.
+# local-data/market-status.txt says "OK", or what is wrong (then the last good settings stay).
+#
+# price     coins for one (0.10 is ten hundredths of a coin; buyers pay the 5 % tax on top)
+# quantity  how many are for sale each day, for the whole server. Filled up again at 5 am.
+#           0 takes the item off sale. A change during the day adds or takes the difference.
+
+[materials]
+# Raw materials
+FeatherT1                = { price = 0.10, quantity =  500 }   # Feathers
+FiberT1                  = { price = 0.10, quantity = 2000 }   # Fibers
+FlintT1                  = { price = 0.10, quantity = 1000 }   # Flint
+WoodT1                   = { price = 0.10, quantity = 2000 }   # Green Wood
+OreT1                    = { price = 0.10, quantity = 2000 }   # Iron Ore
+PetrifiedFragmentsT1     = { price = 0.50, quantity =  100 }   # Petrified Fragments
+RawhideT1                = { price = 0.10, quantity = 2000 }   # Rawhide
+StoneT1                  = { price = 0.10, quantity = 2000 }   # Stone
+
+# Cooking
+BasilT1                  = { price = 0.10, quantity =  500 }   # Basil
+AppleBitterT1            = { price = 0.10, quantity =  500 }   # Bitter Apple
+CinnamonT1               = { price = 0.10, quantity =  500 }   # Cinnamon
+DillT1                   = { price = 0.10, quantity =  500 }   # Dill
+EggT1                    = { price = 0.10, quantity =  500 }   # Egg
+MeatGameT1               = { price = 0.10, quantity =  500 }   # Game Meat
+GarlicT1                 = { price = 0.10, quantity =  500 }   # Garlic
+GingerT1                 = { price = 0.10, quantity =  500 }   # Ginger
+HoneyT1                  = { price = 0.10, quantity =  500 }   # Honey
+MintT1                   = { price = 0.10, quantity =  500 }   # Mint
+MushroomT1               = { price = 0.10, quantity =  500 }   # Mushroom
+NutT1                    = { price = 0.10, quantity =  500 }   # Nut
+NutmegT1                 = { price = 0.10, quantity =  500 }   # Nutmeg
+OreganoT1                = { price = 0.10, quantity =  500 }   # Oregano
+PaprikaT1                = { price = 0.10, quantity =  500 }   # Paprika
+ParsleyT1                = { price = 0.10, quantity =  500 }   # Parsley
+PeppercornT1             = { price = 0.10, quantity =  500 }   # Peppercorn
+PorkT1                   = { price = 0.10, quantity =  500 }   # Pork
+PoultryT1                = { price = 0.10, quantity =  500 }   # Poultry
+RosemaryT1               = { price = 0.10, quantity =  500 }   # Rosemary
+SaffronT1                = { price = 0.10, quantity =  500 }   # Saffron
+SageT1                   = { price = 0.10, quantity =  500 }   # Sage
+SporeJellyT1             = { price = 0.10, quantity =  500 }   # Spore Jelly
+TarragonT1               = { price = 0.10, quantity =  500 }   # Tarragon
+ThymeT1                  = { price = 0.10, quantity =  500 }   # Thyme
+WaterT1                  = { price = 0.05, quantity = 1000 }   # Water
+
+# Alchemy
+AncientSporesT1          = { price = 0.20, quantity =  500 }   # Ancient-Attuned Spores
+AngryEarthSporesT1       = { price = 0.20, quantity =  500 }   # Angry Earth-Attuned Spores
+BeastSporesT1            = { price = 0.20, quantity =  500 }   # Beast-Attuned Spores
+BriarBudsT1              = { price = 0.20, quantity =  500 }   # Briar Buds
+BulrushCobT1             = { price = 0.20, quantity =  500 }   # Bulrush Cob
+EliteAngryEarthSporesT1  = { price = 0.20, quantity =  500 }   # Growth-Attuned Spores
+HerbT1                   = { price = 0.20, quantity =  500 }   # Hyssop
+EliteBeastSporesT1       = { price = 0.20, quantity =  500 }   # Rage-Attuned Spores
+ReedT1                   = { price = 0.20, quantity =  500 }   # Reeds
+
+# Other
+SaltpeterT1              = { price = 0.20, quantity =  500 }   # Saltpeter
+
+# Cooking ingredients found only in chests and crates (tier 1 to 5)
+MilkT1                   = { price = 0.10, quantity =  200 }   # Milk (tier 1)
+SaltT1                   = { price = 0.10, quantity =  200 }   # Salt (tier 1)
+SugarT1                  = { price = 0.10, quantity =  200 }   # Sugar (tier 1)
+YeastT1                  = { price = 0.10, quantity =  200 }   # Yeast (tier 1)
+OnionT1                  = { price = 0.30, quantity =  200 }   # Onion (tier 3)
+CauliflowerT1            = { price = 0.50, quantity =  200 }   # Cauliflower (tier 4)
+LemonT1                  = { price = 0.50, quantity =  200 }   # Lemon (tier 4)
+OrangeT1                 = { price = 0.50, quantity =  200 }   # Orange (tier 4)
+CoconutT1                = { price = 1.00, quantity =  200 }   # Coconut (tier 5)
+RiceT1                   = { price = 1.00, quantity =  200 }   # Rice (tier 5)
+StringBeanT1             = { price = 1.00, quantity =  200 }   # String Bean (tier 5)
+TomatoT1                 = { price = 1.00, quantity =  200 }   # Tomato (tier 5)
+
+# CRAFTED ITEMS - the merchant pays more the higher the seller's own crafting level is.
+#
+#   value of one = tier value x share x (1 + level_bonus x crafting level / highest level)
+#
+# The crafting level is the seller's level in the skill that makes the item (Weaponsmithing for a
+# sword, Smelting for an ingot). share is 1 for gear and stack_share for items that stack. The
+# seller pays the 5 % trading tax from it.
+[crafted]
+enabled = true
+# Coins for one piece of gear of tier 1, 2, 3, 4 and 5, by a beginner.
+tier_value = [1.0, 2.5, 8.0, 25.0, 60.0]
+# What the highest crafting level adds: 1.0 doubles the value.
+level_bonus = 1.0
+# One ingot, arrow, meal and so on is worth this share of a piece of gear.
+stack_share = 0.05
+# How many of each item the merchant buys a day, for the whole server.
+gear_per_day = 5
+stack_per_day = 50
+
+# Items with a value of their own (coins, by a beginner); 0: the merchant does not buy it.
+[crafted.item_value]
+# These meals cost little to cook from bought ingredients; more would print money.
+FoodManaT4 = 0.25
+FoodHealthRecoveryT4 = 0.25
+FoodManaT5 = 0.50
+FoodHealthRecoveryT5 = 0.50
+
+[loot]
+# true: the merchant also buys unbound loot, and crafted items from players who did not craft them.
+enabled = true
+# Loot is worth this share of a crafted item of its tier (0.25: a quarter). The daily quantities
+# are those of [crafted]. Items on sale above, or sold by a shop for coins, are not bought as loot.
+share = 0.25
+
+[rarity]
+# The price of a piece of gear is multiplied by this: common, uncommon, rare, epic, legendary.
+# With several pieces of one item, the least rare one is sold first; lock a piece to keep it.
+value = [1.0, 1.25, 1.5, 2.0, 3.0]

@@ -1,0 +1,8 @@
+schema = 1
+kind = "perk"
+action = "override"
+id = "PerkID_Artifact_Set2_BowPerk"
+perk_type = "OffensiveCharm"
+item_class = "Bow"
+exclude_from_trading_post = ""
+display_name = "@AN40"

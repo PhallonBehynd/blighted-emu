@@ -65,6 +65,8 @@ pub enum ContactField {
     TotpSecret,
     /// An authenticator recovery code.
     RecoveryCode,
+    /// The recovery code of a password account.
+    PasswordRecovery,
 }
 
 impl ContactField {
@@ -84,6 +86,7 @@ impl ContactField {
             Self::DiscordUser => b"discord user",
             Self::TotpSecret => b"totp secret",
             Self::RecoveryCode => b"recovery code",
+            Self::PasswordRecovery => b"password recovery",
         }
     }
 }

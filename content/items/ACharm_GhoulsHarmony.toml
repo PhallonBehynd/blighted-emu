@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_GhoulsHarmony"
+base = "PerkCharm_DurBurning"
+notes = "@place-of:DoubloonAntique04"
+name = "@AC_GhoulsHarmony"
+description = "@AD_GhoulsHarmony"
+icon_path = "lyshineui/images/icons/items/weapon/1hpistolt2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/1hpistolt2.png"
+weight = 0.0

@@ -24,6 +24,27 @@ pub(super) type RolledDrop = TakenItem;
 /// A drop's items and the own values of each entry: (item id, quantity) pairs and their values.
 pub(super) type DropEntries = (Vec<(String, u32)>, Vec<Option<ItemState>>);
 
+/// `items` with the charms of `swap` in place of each artifact
+/// ([`nw_content::item_rolls::ItemRolls::artifact_charms`]).
+pub(super) fn charms_for_artifacts(
+    swap: &std::collections::HashMap<String, Vec<String>>,
+    items: Vec<(String, u32)>,
+) -> Vec<(String, u32)> {
+    if swap.is_empty() {
+        return items;
+    }
+    items
+        .into_iter()
+        .flat_map(|(item, quantity)| match swap.get(&item.to_lowercase()) {
+            Some(charms) => charms
+                .iter()
+                .map(|charm| (charm.clone(), quantity))
+                .collect(),
+            None => vec![(item, quantity)],
+        })
+        .collect()
+}
+
 impl SimWorld {
     /// The rolls of the `items` player `number` gets (from a kill of `mob`, when one), with the
     /// gear score `hints` of the loot roll by item id: an item with rolls of its own becomes one
@@ -37,6 +58,7 @@ impl SimWorld {
         hints: &BTreeMap<String, DropGearScore>,
     ) -> DropEntries {
         let content = Arc::clone(&self.content);
+        let items = charms_for_artifacts(&content.artifact_charms, items);
         let player_level = self
             .player_by_number(number)
             .and_then(|entity| self.world.get::<Player>(entity))
@@ -109,6 +131,15 @@ impl SimWorld {
             return false;
         };
         let content = Arc::clone(&self.content);
+        let items = items.into_iter().flat_map(|((item_id, quantity), values)| {
+            match content.artifact_charms.get(&item_id.to_lowercase()) {
+                Some(charms) => charms
+                    .iter()
+                    .map(|charm| ((charm.clone(), quantity), None))
+                    .collect(),
+                None => vec![((item_id, quantity), values)],
+            }
+        });
         let mut gained: Vec<(String, u32)> = Vec::new();
         let mut left: Vec<MovedStack> = Vec::new();
         let mut unknown = false;

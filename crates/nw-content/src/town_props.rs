@@ -67,11 +67,15 @@ struct PropRow {
     #[serde(default)]
     slice: Option<String>,
     members: Vec<String>,
+    #[serde(default)]
+    enter: Option<[f32; 3]>,
+    #[serde(default)]
+    exit: Option<[f32; 3]>,
 }
 
 /// One prop: its slice asset and the states of its spawn group, each as the bytes of one
 /// bundle member (component, class, body).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TownProp {
     /// The slice asset's id.
     pub asset: [u8; ASSET_ID_LEN],
@@ -79,10 +83,14 @@ pub struct TownProp {
     pub members: Vec<Vec<u8>>,
     /// Its slice's pak path, when the table names it.
     pub slice: Option<String>,
+    /// Of a house plot: where a player that enters the house stands, metres.
+    pub enter: Option<[f32; 3]>,
+    /// Of a house plot: where a player that leaves the house stands, metres.
+    pub exit: Option<[f32; 3]>,
 }
 
 /// The props of a level.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TownProps {
     props: Vec<TownProp>,
 }
@@ -132,6 +140,8 @@ impl TownProps {
                     asset,
                     members,
                     slice: row.slice.clone(),
+                    enter: row.enter,
+                    exit: row.exit,
                 })
             })
             .collect::<Result<_, TownPropsError>>()?;

@@ -786,6 +786,11 @@ fn fragment_row(
     })
 }
 
+/// What the fragments of the dagger skills begin with.
+pub(crate) const DAGGER_SKILL: &str = "Ability_Dagger_";
+/// The action whose body motion the dagger skills have ([`nw_content::dagger_skills`]).
+const DAGGER_SKILL_MOTION: &str = "Ability_Rapier_Flurry";
+
 /// The ability list of the grid list `list`, whose action list is `action_list` and whose
 /// transitions read the character's named conditions `shared` ([`shared_conditions`]), in the
 /// tag states of the tags `possible`, with the rows of the fragments its actions play in place
@@ -884,6 +889,32 @@ pub(crate) fn list_of(
                     .and_then(|stance| row_with(std::slice::from_ref(stance), &mut Vec::new()))
                     .and_then(|stanced| stanced.hit)
                     .filter(|hit| !matches!(hit.hit, AttackHit::Melee { .. }));
+            }
+            // The dagger skills are in no list: the client runs them from its compiled script,
+            // and the server makes their actions of the rapier's skill
+            // ([`nw_content::dagger_skills`]), so their melee hits and their root motion are
+            // this row's. Live 2026-12-26: without them Double Neck Stab and Frenzied Slashes
+            // hurt nothing and held the player in place.
+            if of_every_stance && row.hit.is_none() && fragment_name.starts_with(DAGGER_SKILL) {
+                row.hit = stances
+                    .iter()
+                    .filter(|stance| !stance_tags(stance.cell).is_empty() && stance.held_by(&entry))
+                    .max_by_key(|stance| stance_tags(stance.cell).len())
+                    .and_then(|stance| {
+                        fragment_row(
+                            (sources, rows, data, (action_list, shared)),
+                            std::slice::from_ref(stance),
+                            DAGGER_SKILL_MOTION,
+                            &fragment_name,
+                            &entry,
+                            skipped,
+                        )
+                    })
+                    .and_then(|stanced| stanced.hit)
+                    .map(|hit| nw_content::player_attacks::BasicAttack {
+                        action: fragment_name.clone(),
+                        ..hit
+                    });
             }
             wanted.extend(
                 row.transitions

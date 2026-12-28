@@ -1,0 +1,7 @@
+schema = 1
+kind = "perk_bucket"
+action = "add"
+id = "ACB_ChromaticWard"
+base = "PerkBucket_Charm_DmgFire"
+perk_type = "DefensiveCharm"
+perk = { 1 = "PerkID_Artifact_Set1_TowerPerk" }

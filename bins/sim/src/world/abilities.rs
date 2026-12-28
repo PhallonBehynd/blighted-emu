@@ -17,13 +17,13 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, PlayerAbilityCooldown};
 use nw_common::logging::PLAY_TARGET;
-use nw_content::attribute_bonuses::{AbilityStats, AttributeBonuses};
+use nw_content::attribute_bonuses::{AbilityStats, AttributeBonuses, StandingStats};
 use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
-use nw_content::passive_abilities::Trigger;
+use nw_content::passive_abilities::{BLOCK_EARLY_MARKER, Trigger};
 use nw_content::player_abilities::{SpellProjectile, SpellRow};
 use nw_content::player_attacks::BasicAttack;
-use nw_content::status_effects::StatusEffectRules;
+use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::mannequin::{
     CageWorld, CastKind, CooldownLength, CooldownTest, ManaCompare, SlotTest, StatusTest,
 };
@@ -322,7 +322,7 @@ impl Mana {
         #[allow(clippy::cast_possible_truncation)]
         let (max_share, rate_share) = (stats.max_mana as f32, stats.mana_rate as f32);
         self.max = MANA_MAX * (1.0 + max_share);
-        self.regen_per_s = MANA_REGEN_PER_S * (1.0 + rate_share);
+        self.regen_per_s = MANA_REGEN_PER_S * (1.0 + rate_share).max(0.0);
         self.current = self.current.min(self.max);
     }
 
@@ -386,7 +386,7 @@ pub(super) fn held_abilities<'a>(
     abilities.extend(gear.into_iter().flat_map(|gear| {
         gear.worn_perks()
             .into_iter()
-            .filter_map(|(perk, _)| content.perk_effects.ability_of(perk))
+            .flat_map(|(perk, _)| content.perk_effects.abilities_of(perk))
     }));
     // An attribute id is its place in `ATTRIBUTE_NAMES`.
     abilities.extend(content.attribute_bonuses.abilities(|attribute| {
@@ -407,6 +407,8 @@ pub(super) struct MoveMarkers {
     strafing: bool,
     /// A fragment holds the walk ([`FORCE_WALK_MARKER`]).
     force_walking: bool,
+    /// The guard was just raised ([`BLOCK_EARLY_MARKER`]).
+    block_early: bool,
 }
 
 impl MoveMarkers {
@@ -416,6 +418,7 @@ impl MoveMarkers {
             aiming: marker_on(ABILITY_AIM_MARKER),
             strafing: marker_on(FORCE_STRAFE_MARKER),
             force_walking: marker_on(FORCE_WALK_MARKER),
+            block_early: marker_on(BLOCK_EARLY_MARKER),
         }
     }
 }
@@ -423,6 +426,8 @@ impl MoveMarkers {
 /// The ability state of one player.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct AbilityRun {
+    /// What the held abilities add to the cooldowns all the time.
+    standing: StandingStats,
     /// The running cooldowns.
     cooldowns: Vec<Cooldown>,
     /// The cooldowns started since the last send, with the key of their press.
@@ -454,8 +459,14 @@ pub(super) struct AbilityRun {
     swings: Vec<FiredShot>,
     /// The mana.
     pub mana: Mana,
+    /// The share its passives add to the mana its casts cost (`ManaCostMult`, below 0: less).
+    pub mana_cost_share: f32,
     /// The heart rune charge.
     pub charge: RuneCharge,
+    /// The combo points the client shows ([`super::combo_points`]).
+    pub combo_shown: super::combo_points::ComboShown,
+    /// What the daggers' Flurry leaves for after it ([`super::combo_points`]).
+    pub(super) flurry: super::combo_points::FlurryRun,
     /// The placed ability instances that are in the world ([`AbilityInstances`]).
     pub instances: AbilityInstances,
 }
@@ -481,7 +492,12 @@ impl AbilityRun {
 
     /// The mana compares with the cost `cost` so (`IfManaCost`).
     pub(super) fn mana_holds(&self, cost: f32, compare: ManaCompare) -> bool {
-        compare.holds(self.mana.current, cost)
+        compare.holds(self.mana.current, self.own_cost(cost))
+    }
+
+    /// What the cost `cost` takes from this player ([`AbilityRun::mana_cost_share`]).
+    fn own_cost(&self, cost: f32) -> f32 {
+        cost * (1.0 + self.mana_cost_share).max(0.0)
     }
 
     /// A raycast cast placed the spell of the newest ability start: the action that starts on
@@ -552,7 +568,7 @@ impl AbilityRun {
                 AbilityEffect::Cooldown {
                     ability, length, ..
                 } => self.start_cooldown(runner, (&ability, length), record),
-                AbilityEffect::ManaPay { cost, .. } => self.mana.add(-cost),
+                AbilityEffect::ManaPay { cost, .. } => self.mana.add(-self.own_cost(cost)),
                 AbilityEffect::ChargeTake { amount, .. } => self.charge.take(amount),
                 AbilityEffect::Strike {
                     action,
@@ -672,7 +688,7 @@ impl AbilityRun {
         let cost = match kind {
             CastKind::Channel => 0.0,
             _ if paid_by_clip => 0.0,
-            _ => spell.mana_cost.unwrap_or_default(),
+            _ => self.own_cost(spell.mana_cost.unwrap_or_default()),
         };
         let (_, list_action) = runner.list_action(action);
         if self.mana.current < cost {
@@ -726,6 +742,11 @@ impl AbilityRun {
         self.markers.strafing
     }
 
+    /// Whether, after the newest record, the guard was just raised ([`BLOCK_EARLY_MARKER`]).
+    pub(super) const fn blocks_early(&self) -> bool {
+        self.markers.block_early
+    }
+
     /// Whether, after the newest record, a running fragment sets the [`FORCE_WALK_MARKER`]
     /// (e.g. `Ability_Hatchet_DistancingThrow_Upperbody` 0..733 ms): the client cancels sprint
     /// into strafe and walks at `Stand_Walk` speed (1.65 m/s).
@@ -773,6 +794,10 @@ impl AbilityRun {
             CooldownLength::Fixed { ms } => Some(u64::from(ms)),
             CooldownLength::Endless => None,
         };
+        let share = stats.cooldown
+            + self
+                .standing
+                .cooldown_share(lowercase_crc32(id), runner.weapon_cooldown(id));
         // A cooldown of some seconds; a share of a few tenths.
         #[allow(
             clippy::cast_possible_truncation,
@@ -781,9 +806,7 @@ impl AbilityRun {
         )]
         let time_ms = match (length, base_ms) {
             (CooldownLength::Endless, _) => None,
-            (_, Some(base_ms)) => {
-                Some((base_ms as f64 * (1.0 + stats.cooldown).max(0.0)).round() as u64)
-            }
+            (_, Some(base_ms)) => Some((base_ms as f64 * (1.0 + share).max(0.0)).round() as u64),
             (_, None) => return,
         };
         let ability = lowercase_crc32(id);
@@ -795,7 +818,7 @@ impl AbilityRun {
             key,
             ?length,
             base_ms,
-            share = stats.cooldown,
+            share,
             time_ms,
             "ability used"
         );
@@ -820,6 +843,57 @@ impl AbilityRun {
                 start_us,
             },
         ));
+    }
+
+    /// Whether ability `ability` (CRC-32 of the lowercase id) is on cooldown at `now_ms`.
+    pub(super) fn cools(&self, ability: u32, now_ms: u64) -> bool {
+        self.cooldowns
+            .iter()
+            .any(|cooldown| cooldown.ability == ability && cooldown.end_ms > now_ms)
+    }
+
+    /// How long ago (ms at `server_ms`) the endless cooldown of `ability` (CRC-32 of the
+    /// lowercase id) started; `None` without one.
+    pub(super) fn endless_age_ms(&self, ability: u32, server_ms: u64) -> Option<u64> {
+        self.cooldowns
+            .iter()
+            .find(|cooldown| cooldown.ability == ability && cooldown.end_ms == ENDLESS_END)
+            .map(|cooldown| server_ms.saturating_sub(cooldown.start_us / US_PER_MS))
+    }
+
+    /// The endless cooldown of ability `id` becomes its own one of `table_ms` (`of_weapon`: a
+    /// weapon's, which the passives' cooldown shares count for) from now on.
+    pub(super) fn end_endless(
+        &mut self,
+        id: &str,
+        (table_ms, of_weapon): (u64, bool),
+        (now_ms, server_ms): (u64, u64),
+    ) {
+        let ability = lowercase_crc32(id);
+        let share = self.standing.cooldown_share(ability, of_weapon);
+        // A cooldown of some seconds; a share of a few tenths.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let time_ms = (table_ms as f64 * (1.0 + share).max(0.0)).round() as u64;
+        for cooldown in &mut self.cooldowns {
+            if cooldown.ability != ability || cooldown.end_ms != ENDLESS_END {
+                continue;
+            }
+            cooldown.end_ms = now_ms + time_ms;
+            cooldown.start_us = server_ms.saturating_mul(US_PER_MS);
+            cooldown.end_us = cooldown.start_us + time_ms * US_PER_MS;
+            self.cooldown_changes.push((
+                cooldown.key,
+                AbilityCooldown {
+                    ability,
+                    end_us: cooldown.end_us,
+                    start_us: cooldown.start_us,
+                },
+            ));
+        }
     }
 
     /// Changes the end of each running cooldown whose ability `cut` names by `share` of its
@@ -1214,6 +1288,19 @@ impl Caster {
     }
 }
 
+/// The damage table of the rows that `OnProjPassedThrough` abilities name (their condition
+/// compares the row only).
+const PASS_TABLE: &str = "DamageTable";
+
+/// A shot on its way through a friend ([`SimWorld::pass_through`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PassFlight {
+    shooter: Entity,
+    friend: Entity,
+    row: RowKey,
+    land_ms: u64,
+}
+
 /// The status effects of a friendly projectile spell on their way to the player it met.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct EffectFlight {
@@ -1317,7 +1404,16 @@ impl SimWorld {
                 item,
             )
             .stats();
-            player.abilities.mana.set_stats(stats);
+            player
+                .abilities
+                .standing
+                .clone_from(&player.status_effects.standing);
+            let held_rate = player.status_effects.mana_rate(&content.status_effects)
+                + player.status_effects.standing.mana_rate;
+            player.abilities.mana.set_stats(AbilityStats {
+                mana_rate: stats.mana_rate + held_rate,
+                ..stats
+            });
             player.abilities.mana.regen(now_ms);
             for event in player.abilities.take_events() {
                 match event {
@@ -1366,8 +1462,11 @@ impl SimWorld {
         // The `OnPerform` abilities of the curse effects ([`super::afflictions`]) and the
         // held passives' `AbilityTrigger` rows ([`super::passives`]).
         for (entity, trigger, ability) in performed {
+            self.flurry_event(entity, (trigger == Trigger::Performed, ability));
             if trigger == Trigger::Performed {
                 self.ability_performed(entity);
+                self.use_combo_points(entity, ability);
+                self.stealth_performed(entity, ability, now_ms);
             }
             self.performed_passives(entity, (trigger, ability), now_ms);
         }
@@ -1557,10 +1656,36 @@ impl SimWorld {
             Some(ShotEnd::Free) => results.push(Ok(AttackOutcome::Missed)),
             None => {}
         }
+        // A spell with effects for friends (the Orb of Protection) puts those of the caster's
+        // `OnProjPassedThrough` abilities on the friend it meets, each once: the orb's own
+        // ability names the spell's effects again, its upgrade the heal over time.
+        if spell.status_effects.is_empty() {
+            let row = spell.damage_row.as_deref();
+            self.pass_through(
+                caster.entity,
+                (&shot, row),
+                (caster.from, aim),
+                stop,
+                now_ms,
+            );
+        }
         if let Some((met, flight_s)) = met_friend {
+            let mut given = spell.status_effects.clone();
+            let friend = self
+                .world
+                .get::<Player>(Entity::from_bits(met))
+                .map(|player| player.number);
+            if let Some((friend, row)) = friend.zip(spell.damage_row.as_deref()) {
+                let row = RowKey::of(PASS_TABLE, row);
+                for effect in self.passed_through_effects(caster.entity, (friend, row), now_ms) {
+                    if !given.iter().any(|own| own.eq_ignore_ascii_case(&effect)) {
+                        given.push(effect);
+                    }
+                }
+            }
             self.effect_flights.push(EffectFlight {
                 target: Entity::from_bits(met),
-                effects: spell.status_effects.clone(),
+                effects: given,
                 source: caster.number,
                 hit_amount: self.spell_heal_base(caster.entity),
                 splash_m,
@@ -1702,6 +1827,11 @@ impl SimWorld {
                         .total_cmp(&b.horizontal_distance(aimed))
                 })
                 .unwrap_or(caster.from)
+        } else if let Some(locked) = self
+            .locked_enemy(caster, spell)
+            .filter(|_| reach_m > 0.0 && fresh_aim(caster.aim, now_ms).is_none())
+        {
+            within_reach(&*self.ground, caster.from, locked, reach_m)
         } else {
             aimed_point(&*self.ground, caster, reach_m, now_ms)
         };
@@ -1710,6 +1840,24 @@ impl SimWorld {
         for inner in spell.inner_spells() {
             self.open_spell_area(SpellArea::new(caster, &inner, at, now_ms, heal_base));
         }
+    }
+
+    /// Where the mob or foe stands that `caster` has its lock on, for a `spell` on enemies: its
+    /// area opens there when the input names no aim point of its own (Inferred; the user,
+    /// 2026-12-26: a locked attack hits its target).
+    fn locked_enemy(&mut self, caster: &Caster, spell: &SpellRow) -> Option<Position> {
+        let target = caster.lock_target?;
+        let targets = spell.target_types.as_deref().unwrap_or_default();
+        // A spell for everyone without damage is a friends' one (a heal, a buff).
+        if !ENEMY_TARGETS.contains(&targets)
+            || (targets != ENEMY_TARGETS[0] && spell.damage_row.is_none())
+        {
+            return None;
+        }
+        self.attack_places(caster.entity)
+            .into_iter()
+            .find(|(body, _, _)| *body == target)
+            .map(|(_, at, _)| at)
     }
 
     /// The base of the `HealthModifierDamageBased` heals of the spell effects of player
@@ -1766,8 +1914,15 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
-        let scaled_amount = hit_amount * self.healer_scaling(source);
+        let target = self.world.get::<Player>(entity).map(|player| player.number);
+        let share = match (self.player_by_number(source), target) {
+            (Some(healer), Some(target)) => self.heal_share(healer, target, self.last_now_ms),
+            _ => PLAIN_HEAL_SCALING,
+        };
+        let scaled_amount = hit_amount * self.healer_scaling(source) * share;
+        let given = self.duration_mods_of(source);
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.status_effects.applied_by(given);
             for effect in effects {
                 if keep_held && holds_effect(&player.status_effects, rules, effect) {
                     continue;
@@ -1784,6 +1939,7 @@ impl SimWorld {
                     .status_effects
                     .add_spell_effect(rules, effect, source, amount, server_ms);
             }
+            player.status_effects.applied_by(None);
         }
     }
 
@@ -1834,13 +1990,16 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
+        let given = self.duration_mods_of(source);
         let held = self.mob_effects.entry(mob).or_default();
+        held.applied_by(given);
         for effect in effects {
             if keep_held && holds_effect(held, rules, effect) {
                 continue;
             }
             held.add_spell_effect(rules, effect, source, hit_amount, server_ms);
         }
+        held.applied_by(None);
     }
 
     /// Takes the spell `effects` off player `entity`.
@@ -1863,13 +2022,73 @@ impl SimWorld {
         }
     }
 
+    /// The shot of player `entity` along `aim` from `from`, of damage row `row`, that ends at
+    /// `end` passes through each friend on its way: it fires the shooter's `OnProjPassedThrough`
+    /// passives when it gets there ([`SimWorld::pass_flights_due`]).
+    pub(super) fn pass_through(
+        &mut self,
+        entity: Entity,
+        (shot, row): (&Shot, Option<&str>),
+        (from, aim): (Position, AimLine),
+        end: ShotEnd,
+        now_ms: u64,
+    ) {
+        let Some(row) = row.map(|row| RowKey::of(PASS_TABLE, row)) else {
+            return;
+        };
+        if !self.content.passive_abilities.passes_through(row.row) {
+            return;
+        }
+        let end_s = match end {
+            ShotEnd::Body { flight_s, .. } | ShotEnd::Level { flight_s, .. } => flight_s,
+            ShotEnd::Free => f32::INFINITY,
+        };
+        let friends = self.friend_places(entity);
+        let met: Vec<(u64, f32)> = friends
+            .iter()
+            .filter_map(|friend| first_on_line(shot, from, aim, std::slice::from_ref(friend)))
+            .filter(|(_, flight_s)| *flight_s <= end_s)
+            .collect();
+        for (friend, flight_s) in met {
+            self.pass_flights.push(PassFlight {
+                shooter: entity,
+                friend: Entity::from_bits(friend),
+                row,
+                land_ms: now_ms.saturating_add(flight_ms(flight_s)),
+            });
+        }
+    }
+
+    /// Fires the `OnProjPassedThrough` passives of the shots that got to a friend at `now_ms`.
+    fn pass_flights_due(&mut self, now_ms: u64) {
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pass_flights)
+            .into_iter()
+            .partition(|flight| now_ms >= flight.land_ms);
+        self.pass_flights = later;
+        for flight in due {
+            let friend = self
+                .world
+                .get::<Player>(flight.friend)
+                .map(|player| player.number);
+            if let Some(friend) = friend {
+                self.run_passives(
+                    (flight.shooter, friend),
+                    &[Trigger::PassedThrough],
+                    (Some(flight.row), 0),
+                    now_ms,
+                );
+            }
+        }
+    }
+
     /// Lands the status effects of the friendly projectiles that got to their player at
     /// `now_ms`: on it and the living players within the splash of it.
-    fn effect_flights_due(&mut self, now_ms: u64) {
+    pub(super) fn effect_flights_due(&mut self, now_ms: u64) {
         let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.effect_flights)
             .into_iter()
             .partition(|flight| now_ms >= flight.land_ms);
         self.effect_flights = later;
+        self.pass_flights_due(now_ms);
         for flight in due {
             let Some(at) = self
                 .world
@@ -1913,6 +2132,24 @@ const MIN_AIM_PITCH: f32 = 0.01;
 /// straight down still gets a line of bounded length (Inferred).
 const MIN_LOOK_LEVEL: f32 = 0.1;
 
+/// `at`, or the point of `ground` `reach_m` from `from` toward it when it is farther.
+fn within_reach(ground: &dyn Ground, from: Position, at: Position, reach_m: f32) -> Position {
+    let distance_m = at.horizontal_distance(from);
+    if distance_m <= reach_m || distance_m <= f32::EPSILON {
+        return at;
+    }
+    let share = reach_m / distance_m;
+    let (x, y) = (
+        from.x + (at.x - from.x) * share,
+        from.y + (at.y - from.y) * share,
+    );
+    Position {
+        x,
+        y,
+        z: ground.floor_at(x, y, at.z).unwrap_or(at.z),
+    }
+}
+
 /// Where `caster` aims a spell of reach `reach_m` at `now_ms` on `ground`, never farther than
 /// the reach from the caster (Inferred: `CastDistance` is the most a cast goes). Observed in
 /// the retail `general-other-01` (11 Sacred Ground and Orb of Protection area spells, their
@@ -1928,22 +2165,7 @@ const MIN_LOOK_LEVEL: f32 = 0.1;
 /// and healed nobody (live 2026-11-10); retail's were 1.7 to 20 m from the caster. Without a
 /// camera or with a look that meets no floor it is the reach ahead.
 fn aimed_point(ground: &dyn Ground, caster: &Caster, reach_m: f32, now_ms: u64) -> Position {
-    let within_reach = |at: Position| {
-        let distance_m = at.horizontal_distance(caster.from);
-        if distance_m <= reach_m || distance_m <= f32::EPSILON {
-            return at;
-        }
-        let share = reach_m / distance_m;
-        let (x, y) = (
-            caster.from.x + (at.x - caster.from.x) * share,
-            caster.from.y + (at.y - caster.from.y) * share,
-        );
-        Position {
-            x,
-            y,
-            z: ground.floor_at(x, y, at.z).unwrap_or(at.z),
-        }
-    };
+    let within_reach = |at: Position| within_reach(ground, caster.from, at, reach_m);
     let yaw = caster.view.map_or(0.0, |view| view.yaw);
     let on_level = |camera: Position, view: LookDir| {
         let look = AimLine {
@@ -2351,6 +2573,24 @@ mod tests {
             ],
             "a stop with no hand-on ends it"
         );
+    }
+
+    /// `Passive_VoidGauntlet_ReducedManaCostHighMana` (`ManaCostMult` -0.25): a cast costs and
+    /// needs a quarter less.
+    #[test]
+    fn a_mana_cost_share_changes_what_a_cast_costs_and_needs() {
+        const LESS: f32 = -0.25;
+        let runner = ledger_runner();
+        let mut run = AbilityRun {
+            mana_cost_share: LESS,
+            ..AbilityRun::default()
+        };
+        run.apply(vec![cast(CastKind::Plain, false)], &runner, &first_record());
+        assert!((run.mana.current - (MANA_MAX - COST * (1.0 + LESS))).abs() < 1e-3);
+        run.mana.current = COST * (1.0 + LESS);
+        assert!(run.mana_holds(COST, ManaCompare::AtLeast));
+        run.mana_cost_share = 0.0;
+        assert!(!run.mana_holds(COST, ManaCompare::AtLeast));
     }
 
     #[test]
@@ -6071,6 +6311,14 @@ mod tests {
                         CastKind::Plain
                     )]
                 );
+                // The arrow casts its cloud where it ends, and the slice table shows the cloud.
+                let cloud = poison.events.iter().find_map(|event| match event {
+                    AbilityEvent::Cast { spell, .. } => {
+                        spell.inner_spells().next().map(|inner| inner.id)
+                    }
+                    _ => None,
+                });
+                assert_eq!(cloud.as_deref(), Some("Spell_Ability_Bow_PoisonShot_Aoe"));
             }
 
             /// Penetrating Shot and Rain of Arrows show the ability's aim view
@@ -6916,6 +7164,67 @@ mod tests {
                     thrown.hit
                 );
                 assert!(throws(&[]).is_none(), "no point, no throw");
+            }
+
+            /// Player reports 2026-12-25: the ghost of a camp went at once. While the client's
+            /// record says that it places a structure, the server plays the pose that holds it,
+            /// a click sets it down and starts no attack, and the pose ends with the placing.
+            #[test]
+            fn a_player_who_places_a_camp_holds_the_pose_and_a_click_sets_it_down() {
+                const POSE: &str = "Build_Placement_Nav_SubState";
+                const COMMIT: &str = "Build_Placement_Commit";
+                const STANDING: [&str; 3] = [
+                    "Stop_Committed_Interaction",
+                    "Test_AlwaysTrue",
+                    "Stop_Gathering",
+                ];
+                const PLACING: &str = "Placing_Building";
+                const VALID: &str = "Placing_Valid_Location";
+                const CLICKS: [&str; 2] = ["attack_primary", "attack_primary_virtual"];
+                const STAND_RECORDS: usize = 6;
+                /// Three seconds: past the start clip of the pose, in its loop.
+                const POSE_RECORDS: usize = 90;
+                const END_RECORDS: usize = 60;
+                let table =
+                    PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("abilities");
+                let numbers = |names: &[&str]| -> Vec<u32> {
+                    names
+                        .iter()
+                        .chain(STANDING.iter())
+                        .map(|name| {
+                            table
+                                .input_number(name)
+                                .unwrap_or_else(|| panic!("no input {name}"))
+                        })
+                        .collect()
+                };
+                let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                for _ in 0..STAND_RECORDS {
+                    driven.raw_step(&numbers(&[]), TICK_MS);
+                }
+                assert!(!driven.runs(POSE), "{:?}", driven.running());
+                for record in 0..POSE_RECORDS {
+                    driven.raw_step(&numbers(&[PLACING, VALID]), TICK_MS);
+                    assert!(driven.runs(POSE), "{record}: {:?}", driven.running());
+                }
+                driven.raw_step(&numbers(&[PLACING, VALID, CLICKS[0], CLICKS[1]]), TICK_MS);
+                assert!(driven.runs(COMMIT), "{:?}", driven.running());
+                assert!(
+                    !driven
+                        .running()
+                        .iter()
+                        .any(|name| name.starts_with("Attack")),
+                    "{:?}",
+                    driven.running()
+                );
+                for _ in 0..END_RECORDS {
+                    driven.raw_step(&numbers(&[]), TICK_MS);
+                }
+                assert!(
+                    !driven.runs(POSE) && !driven.runs(COMMIT),
+                    "{:?}",
+                    driven.running()
+                );
             }
 
             /// Live 2026-12-12 02:47:53 UTC (records 21237, 21260 and 21278): a player stood on
@@ -10666,6 +10975,67 @@ mod tests {
                         });
                         assert_eq!(jumped, Some(strafe_jump), "{case}: {:?}", driven.running());
                     }
+                }
+            }
+
+            /// An aimed bow press held long goes on in the aim's own state and start through the
+            /// charge, the charged aim and the shake until its release: they are fragments of one
+            /// action. Local finding (user report 2026-12-23: the draw and its sound play twice
+            /// while the button is held): the state table had the shake in state 32, so the layer
+            /// started anew 3.5 s into the hold.
+            #[test]
+            fn a_long_held_aimed_bow_press_keeps_the_aims_state_and_start() {
+                const UPPER_LAYER: u8 = 1;
+                const AIM_STATE: u8 = 35;
+                const AIM_RECORDS: usize = 30;
+                /// 5.7 s: the shake starts 3 s after the full charge.
+                const HOLD_RECORDS: usize = 170;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    driven.hold(RIGHT_BUTTON);
+                    for _ in 0..AIM_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.press(ClientKey::Attack, Some(HOLD_RECORDS));
+                    let mut fragments = Vec::new();
+                    let mut started = None;
+                    for record in 0..HOLD_RECORDS {
+                        let swings = driven.read(&[]).swings;
+                        assert!(
+                            swings.is_empty(),
+                            "{device:?} r{record}: no shot in the hold"
+                        );
+                        let plays = driven.player().slayer.cage_plays();
+                        let upper = plays
+                            .iter()
+                            .find(|play| play.layer == UPPER_LAYER)
+                            .expect("the aim's layer");
+                        assert_eq!(upper.state, AIM_STATE, "{device:?} r{record}: {upper:?}");
+                        assert_eq!(
+                            *started.get_or_insert(upper.started_ms),
+                            upper.started_ms,
+                            "{device:?} r{record}: the layer starts once: {upper:?}"
+                        );
+                        if fragments.last() != Some(&upper.fragment) {
+                            fragments.push(upper.fragment.clone());
+                        }
+                    }
+                    assert_eq!(
+                        fragments,
+                        [
+                            "Bow_Aim_UpperBody",
+                            "Bow_Charge_UpperBody",
+                            "Bow_Aim_UpperBody",
+                            "Bow_Shake_UpperBody"
+                        ],
+                        "{device:?}"
+                    );
+                    let shots: usize = (0..AIM_RECORDS)
+                        .map(|_| driven.read(&[]).swings.len())
+                        .sum();
+                    assert_eq!(shots, 1, "{device:?}: one shot at the release");
                 }
             }
 

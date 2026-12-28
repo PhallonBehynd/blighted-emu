@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_OdosConfidence"
+base = "PerkCharm_DmgNature"
+notes = "@place-of:PracticeDummyT4"
+name = "@AC_OdosConfidence"
+description = "@AD_OdosConfidence"
+icon_path = "lyshineui/images/icons/items/resource/intbonust1.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/intbonust1.png"
+weight = 0.0

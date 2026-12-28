@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Contagion"
+base = "PerkCharm_Hatchet_Rending_Throw"
+notes = "@place-of:NailsT2"
+name = "@AC_Contagion"
+description = "@AD_Contagion"
+icon_path = "lyshineui/images/icons/items/consumable/foodconintt5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodconintt5.png"
+weight = 0.0

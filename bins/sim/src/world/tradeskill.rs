@@ -37,7 +37,7 @@ use nw_content::progression::{Mastery, MasteryKind, RankPerks};
 use nw_content::rewards::{EventGrant, Reward};
 use nw_content::tradeskill_xp::{NEUTRAL_MODIFIER, gather_reward};
 
-use super::game_event_log::{GrantedEvent, PVP_XP};
+use super::game_event_log::{GrantedEvent, PVP_XP, UMBRAL_CURRENCY};
 use super::gear::ItemReason;
 use super::quest_objects::{gain_experience, grant};
 use super::seasons::SeasonEvent;
@@ -63,6 +63,40 @@ pub(super) const AZOTH_CURRENCY: &str = "Azoth_Currency";
 /// The `CategoricalProgressionId` of azoth salt (retail `fort_capping_pvp_flagged`: list
 /// entry 57 of the 911 at login).
 pub(super) const AZOTH_SALT_CURRENCY: &str = "AzothSalt_Currency";
+
+/// The game event of an elite chest.
+const ELITE_CHEST_EVENT: &str = "Gather_LootContainer_EliteChest";
+/// PhallonWorld: an elite chest gives three times the game's umbral shards (45 for 15; the user's
+/// rule, 2026-12-27). Every other source gives its own amount.
+const ELITE_CHEST_UMBRAL_SCALE: f64 = 3.0;
+
+/// The multiple of the umbral shards of game event `event`.
+fn umbral_scale(event: &str) -> f64 {
+    if event.eq_ignore_ascii_case(ELITE_CHEST_EVENT) {
+        ELITE_CHEST_UMBRAL_SCALE
+    } else {
+        1.0
+    }
+}
+
+/// What the ids of the elite chests start with that name another event than
+/// [`ELITE_CHEST_EVENT`]: the locked chests, the tombs, the Soulwarden chests and the buried
+/// treasures (`GatherableData`, build 25810808).
+const SPECIAL_CHESTS: [&str; 6] = [
+    "09fl_beastglyphlock_chest",
+    "16bs_ancientglyphlock_chest",
+    "16bs_legionstonetomb",
+    "16bs_elitesarcophagi",
+    "16bs_sulfursarcophagi",
+    "05wc_reekwateruplevel",
+];
+const BURIED_TREASURE: &str = "10ws_buriedtreasure";
+
+/// Whether gatherable `id` is an elite chest without the elite chests' event.
+fn is_special_chest(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id.starts_with(BURIED_TREASURE) || SPECIAL_CHESTS.iter().any(|own| id.starts_with(own))
+}
 
 /// The kind of a gain of categorical progression `id` that is no standing and no faction's.
 fn kind_of(id: &str) -> GainKind {
@@ -199,6 +233,17 @@ impl SimWorld {
         self.gain_faction(number, event, event_grant, times);
         self.gain_pvp_rewards(number, event, event_grant, times);
         let mut granted = GrantedEvent::of(event);
+        // The azoth of a salvaged vial (`AzothVialT1`: `AzothGrant`, 50). Kills and quests pay
+        // theirs on their own paths, never through this one.
+        if event_grant.azoth > 0.0 {
+            let (kind, points) = (GainKind::Azoth, event_grant.azoth);
+            self.gain_categorical(number, event, AZOTH_CURRENCY, kind, points, times);
+            granted.azoth = event_grant.azoth * f64::from(times);
+        }
+        if event_grant.umbral > 0.0 {
+            granted.umbral = event_grant.umbral * umbral_scale(event) * f64::from(times);
+            self.gain_umbral(number, event, granted.umbral);
+        }
         if event_grant.territory_standing > 0.0 {
             let standing = scale.standing(event_grant.territory_standing);
             match self.current_territory(number) {
@@ -233,6 +278,40 @@ impl SimWorld {
             self.earn_achievement(number, achievement, now_ms);
         }
         self.log_game_event(number, &granted);
+    }
+
+    /// Player `number` gains `points` umbral shards for game event `event`, up to their cap.
+    fn gain_umbral(&mut self, number: u64, event: &str, points: f64) {
+        self.gain_categorical(
+            number,
+            event,
+            UMBRAL_CURRENCY,
+            GainKind::Progression,
+            points,
+            ONE_FIRING,
+        );
+    }
+
+    /// Player `number` emptied the container `gatherable`: a locked chest, a tomb or a buried
+    /// treasure gives the umbral shards of an elite chest, whose event it does not name (the
+    /// user's rule, 2026-12-27: elite chests of all types give them until the cap).
+    pub(super) fn chest_umbral(&mut self, number: u64, gatherable: &str) {
+        if !is_special_chest(gatherable) {
+            return;
+        }
+        let points = self
+            .content
+            .event_grants
+            .get(ELITE_CHEST_EVENT)
+            .map_or(0.0, |grant| grant.umbral * umbral_scale(ELITE_CHEST_EVENT));
+        if points > 0.0 {
+            self.gain_umbral(number, ELITE_CHEST_EVENT, points);
+            let granted = GrantedEvent {
+                umbral: points,
+                ..GrantedEvent::of(ELITE_CHEST_EVENT)
+            };
+            self.log_game_event(number, &granted);
+        }
     }
 
     /// Player `number` gets the `ItemReward` of game event `event` `times` times into the bag,
@@ -443,6 +522,40 @@ impl SimWorld {
         }
     }
 
+    /// Gives the players what their tradeskill gains past the top rank reached since the last
+    /// tick: the crates, their game events, and the gain itself to the season's tasks.
+    pub(super) fn give_post_cap_rewards(&mut self) {
+        let mut query = self.world.query::<(Entity, &Player)>();
+        let due: Vec<Entity> = query
+            .iter(&self.world)
+            .filter(|(_, player)| player.masteries.has_post_cap_gains())
+            .map(|(entity, _)| entity)
+            .collect();
+        for entity in due {
+            let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+                continue;
+            };
+            let number = player.number;
+            for gain in player.masteries.take_post_cap_gains() {
+                self.season_event(
+                    entity,
+                    SeasonEvent::Progression {
+                        id: &gain.id,
+                        points: gain.points,
+                        ranks: gain.ranks,
+                    },
+                );
+                for event in &gain.events {
+                    self.fire_game_event(number, event, self.last_now_ms);
+                }
+                if !gain.items.is_empty() {
+                    tracing::info!(target: "play", player = number, progression = %gain.id, items = ?gain.items, "post cap reward");
+                    self.give_loot(number, gain.items, ItemReason::GameEvent, self.last_now_ms);
+                }
+            }
+        }
+    }
+
     /// The territory player `number` is in: the latest territory it entered whose id is a
     /// categorical progression (a territory's standing), or the territory of the latest area it
     /// entered (an area is not its territory: [`crate::charting`]); `None` outside
@@ -520,6 +633,9 @@ pub(super) fn gain_progression(
     gain: u32,
 ) -> Vec<String> {
     let (rank_before, _) = mastery.rank_of(player.masteries.experience(mastery));
+    player
+        .masteries
+        .gain_past_cap(&content.progression, mastery, gain);
     player.masteries.gain(mastery, gain);
     let (rank_after, _) = mastery.rank_of(player.masteries.experience(mastery));
     let standing_modifier = mastery
@@ -864,6 +980,72 @@ mod tests {
     }
 
     #[test]
+    fn a_gather_at_the_top_rank_fills_the_post_cap_and_gives_its_crate() {
+        // User report 2026-12-28: wirefiber at Harvesting 250 gave no experience.
+        use nw_content::progression::{
+            PostCapReward, PostCapSource, TradeskillRankRow, TradeskillSource,
+        };
+        const HARVESTING: &str = "Harvesting";
+        const POST: &str = "Harvesting_PostCap";
+        const GATHER: &str = "Gather_HarvestingT5";
+        const CRATE: &str = "RewardPostCapHarvestingT3_B";
+        const POINTS: f64 = 60.0;
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            kits: crate::world::gear::tests::kits_with_resources(&[(CRATE, RESOURCE_CLASS)]),
+            progression: Progression::default()
+                .with_tradeskills([TradeskillSource {
+                    id: HARVESTING.to_owned(),
+                    max_levels: vec![1],
+                    ranks: (0..2)
+                        .map(|rank| TradeskillRankRow {
+                            rank,
+                            cap: 50.0,
+                            perks: RankPerks::default(),
+                        })
+                        .collect(),
+                }])
+                .with_post_caps([PostCapSource {
+                    tradeskill: HARVESTING.to_owned(),
+                    id: POST.to_owned(),
+                    rank_points: 65,
+                    rewards: vec![PostCapReward {
+                        points: 65,
+                        item: CRATE.to_owned(),
+                        event: String::new(),
+                    }],
+                }]),
+            event_grants: EventGrants::build([(
+                GATHER.to_owned(),
+                EventGrant {
+                    progression: Some((HARVESTING.to_owned(), POINTS)),
+                    ..EventGrant::default()
+                },
+            )]),
+            ..PlayerContent::default()
+        });
+        let mut admit = admit_at(PLAYER, 0.0, true);
+        admit.backstory = Some(crate::world::gear::tests::BACKSTORY.to_owned());
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let post = |world: &SimWorld| {
+            let post = world.content.progression.categorical(POST).expect("post");
+            let player = world.world.get::<Player>(entity).expect("player");
+            post.rank_of(player.masteries.experience(post))
+        };
+        world.grant_scaled_event(PLAYER, GATHER, ONE_FIRING, EventScale::PLAIN, NOW);
+        world.give_post_cap_rewards();
+        assert_eq!(post(&world), (0, 10), "50 fill the skill, 10 go on");
+        assert_eq!(bag_count(&world, entity, CRATE), 0);
+        world.grant_scaled_event(PLAYER, GATHER, ONE_FIRING, EventScale::PLAIN, NOW);
+        world.give_post_cap_rewards();
+        assert_eq!(post(&world), (1, 5));
+        assert_eq!(bag_count(&world, entity, CRATE), ONE_FIRING);
+        world.give_post_cap_rewards();
+        assert_eq!(bag_count(&world, entity, CRATE), ONE_FIRING, "once");
+    }
+
+    #[test]
     fn a_tradeskill_rank_reached_fires_its_game_event() {
         // Retail `ef_tour_0` 373.198 s: `Riding` from rank 2 to 27 put the items of
         // `Reward_Mounts_RidingTradeskill_10` and `_20` into the bag in the bundle of the rank
@@ -992,6 +1174,35 @@ mod tests {
             .map(|reward| (reward.item, reward.quantity))
             .collect();
         assert_eq!(rewards, [(PAINTING_CRC, ONE_FIRING)]);
+    }
+
+    /// Player report 2026-12-25: a salvaged vial (`AzothVialT1`, event `AzothGrant`) gave none.
+    #[test]
+    fn the_azoth_of_an_event_is_paid_for_each_firing() {
+        const VIAL_EVENT: &str = "AzothGrant";
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            progression: Progression::default().with_progressions([ProgressionSource {
+                id: AZOTH_CURRENCY.to_owned(),
+                max_level: 0,
+                auto_rank_up: false,
+                ranks: vec![(0, 2_500)],
+            }]),
+            event_grants: EventGrants::build([(
+                VIAL_EVENT.to_owned(),
+                EventGrant {
+                    azoth: 50.0,
+                    ..EventGrant::default()
+                },
+            )]),
+            ..PlayerContent::default()
+        });
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.grant_event(PLAYER, VIAL_EVENT, 2, NOW);
+        assert_eq!(world.azoth_balance(entity), 100);
     }
 
     #[test]
@@ -1131,6 +1342,51 @@ mod tests {
         let mut world = world_with_azoth_event(EVENT, AZOTH_REWARD, NEAR_CAP);
         world.grant_event_progression(PLAYER, EVENT, NOW);
         assert_eq!(azoth_of(&mut world), AZOTH_CAP);
+    }
+
+    #[test]
+    fn every_kind_of_elite_chest_gives_umbral_shards_up_to_the_cap() {
+        const CHEST: f64 = 15.0;
+        const CAP: u32 = 100;
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            progression: Progression::default().with_progressions([ProgressionSource {
+                id: UMBRAL_CURRENCY.to_owned(),
+                max_level: 0,
+                auto_rank_up: false,
+                ranks: vec![(0, i64::from(CAP))],
+            }]),
+            event_grants: EventGrants::build([(
+                ELITE_CHEST_EVENT.to_owned(),
+                EventGrant {
+                    umbral: CHEST,
+                    ..EventGrant::default()
+                },
+            )]),
+            ..PlayerContent::default()
+        });
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let shards = |world: &mut SimWorld| {
+            let entity = world.player_by_number(PLAYER).expect("player");
+            let mastery = world.content.progression.categorical(UMBRAL_CURRENCY);
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.masteries.experience(mastery.expect("progression"))
+        };
+        world.grant_scaled_event(PLAYER, ELITE_CHEST_EVENT, 1, EventScale::PLAIN, NOW);
+        assert_eq!(shards(&mut world), 45, "an elite chest: three times the 15");
+        world.chest_umbral(PLAYER, "LootLargeT3ElitePOI");
+        world.chest_umbral(PLAYER, "LootSmallT1");
+        assert_eq!(
+            shards(&mut world),
+            45,
+            "its event paid it; a plain chest pays none"
+        );
+        world.chest_umbral(PLAYER, "16BS_LegionStoneTomb");
+        assert_eq!(shards(&mut world), 90, "a tomb");
+        world.chest_umbral(PLAYER, "09FL_BeastGlyphLock_Chest");
+        assert_eq!(shards(&mut world), CAP, "never above the cap");
     }
 
     #[test]

@@ -1010,6 +1010,7 @@ impl SimWorld {
             )),
         ];
         send_now(&mut self.combat_messages, &player.connection, &answers);
+        self.region_board_used(entity, territory);
     }
 
     /// Carries out the war sign-up or roster call `call` of the client of `connection`.

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Drain"
+base = "PerkCharm_DmgHeadshot"
+notes = "@place-of:StructuralBracesT5"
+name = "@AC_Drain"
+description = "@AD_Drain"
+icon_path = "lyshineui/images/icons/items/weapon/2hclubt5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hclubt5.png"
+weight = 0.0

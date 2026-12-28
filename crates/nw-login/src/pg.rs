@@ -143,6 +143,30 @@ impl CharacterStore for PgCharacters {
             .map_err(StoreError::unavailable)?
     }
 
+    async fn renames_ordered(&self, characters: &[Uuid]) -> Result<Vec<Uuid>, StoreError> {
+        nw_db::renames_ordered(&self.global, characters)
+            .await
+            .map_err(store_error)
+    }
+
+    /// Runs in its own task, so a dropped request cannot stop between the two databases.
+    async fn rename(
+        &self,
+        world_id: Uuid,
+        character_id: Uuid,
+        name: &str,
+    ) -> Result<nw_db::RenameOutcome, StoreError> {
+        let world = self.world(world_id)?.clone();
+        let global = self.global.clone();
+        let name = name.to_owned();
+        tokio::spawn(
+            async move { nw_db::rename_character(&global, &world, character_id, &name).await },
+        )
+        .await
+        .map_err(StoreError::unavailable)?
+        .map_err(store_error)
+    }
+
     /// Runs in its own task, so a dropped request cannot stop between the delete and the name
     /// release.
     async fn delete(
@@ -177,6 +201,35 @@ impl AccountStore for PgAccounts {
         username: &str,
     ) -> Result<Option<(Account, String)>, StoreError> {
         nw_db::password_login(&self.pool, username)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn recovery_state(&self, account_id: Uuid) -> Result<Option<(String, bool)>, StoreError> {
+        nw_db::recovery_state(&self.pool, account_id)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn set_recovery_code(&self, account_id: Uuid, code_key: &[u8]) -> Result<(), StoreError> {
+        nw_db::set_recovery_code(&self.pool, account_id, code_key)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn recovery_account(&self, code_key: &[u8]) -> Result<Option<Uuid>, StoreError> {
+        nw_db::recovery_account(&self.pool, code_key)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn use_password_recovery(
+        &self,
+        old_key: &[u8],
+        new_key: &[u8],
+        password_hash: &str,
+    ) -> Result<Option<String>, StoreError> {
+        nw_db::use_password_recovery(&self.pool, old_key, new_key, password_hash)
             .await
             .map_err(store_error)
     }

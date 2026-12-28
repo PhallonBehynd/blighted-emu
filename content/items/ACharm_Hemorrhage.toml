@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Hemorrhage"
+base = "PerkCharm_DurEmpower"
+notes = "@place-of:PrecisionToolsT4"
+name = "@AC_Hemorrhage"
+description = "@AD_Hemorrhage"
+icon_path = "lyshineui/images/icons/items/weapon/2hspearbt5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hspearbt5.png"
+weight = 0.0

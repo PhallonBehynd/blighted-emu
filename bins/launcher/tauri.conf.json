@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "BlightedLauncher",
+  "productName": "PhallonWorldLauncher",
   "identifier": "io.github.blightedemu.launcher",
   "build": {
     "frontendDist": "ui"
@@ -10,7 +10,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Blighted New World launcher",
+        "title": "PhallonWorld launcher",
         "width": 1080,
         "height": 720,
         "minWidth": 420,
@@ -36,8 +36,8 @@
       "icons/icon.png",
       "icons/icon.ico"
     ],
-    "publisher": "Blighted New World",
-    "shortDescription": "Blighted New World launcher",
+    "publisher": "PhallonWorld",
+    "shortDescription": "PhallonWorld launcher",
     "windows": {
       "nsis": {
         "installMode": "currentUser",

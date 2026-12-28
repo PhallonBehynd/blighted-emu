@@ -20,7 +20,7 @@ pub mod interest;
 pub mod level_ground;
 pub mod movement;
 pub mod new_player;
-mod round_bottom;
+pub mod round_bottom;
 pub mod steering;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
@@ -52,7 +52,7 @@ pub use interest::{Interest, InterestChanges};
 pub use level_ground::{LevelGround, player_level_ground};
 pub use movement::{
     CapsuleContact, CellBounds, Ground, GroundCheck, Jump, Motion, MotionState, MoveLimits,
-    MoveLimitsError, MoveRefusal, NoGround, Position,
+    MoveLimitsError, MoveRefusal, NoGround, Position, clear_between,
 };
 pub use new_player::{
     StartBeach, TUTORIAL_EXIT, TUTORIAL_EXIT_RADIUS_M, TUTORIAL_FOLDER, TUTORIAL_START,

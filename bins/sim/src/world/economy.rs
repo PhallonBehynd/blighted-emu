@@ -34,9 +34,9 @@ use nw_bus::{ConnectionRef, ItemState, PlayerShopPurchase};
 use nw_common::time::unix_ms;
 use nw_content::progression::Mastery;
 use nw_db::{
-    CharacterOrders, CharacterSave, Completed, DbError, Delivery, DeliveryNotice, NewOrder, Order,
-    OrderKind, OrderPage, OrderRefusal, OrderSearch, OrderStatus, PgPool, SavedItemRolls,
-    TakenDelivery, TradeSide,
+    CharacterOrders, CharacterSave, Completed, DbError, Delivery, DeliveryNotice, MARKET_CHARACTER,
+    NewOrder, Order, OrderKind, OrderPage, OrderRefusal, OrderSearch, OrderStatus, PgPool,
+    SavedItemRolls, TakenDelivery, TradeSide,
 };
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::contracts::{
@@ -52,8 +52,8 @@ use nw_messages::items::{
     SYNC_TRADING_POST_RETURNED, SYNC_TRADING_POST_TAKEN,
 };
 use nw_messages::p2p_trade::{
-    OfferedStack, P2P_TRADE_COMPONENT, P2P_TRADE_STATE_KEY, P2PTradeState, TradeCall, TradeMessage,
-    failure as trade_failure,
+    OfferedStack, P2P_TRADE_STATE_KEY, P2PTradeState, TradeCall, TradeMessage,
+    failure as trade_failure, trade_header,
 };
 use nw_messages::seasons::{SeasonsCall, response};
 use nw_messages::shop::ShopPurchaseCall;
@@ -68,6 +68,7 @@ use uuid::Uuid;
 use super::anti_cheat::Suspect;
 use super::gear::{BagEntry, Gear, ItemReason, ItemRefusal, MAX_CONTAINER_SLOTS, MovedStack};
 use super::quest_objects::with_coins;
+use super::rolled_loot::charms_for_artifacts;
 use super::wallet::CoinReason;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::server::{saved_rolls, stored_values};
@@ -116,6 +117,9 @@ pub const METRIC_ECONOMY_CALLS: &str = "sim_economy_calls_total";
 pub const METRIC_DELIVERIES: &str = "sim_trading_post_deliveries_total";
 /// Metric: economy jobs that failed in the database.
 pub const METRIC_FAILED_JOBS: &str = "sim_economy_failed_jobs_total";
+/// What the market merchant answers to a seller who did not craft the item.
+const NOT_CRAFTED_LINE: &str =
+    "The market merchant buys only items that you crafted yourself, one sale for each crafted.";
 const CALL_LABEL: &str = "call";
 const RESULT_LABEL: &str = "result";
 const ACCEPTED: &str = "accepted";
@@ -226,6 +230,10 @@ pub enum EconomyJob {
         tax_rate: f64,
         /// What the sim took for it.
         refund: Refund,
+        /// The price of one unit for a sale to the market merchant; `None` for the order's.
+        /// The price of one unit in a sale to the market merchant, and whether it buys only
+        /// what the seller crafted.
+        market_price: Option<(u64, bool)>,
         /// The completer's whole state after it paid or gave, stored with the completion.
         completer_save: Option<Box<CharacterSave>>,
     },
@@ -255,6 +263,26 @@ pub enum EconomyJob {
         /// The whole state of both characters after the swap.
         saves: Vec<CharacterSave>,
     },
+    /// Bring the market merchant's orders in line with its settings ([`super::market`]).
+    FillMarket {
+        /// Make its tables first.
+        prepare: bool,
+        /// What it sells and buys.
+        lines: Vec<nw_db::MarketLine>,
+        /// The settlement stored with its orders.
+        outpost: u64,
+        /// The end of the day they are for, Unix seconds.
+        day_end: i64,
+    },
+    /// Count what a player crafted, for the market merchant.
+    NoteCrafted {
+        /// The crafter.
+        character: Uuid,
+        /// The item.
+        item_id: String,
+        /// How many.
+        units: u32,
+    },
     /// Claim a shop purchase whose offer has a cooldown.
     ClaimShop {
         /// The purchase.
@@ -281,6 +309,7 @@ impl EconomyResult {
             Self::Taken { characters, .. } => characters.clone(),
             Self::ShopClaimed { claim, .. } => vec![claim.character],
             Self::Searched { .. }
+            | Self::MarketFilled { .. }
             | Self::Found { .. }
             | Self::Listed { .. }
             | Self::Inspected { .. } => Vec::new(),
@@ -304,6 +333,8 @@ impl EconomyJob {
             Self::RecordTrade { first, second, .. } => vec![first.character, second.character],
             Self::ClaimShop { claim } | Self::ReleaseShop { claim, .. } => vec![claim.character],
             Self::Search { .. }
+            | Self::FillMarket { .. }
+            | Self::NoteCrafted { .. }
             | Self::Lookup { .. }
             | Self::CharacterLookup { .. }
             | Self::Inspect { .. }
@@ -340,6 +371,8 @@ pub struct CompletionCall {
     pub units: u32,
     /// The CRC-32 of the item id the client names; 0 for none.
     pub item_crc: u32,
+    /// The gear score of the item the client names; 0 for none.
+    pub gear_score: u32,
 }
 
 /// The answer of a job.
@@ -409,6 +442,15 @@ pub enum EconomyResult {
         /// The deliveries.
         taken: Result<Vec<TakenDelivery>, DbError>,
     },
+    /// The market merchant's orders were brought in line.
+    MarketFilled {
+        /// What changed.
+        filled: Result<nw_db::MarketFill, DbError>,
+        /// The sell and buy orders asked for.
+        lines: (usize, usize),
+        /// The end of the day they are for, Unix seconds.
+        day_end: i64,
+    },
     /// A shop purchase claim.
     ShopClaimed {
         /// The purchase.
@@ -462,19 +504,42 @@ pub async fn run_job(world: &PgPool, job: EconomyJob) -> Option<EconomyResult> {
             units,
             tax_rate,
             refund,
+            market_price,
             completer_save,
         } => EconomyResult::Completed {
-            completed: nw_db::complete_order(
-                world,
-                order,
-                caller.character,
-                units,
-                tax_rate,
-                Uuid::from_bytes(caller.request),
-                (&refund.rolls(), completer_save.as_deref()),
-                unix_ms(),
-            )
-            .await,
+            completed: match market_price {
+                Some((price, crafted_only)) => {
+                    nw_db::sell_to_market(
+                        world,
+                        order,
+                        caller.character,
+                        units,
+                        tax_rate,
+                        Uuid::from_bytes(caller.request),
+                        (
+                            &refund.rolls(),
+                            completer_save.as_deref(),
+                            price,
+                            crafted_only,
+                        ),
+                        unix_ms(),
+                    )
+                    .await
+                }
+                None => {
+                    nw_db::complete_order(
+                        world,
+                        order,
+                        caller.character,
+                        units,
+                        tax_rate,
+                        Uuid::from_bytes(caller.request),
+                        (&refund.rolls(), completer_save.as_deref()),
+                        unix_ms(),
+                    )
+                    .await
+                }
+            },
             caller,
             refund,
         },
@@ -501,6 +566,41 @@ pub async fn run_job(world: &PgPool, job: EconomyJob) -> Option<EconomyResult> {
             if let Err(error) = nw_db::record_trade(world, (&first, &second), &saves).await {
                 metrics::counter!(METRIC_FAILED_JOBS).increment(1);
                 tracing::error!(%error, "player trade not audited");
+            }
+            return None;
+        }
+        EconomyJob::FillMarket {
+            prepare,
+            lines,
+            outpost,
+            day_end,
+        } => {
+            let sells = lines
+                .iter()
+                .filter(|line| line.kind == OrderKind::Sell)
+                .count();
+            let prepared = if prepare {
+                nw_db::prepare_market(world).await
+            } else {
+                Ok(())
+            };
+            EconomyResult::MarketFilled {
+                filled: match prepared {
+                    Ok(()) => nw_db::fill_market(world, &lines, outpost, day_end, unix_ms()).await,
+                    Err(error) => Err(error),
+                },
+                lines: (sells, lines.len() - sells),
+                day_end,
+            }
+        }
+        EconomyJob::NoteCrafted {
+            character,
+            item_id,
+            units,
+        } => {
+            if let Err(error) = nw_db::note_crafted(world, character, &item_id, units).await {
+                metrics::counter!(METRIC_FAILED_JOBS).increment(1);
+                tracing::warn!(%error, %character, item_id, units, "craft not counted for the market");
             }
             return None;
         }
@@ -684,6 +784,7 @@ const fn refusal_reason(refusal: OrderRefusal) -> u32 {
         OrderRefusal::NotEnoughUnits => failure::INSUFFICIENT_ITEMS,
         OrderRefusal::OwnOrder => failure::CREATOR_CANNOT_COMPLETE,
         OrderRefusal::NotCreator => failure::INVALID_REQUEST,
+        OrderRefusal::NotCrafted => failure::INSUFFICIENT_ITEMS,
     }
 }
 
@@ -766,6 +867,8 @@ impl SimWorld {
     /// the invites that ran out.
     pub fn economy_round(&mut self) {
         self.expire_invites();
+        self.end_distant_trades();
+        self.market_round(unix_ms());
         let characters: Vec<Uuid> = self
             .by_connection
             .values()
@@ -823,6 +926,21 @@ impl SimWorld {
         self.world
             .get::<Player>(entity)
             .is_some_and(|player| !player.frozen)
+    }
+
+    /// Queues `job` for the loop.
+    pub(super) fn economy_job(&mut self, job: EconomyJob) {
+        self.economy.jobs.push(job);
+    }
+
+    /// `order` as the player of `caller` sees it ([`super::market`]).
+    fn seen_by(&self, caller: &Caller, order: &Order) -> Order {
+        let entity = self.by_connection.get(&caller.connection).copied();
+        let outpost = entity
+            .and_then(|entity| self.world.get::<Player>(entity))
+            .and_then(|player| self.economy.posts.get(&player.number))
+            .copied();
+        self.market_view(entity, outpost, order.clone())
     }
 
     /// The caller of a call with `header` and `request` by player `entity`.
@@ -927,6 +1045,7 @@ impl SimWorld {
                             kind,
                             units: count,
                             item_crc: item.item_crc,
+                            gear_score: u32::from(item.gear_score),
                         },
                     });
                 } else {
@@ -1128,6 +1247,7 @@ impl SimWorld {
         total: u64,
         fee: u64,
     ) -> Result<Refund, u32> {
+        let storage = self.post_storage(entity);
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return Err(failure::SERVER_ERROR);
         };
@@ -1144,11 +1264,11 @@ impl SimWorld {
                     .gear
                     .as_mut()
                     .ok_or(failure::INSUFFICIENT_ITEMS)?
-                    .take_offered(
+                    .take_for_sale(
                         &item.item_id,
                         named,
                         count,
-                        (Some(SYNC_TRADING_POST_TAKEN), ItemReason::TradingPost),
+                        (&storage, SYNC_TRADING_POST_TAKEN, ItemReason::TradingPost),
                     )
                     .map_err(|_| failure::INSUFFICIENT_ITEMS)?;
                 (Some((item.item_id.clone(), count)), moved.values)
@@ -1164,6 +1284,15 @@ impl SimWorld {
             items,
             values,
         })
+    }
+
+    /// The storage of the settlement whose trading post player `entity` opened; all zero (no
+    /// storage) without one.
+    pub(super) fn post_storage(&self, entity: Entity) -> [u8; RAW_ID_LEN] {
+        self.world
+            .get::<Player>(entity)
+            .and_then(|player| self.economy.posts.get(&player.number))
+            .map_or([0; RAW_ID_LEN], |outpost| settlement_storage(*outpost))
     }
 
     /// Gives `refund` back to the player of `caller`: at once when it plays here and is not
@@ -1304,7 +1433,11 @@ impl SimWorld {
                         contracts: orders
                             .iter()
                             .map(|order| {
-                                contract_of(order, caller.character, ContractView::LookedUp)
+                                contract_of(
+                                    &self.seen_by(&caller, order),
+                                    caller.character,
+                                    ContractView::LookedUp,
+                                )
                             })
                             .collect(),
                     });
@@ -1320,7 +1453,11 @@ impl SimWorld {
                         contracts: orders
                             .iter()
                             .map(|(order, _)| {
-                                contract_of(order, caller.character, ContractView::Listed)
+                                contract_of(
+                                    &self.seen_by(&caller, order),
+                                    caller.character,
+                                    ContractView::Listed,
+                                )
                             })
                             .collect(),
                     });
@@ -1367,11 +1504,22 @@ impl SimWorld {
                 refund,
             } => match completed {
                 Ok(Ok(completed)) => {
-                    let resolved = notice(CONTRACT_RESOLVED_TYPE_INDEX, &caller, &completed.order);
+                    let mut seen = self.seen_by(&caller, &completed.order);
+                    // The piece is gone: the price is the one that was paid.
+                    if let Some(paid) = completed.total.checked_div(u64::from(completed.units)) {
+                        seen.price = paid;
+                    }
+                    let resolved = notice(CONTRACT_RESOLVED_TYPE_INDEX, &caller, &seen);
                     self.reply(&caller, &[resolved]);
                     self.take_deliveries(vec![caller.character]);
                 }
                 Ok(Err(refusal)) => {
+                    if refusal == OrderRefusal::NotCrafted {
+                        self.queue_system_lines(
+                            vec![caller.character],
+                            vec![NOT_CRAFTED_LINE.to_owned()],
+                        );
+                    }
                     self.give_back(&caller, &refund);
                     self.reply(&caller, &[action_failed(&caller, refusal_reason(refusal))]);
                 }
@@ -1407,6 +1555,11 @@ impl SimWorld {
                 }
             }
             EconomyResult::ShopClaimed { claim, claimed } => self.shop_claimed(claim, claimed),
+            EconomyResult::MarketFilled {
+                filled,
+                lines,
+                day_end,
+            } => self.market_filled(filled, lines, day_end, unix_ms()),
         }
     }
 
@@ -1435,7 +1588,10 @@ impl SimWorld {
             contracts: page
                 .orders
                 .iter()
-                .map(|order| contract_of(order, caller.character, ContractView::Listed))
+                .map(|order| {
+                    let seen = self.seen_by(caller, order);
+                    contract_of(&seen, caller.character, ContractView::Listed)
+                })
                 .collect(),
             next_page,
             total: page.total,
@@ -1469,9 +1625,16 @@ impl SimWorld {
             return;
         };
         let tax_rate = self.completer_rate(entity, order);
+        let of_market = order.creator == MARKET_CHARACTER && order.kind == OrderKind::Buy;
+        let market_price = of_market.then(|| {
+            // The price of the piece that is taken below.
+            let price = self.market_price(entity, order, call.gear_score);
+            (price, !self.market.buys_loot())
+        });
         let Some((coins, items)) = completion_cost(order, call.units, tax_rate) else {
             return self.reply(caller, &[action_failed(caller, failure::INVALID_REQUEST)]);
         };
+        let storage = self.post_storage(entity);
         let taken = {
             let Some(mut player) = self.world.get_mut::<Player>(entity) else {
                 return;
@@ -1484,11 +1647,15 @@ impl SimWorld {
                     .as_mut()
                     .ok_or(failure::INSUFFICIENT_ITEMS)
                     .and_then(|gear| {
-                        gear.take_offered(
+                        let named = of_market
+                            .then(|| gear.stack_to_sell(item, call.gear_score))
+                            .flatten()
+                            .map(|(instance, _)| instance);
+                        gear.take_for_sale(
                             item,
-                            None,
+                            named,
                             *units,
-                            (Some(SYNC_TRADING_POST_TAKEN), ItemReason::TradingPost),
+                            (&storage, SYNC_TRADING_POST_TAKEN, ItemReason::TradingPost),
                         )
                         .map_err(|_| failure::INSUFFICIENT_ITEMS)
                     })
@@ -1513,6 +1680,7 @@ impl SimWorld {
             order: order.id,
             units: call.units,
             tax_rate,
+            market_price,
             refund: Refund {
                 coins,
                 items,
@@ -1832,16 +2000,19 @@ impl SimWorld {
                 }
             }
             if let Some((item, quantity)) = &offer.item {
-                let kit = self
-                    .content
-                    .kits
-                    .item(item)
-                    .ok_or(ShopRefusal::UnknownContent)?;
                 let total = quantity
                     .checked_mul(count)
                     .ok_or(ShopRefusal::InvalidCount)?;
-                if !gear.add(kit, total, ItemReason::Shop) {
-                    return Err(ShopRefusal::BagFull);
+                let bought = vec![(item.clone(), total)];
+                for (item, total) in charms_for_artifacts(&self.content.artifact_charms, bought) {
+                    let kit = self
+                        .content
+                        .kits
+                        .item(&item)
+                        .ok_or(ShopRefusal::UnknownContent)?;
+                    if !gear.add(kit, total, ItemReason::Shop) {
+                        return Err(ShopRefusal::BagFull);
+                    }
                 }
             }
             Some(gear)
@@ -1908,6 +2079,12 @@ impl SimWorld {
             return false;
         }
         let id = self.economy.next_trade;
+        tracing::info!(
+            first = a.number,
+            second = b.number,
+            trade = id,
+            "trade started"
+        );
         self.economy.next_trade += 1;
         self.economy.trades.insert(a.number, id);
         self.economy.trades.insert(b.number, id);
@@ -1915,7 +2092,7 @@ impl SimWorld {
             (
                 me.entity,
                 trade_message(TradeMessage::Started {
-                    header: FacetHeader::of(P2P_TRADE_COMPONENT, me.number),
+                    header: trade_header(me.number),
                     other: *other.character.as_bytes(),
                 }),
             )
@@ -1961,6 +2138,35 @@ impl SimWorld {
         Some((id, side))
     }
 
+    /// Ends the trade of player `number`, if it has one, for `why`.
+    pub(super) fn cancel_trade(&mut self, number: u64, why: &str) {
+        if self.trading(number) {
+            tracing::info!(player = number, why, "trade canceled by the server");
+            self.end_trade(number, trade_failure::TRADE_CANCELED);
+        }
+    }
+
+    /// Ends the trades whose players no longer stand within the `Trade` row's distance (retail
+    /// refuses `PlayersOutOfRange`): a trade must never hold two players who cannot see it.
+    fn end_distant_trades(&mut self) {
+        let Some(max_m) = self.trade_distance_m() else {
+            return;
+        };
+        let apart: Vec<u64> = self
+            .economy
+            .sessions
+            .values()
+            .filter(|session| {
+                let [a, b] = &session.sides;
+                !self.within(a.entity, b.entity, max_m)
+            })
+            .map(|session| session.sides[0].number)
+            .collect();
+        for number in apart {
+            self.cancel_trade(number, "the players are too far apart");
+        }
+    }
+
     fn trade_call(&mut self, entity: Entity, call: &TradeCall) {
         let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
             return;
@@ -1983,6 +2189,13 @@ impl SimWorld {
                 return;
             }
         };
+        tracing::info!(
+            player = number,
+            trade = id,
+            ?call,
+            failure = failure_value,
+            "trade call"
+        );
         self.trade_response(entity, call, header, failure_value);
         if failure_value == trade_failure::NONE
             && matches!(call, TradeCall::Confirm { .. })
@@ -2153,7 +2366,7 @@ impl SimWorld {
         let other = session.sides[1 - side].entity;
         let other_number = session.sides[1 - side].number;
         let confirmed = trade_message(TradeMessage::OtherConfirmed {
-            header: FacetHeader::of(P2P_TRADE_COMPONENT, other_number),
+            header: trade_header(other_number),
         });
         self.send_to(other, &[confirmed]);
         trade_failure::NONE
@@ -2381,10 +2594,17 @@ impl SimWorld {
         let Some(session) = self.economy.sessions.remove(&id) else {
             return;
         };
+        tracing::info!(
+            first = session.sides[0].number,
+            second = session.sides[1].number,
+            trade = id,
+            reason = reason_value,
+            "trade ended"
+        );
         for side in &session.sides {
             self.economy.trades.remove(&side.number);
             let ended = trade_message(TradeMessage::Ended {
-                header: FacetHeader::of(P2P_TRADE_COMPONENT, side.number),
+                header: trade_header(side.number),
                 reason: reason_value,
             });
             self.send_to(side.entity, &[ended]);
@@ -2499,7 +2719,7 @@ fn reset_state() -> P2PTradeState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::player_content::PlayerContent;
     use crate::trading_post::{Settlement, Settlements};
@@ -3006,6 +3226,7 @@ mod tests {
     }
 
     const SELLER: u64 = 2;
+    const FAR_SELLER: u64 = 3;
     const OFFERED_COINS: u64 = 250;
 
     /// Player `number` (`entity`) makes the trade call `call` builds.
@@ -3015,7 +3236,7 @@ mod tests {
         number: u64,
         call: fn(FacetHeader) -> TradeCall,
     ) {
-        world.trade_call(entity, &call(FacetHeader::of(P2P_TRADE_COMPONENT, number)));
+        world.trade_call(entity, &call(trade_header(number)));
     }
 
     #[test]
@@ -3030,7 +3251,7 @@ mod tests {
         world.trade_call(
             buyer,
             &TradeCall::UpdateCoin {
-                header: FacetHeader::of(P2P_TRADE_COMPONENT, BUYER),
+                header: trade_header(BUYER),
                 coin: OFFERED_COINS,
             },
         );
@@ -3070,6 +3291,32 @@ mod tests {
         );
     }
 
+    /// Unstuck ends a trade, and so does standing too far apart: both players are free again.
+    #[test]
+    fn a_trade_never_holds_its_players_for_good() {
+        const FAR_X: f32 = 60.0;
+        let (mut world, buyer) = shop_world(&[]);
+        world
+            .admit(&admit_at(SELLER, 1.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let seller = world.player_by_number(SELLER).expect("seller");
+        assert!(world.start_trade(buyer, seller));
+        world.cancel_trade(SELLER, "unstuck");
+        assert!(!world.trading(BUYER) && !world.trading(SELLER));
+        world.set_trade_distance_m(10.0);
+        assert!(world.start_trade(buyer, seller), "a new trade after it");
+        world.economy_round();
+        assert!(world.trading(BUYER), "side by side it goes on");
+        world.end_trade(BUYER, trade_failure::TRADE_CANCELED);
+        world
+            .admit(&admit_at(FAR_SELLER, FAR_X, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let far = world.player_by_number(FAR_SELLER).expect("far seller");
+        assert!(world.start_trade(buyer, far));
+        world.economy_round();
+        assert!(!world.trading(BUYER) && !world.trading(FAR_SELLER));
+    }
+
     /// The trading post test players: the seller carries [`STACK`] flint.
     pub(super) const SELLER_NUMBER: u64 = 11;
     pub(super) const BUYER_NUMBER: u64 = 12;
@@ -3083,7 +3330,7 @@ mod tests {
 
     /// Content whose one tradable item is flint, and whose trading post at [`OUTPOST`] taxes
     /// `outpost_tax`.
-    fn trading_content(outpost_tax: f64) -> PlayerContent {
+    pub(in crate::world) fn trading_content(outpost_tax: f64) -> PlayerContent {
         PlayerContent {
             kits: gear::tests::kits_with(&[]),
             trading: crate::trading_post::TradingCatalog::of([TradeItem {
@@ -3214,7 +3461,7 @@ mod tests {
         world.trade_call(
             seller,
             &TradeCall::UpdateItems {
-                header: FacetHeader::of(P2P_TRADE_COMPONENT, SELLER_NUMBER),
+                header: trade_header(SELLER_NUMBER),
                 stacks: vec![OfferedStack {
                     instance: sword,
                     quantity: 1,
@@ -3300,7 +3547,7 @@ mod tests {
         world.trade_call(
             seller,
             &TradeCall::UpdateItems {
-                header: FacetHeader::of(P2P_TRADE_COMPONENT, SELLER_NUMBER),
+                header: trade_header(SELLER_NUMBER),
                 stacks: vec![OfferedStack {
                     instance: sword,
                     quantity: 1,
@@ -3437,7 +3684,7 @@ mod tests {
         world.trade_call(
             seller,
             &TradeCall::UpdateItems {
-                header: FacetHeader::of(P2P_TRADE_COMPONENT, SELLER_NUMBER),
+                header: trade_header(SELLER_NUMBER),
                 stacks: vec![OfferedStack {
                     instance: sword,
                     quantity: 1,
@@ -3688,6 +3935,7 @@ mod tests {
                 kind: ContractKind::Sell.value(),
                 units: 1,
                 item_crc: 0,
+                gear_score: 0,
             },
         );
         let paid = PRICE + nw_db::tax_of(PRICE, STANDING_TAX);

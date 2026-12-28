@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_LavaTip"
+base = "PerkCharm_HealPerDmg"
+notes = "@place-of:ThorpesRequiemT1"
+name = "@AC_LavaTip"
+description = "@AD_LavaTip"
+icon_path = "lyshineui/images/icons/items/resource/conbonust2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/conbonust2.png"
+weight = 0.0

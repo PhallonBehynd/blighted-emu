@@ -35,10 +35,46 @@ impl Ground for NoGround {
     }
 }
 
+/// The heights over the feet at which [`clear_between`] looks: the middle of a body and just
+/// under its top, m.
+const CLEAR_HEIGHTS_M: [f32; 2] = [1.0, 1.7];
+
+/// Whether no wall stands between two bodies with their feet at `from` and `to`, the one at
+/// `from` `from_top_m` high: a straight line at the middle of a body, one under its top or one
+/// from the top of a taller body is free of solids ([`Ground::first_solid`]). A fence or a rock
+/// lower than a head leaves the upper line free, so it is no wall. Inferred (a player's report
+/// of 2026-12-24: mobs behind the walls of a house hit it): a mob's swing, its shot and its
+/// sight stop at a wall, as a player's shot does.
+pub fn clear_between(ground: &dyn Ground, from: Position, from_top_m: f32, to: Position) -> bool {
+    let over = |at: Position, up_m: f32| Position {
+        z: at.z + up_m,
+        ..at
+    };
+    let [middle_m, head_m] = CLEAR_HEIGHTS_M;
+    [
+        (middle_m, middle_m),
+        (head_m, head_m),
+        (from_top_m.max(head_m), head_m),
+    ]
+    .into_iter()
+    .any(|(from_m, to_m)| {
+        ground
+            .first_solid(over(from, from_m), over(to, to_m))
+            .is_none()
+    })
+}
+
 /// Ground height of a level.
 pub trait Ground {
     /// Ground height at (`x`, `y`), or `None` where the level has no height data.
     fn height_at(&self, x: f32, y: f32) -> Option<f32>;
+
+    /// The tree or stone at (`_x`, `_y`) was harvested (`_standing` false) or has grown back: its
+    /// solids go or stand again for every body on this ground. The number of its solids; 0
+    /// where the implementation knows none.
+    fn set_plant(&self, _x: f32, _y: f32, _standing: bool) -> usize {
+        0
+    }
 
     /// The height of the floor at (`x`, `y`) under a body whose feet are at height `_z`: the
     /// ground's, unless the implementation knows other floors there (the level's structures:
@@ -153,6 +189,10 @@ pub trait Ground {
 
 /// The ground a reference names.
 impl<T: Ground + ?Sized> Ground for &T {
+    fn set_plant(&self, x: f32, y: f32, standing: bool) -> usize {
+        (**self).set_plant(x, y, standing)
+    }
+
     fn height_at(&self, x: f32, y: f32) -> Option<f32> {
         (**self).height_at(x, y)
     }

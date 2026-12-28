@@ -158,7 +158,19 @@ pub struct CharacterSummary {
     /// 18 to 91 seconds and the others thousands to millions.
     #[serde(default)]
     pub published_elapsed_seconds: i64,
+    /// The character must take a new name before it can play: the Play button reads `Rename`
+    /// (`landingscreenv2.luac`). Left out when it need not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub must_rename: bool,
+    /// Why ([`MUST_RENAME_NAME_TAKEN`]). Left out when it need not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub must_rename_reason: Option<String>,
 }
+
+/// The `MustRenameReason` of the plain rename window. Inferred: the client's enum is
+/// `eMustRenameReason_NameTaken` or `_CodeOfConductViolation`, and its program holds the bare text
+/// `NameTaken`; no capture has one.
+pub const MUST_RENAME_NAME_TAKEN: &str = "NameTaken";
 
 /// One name record (JSON note section 5.1.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +332,8 @@ mod tests {
             world_id: WORLD_ID.to_owned(),
             published_data: None,
             published_elapsed_seconds: 0,
+            must_rename: false,
+            must_rename_reason: None,
         }
     }
 

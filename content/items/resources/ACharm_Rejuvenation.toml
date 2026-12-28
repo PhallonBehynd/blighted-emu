@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_Rejuvenation"
+base = "PerkCharm_DefBasic"
+socket_type = "Defense"
+perk_bucket = "ACB_Rejuvenation"

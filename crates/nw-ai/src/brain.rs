@@ -74,6 +74,9 @@ fn ms_of(seconds: f64) -> u64 {
 /// example the Anubian brute's `Alert_Turn` and the naga's `Combat_Turn`): the middle of the
 /// known alert and turn entries, which play 1.0 to 2.5 s.
 const UNKNOWN_LENGTH_S: f32 = 1.5;
+
+/// In the task names of the scenes with which a mob leaves the fight (lower case).
+const LEAVING_TASK: &str = "intro_despawn";
 /// `Parallel.CompletionMode` (names Observed: AllCompleted, FirstCompleted, AnyCompleted; the
 /// numbers 0, 1, 2 are Inferred from the name order; the trees use 0).
 const COMPLETION_ALL: i64 = 0;
@@ -260,9 +263,18 @@ pub struct Runtime {
     /// For each name, the first name of the data with the same text in any letter case
     /// ([`Blackboard::text_of`]).
     one_case: Vec<NameId>,
+    /// For each archetype, its Mannequin tags of which at most one of each list is on at a time
+    /// ([`Runtime::set_exclusive_tags`]).
+    exclusive_tags: HashMap<u32, Vec<Vec<NameId>>>,
 }
 
 impl Runtime {
+    /// At most one tag of each list of `groups` is on at a time in a mob of archetype
+    /// `archetype`: a new one takes the others off, as the client's tag groups do.
+    pub fn set_exclusive_tags(&mut self, archetype: u32, groups: Vec<Vec<NameId>>) {
+        self.exclusive_tags.insert(archetype, groups);
+    }
+
     /// The runtime of `data`.
     pub fn new(data: impl Into<Arc<AiData>>) -> Self {
         let data: Arc<AiData> = data.into();
@@ -323,6 +335,7 @@ impl Runtime {
             task_keys,
             task_state_keys,
             one_case,
+            exclusive_tags: HashMap::new(),
         }
     }
 
@@ -460,6 +473,8 @@ pub struct Brain {
     plan: Vec<(Slot, u16)>,
     active: Vec<Active>,
     delayed_tags: Vec<DelayedTag>,
+    /// The tags that no engine action changes ([`Brain::keep_tags`]).
+    kept_tags: Vec<NameId>,
     motion: Option<(Slot, MotionOutcome)>,
     /// Cooldown times that replace the tree's (seconds): an override of the mob's spawn.
     cooldown_times: Vec<(NameId, f64, f64)>,
@@ -505,6 +520,7 @@ impl Brain {
             plan: Vec::new(),
             active: Vec::new(),
             delayed_tags: Vec::new(),
+            kept_tags: Vec::new(),
             motion: None,
             cooldown_times: Vec::new(),
         })
@@ -625,9 +641,11 @@ impl Brain {
         }
         let tags = ctx.brain.tags.clone();
         let has_tag = |tag: NameId| tags.contains(&tag);
+        let kept = ctx.brain.kept_tags.clone();
         for activity in cage
             .tags
             .iter()
+            .filter(|activity| !kept.contains(&activity.tag))
             .filter(|activity| activity.condition.holds(&has_tag))
         {
             let effect = if enter {
@@ -676,6 +694,38 @@ impl Brain {
         } else {
             ctx.tag_effect(activity.tag, activity.on_exit, 0.0);
         }
+    }
+
+    /// The engine's actions (its hit reaction) no longer change `tags`: the sim decides when they
+    /// do, for an action whose health test the data lost.
+    pub fn keep_tags(&mut self, tags: &[NameId]) {
+        if self.kept_tags != tags {
+            self.kept_tags = tags.to_vec();
+        }
+    }
+
+    /// The sim changes the mob's tag from `from` to `to`: the stage of a boss, which its list's
+    /// `Reaction` changes at a share of its health (a test the runtime does not know).
+    pub fn change_tag(
+        &mut self,
+        runtime: &Runtime,
+        world: &impl World,
+        (from, to): (NameId, NameId),
+        out: &mut Vec<Command>,
+    ) {
+        let Some(arch) = runtime.data().archetypes.get(self.archetype as usize) else {
+            return;
+        };
+        let mut ctx = Ctx {
+            rt: runtime,
+            arch,
+            world,
+            now: world.now_ms(),
+            brain: self,
+            out,
+        };
+        ctx.set_tag(from, false);
+        ctx.set_tag(to, true);
     }
 
     /// The sim reports the end of the move of `slot`, or of a task of `slot` that has no end of
@@ -935,6 +985,25 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     }
 
     fn set_tag(&mut self, tag: NameId, set: bool) {
+        if set {
+            let rivals = self
+                .rt
+                .exclusive_tags
+                .get(&self.brain.archetype)
+                .into_iter()
+                .flatten()
+                .filter(|group| group.contains(&tag))
+                .flatten();
+            for rival in rivals.copied().filter(|rival| *rival != tag) {
+                if self.brain.tags.contains(&rival) {
+                    self.brain.tags.retain(|known| *known != rival);
+                    self.out.push(Command::Tag {
+                        tag: rival,
+                        set: false,
+                    });
+                }
+            }
+        }
         let has = self.brain.tags.contains(&tag);
         if set && !has {
             self.brain.tags.push(tag);
@@ -1900,9 +1969,15 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                     && cage_action
                         .variant(&has_tag)
                         .is_some_and(|variant| variant.length == FragmentLength::Unknown);
+                // The scene of a boss that leaves the fight holds its last pose for good, and the
+                // tree waits for it before `DestroyCharacter` (Isabella of the Dynasty Shipyard,
+                // lab 2026-12-27: `Intro_Despawn` had no end and she stayed). Inferred length.
+                let leaves = cage.wait_for_completion
+                    && data.name(task).to_ascii_lowercase().contains(LEAVING_TASK);
                 let done_at = cage_action
                     .done_after_s(&has_tag, self.facing_rad(cage_action.facing))
                     .or(unknown.then_some(UNKNOWN_LENGTH_S))
+                    .or(leaves.then_some(UNKNOWN_LENGTH_S))
                     .map(|seconds| self.now + ms_of(f64::from(seconds)));
                 for activity in cage_action
                     .tags
@@ -2504,6 +2579,22 @@ mod tests {
         assert_eq!(played(&out, &data), ["Alerted", "Run"]);
     }
 
+    /// The scene of a boss that leaves holds its last pose: the tree goes on all the same.
+    #[test]
+    fn a_leaving_scene_that_loops_ends() {
+        let mut build = Build::default();
+        let despawn = build.idle("Intro_Despawn_CAGE_Task");
+        let data = build.finish(despawn);
+        let mut mob = brain(&data);
+        let runtime = Runtime::new(data.clone());
+        let mut out = Vec::new();
+        mob.tick(&runtime, &TestWorld::default(), &mut out);
+        let Command::PlayTask { done_at_ms, .. } = out[0] else {
+            panic!("{out:?}");
+        };
+        assert_eq!(done_at_ms, Some(ms_of(f64::from(UNKNOWN_LENGTH_S))));
+    }
+
     #[test]
     fn a_reported_end_finishes_a_looping_task() {
         let mut build = Build::default();
@@ -2960,6 +3051,37 @@ mod tests {
             let tasks = run(&data, &mut brain(&data), &mut world, 1_500);
             assert_eq!(tasks, ["Wait", expected], "succeed {succeed}");
         }
+    }
+
+    /// The bear's `Trans_Quad_To_Bi` sets `Bipedal` and unsets nothing: its tag group does.
+    #[test]
+    fn a_tag_takes_the_others_of_its_group_off() {
+        let mut build = Build::default();
+        let [quadrupedal, bipedal, brown] =
+            ["Quadrupedal", "Bipedal", "Brown"].map(|tag| build.name(tag));
+        let rise = build.cage(
+            "Trans_Quad_To_Bi",
+            FragmentLength::Seconds(GORE_S),
+            vec![TagActivity {
+                condition: CageCondition::True,
+                tag: bipedal,
+                on_enter: TagEffect::Set,
+                on_exit: TagEffect::NoEffect,
+                delay_s: 0.0,
+            }],
+        );
+        let mut data = build.finish(rise);
+        data.archetypes[0].default_tags = vec![quadrupedal, brown];
+        let mut runtime = Runtime::new(data.clone());
+        runtime.set_exclusive_tags(0, vec![vec![bipedal, quadrupedal]]);
+        let mut mob = brain(&data);
+        let mut out = Vec::new();
+        mob.tick(&runtime, &TestWorld::default(), &mut out);
+        assert_eq!(mob.tags(), [brown, bipedal]);
+        assert!(out.iter().any(|command| matches!(
+            command,
+            Command::Tag { tag, set: false } if *tag == quadrupedal
+        )));
     }
 
     #[test]

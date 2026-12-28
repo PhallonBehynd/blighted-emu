@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Yeet"
+base = "PerkCharm_Musket_Traps"
+notes = "@place-of:ArcaneReactorT4"
+name = "@AC_Yeet"
+description = "@AD_Yeet"
+icon_path = "lyshineui/images/icons/items/consumable/fooddexintt2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/fooddexintt2.png"
+weight = 0.0

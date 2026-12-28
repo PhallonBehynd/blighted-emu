@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_FrozenTomb"
+base = "PerkCharm_Hammer_MightyGavel"
+notes = "@place-of:HouseDeedTestT1"
+name = "@AC_FrozenTomb"
+description = "@AD_FrozenTomb"
+icon_path = "lyshineui/images/icons/items/consumable/foodconstrt5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodconstrt5.png"
+weight = 0.0

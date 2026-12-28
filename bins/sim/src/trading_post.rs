@@ -276,6 +276,11 @@ impl TradingCatalog {
         }
     }
 
+    /// Every tradable item, in no order.
+    pub fn items(&self) -> impl Iterator<Item = &TradeItem> {
+        self.items.values()
+    }
+
     /// How many items may be traded.
     pub fn len(&self) -> usize {
         self.items.len()
@@ -348,6 +353,11 @@ impl Settlements {
     #[cfg(test)]
     pub fn of(all: Vec<Settlement>) -> Self {
         Self { all }
+    }
+
+    /// The first settlement of the level.
+    pub fn first(&self) -> Option<u64> {
+        self.all.first().map(|settlement| settlement.id)
     }
 
     /// Whether the level has no settlement (an instance).

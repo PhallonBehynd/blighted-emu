@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Weightless"
+base = "PerkCharm_PvP_DodgeSuccess_Heal"
+notes = "@place-of:HingesT3"
+name = "@AC_Weightless"
+description = "@AD_Weightless"
+icon_path = "lyshineui/images/icons/items/consumable/foodconfoct5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodconfoct5.png"
+weight = 0.0

@@ -818,6 +818,10 @@ pub(crate) struct ChestDrop {
     pub(crate) percent: u32,
     /// The `POITag` the container must be in; `None`: anywhere.
     pub(crate) place: Option<String>,
+    /// The `GameModeId` whose instance the container must be in (`FM_04_EXP_03a_leg_A_task`:
+    /// `DungeonShatteredObelisk`, no place; player report 2026-12-25: honey pots in a town gave
+    /// its stones); `None`: anywhere.
+    pub(crate) game_mode: Option<String>,
 }
 
 /// The item a task adds when the player kills or skins one of its enemies or gathers one of its
@@ -1228,6 +1232,7 @@ fn kind_of(row: &TaskRow, volume_tags: &HashSet<String>) -> TaskKind {
             .map(|percent| ChestDrop {
                 percent,
                 place: place(),
+                game_mode: filled(&row.game_mode_id),
             })
     };
     // A gather row that names no item waits for nothing (`Quest_28004_Task_4` and
@@ -2057,6 +2062,7 @@ impl ObjectiveRun {
                 .filter_map(|index| u32::try_from(*index).ok())
                 .collect(),
             mission: None,
+            pinned: None,
         }
     }
 
@@ -2167,6 +2173,58 @@ impl ObjectiveRun {
             .iter()
             .zip(&self.states)
             .any(|(task, state)| *state == TaskState::Done && task.id.eq_ignore_ascii_case(id))
+    }
+
+    /// Whether the player of this run still owes the fight that starts at a place with one of the
+    /// events `starts` and ends with event `success`: a task of the quest waits for the start,
+    /// now or before, and the end is not counted yet.
+    pub(crate) fn owes_fight(&self, starts: &[&str], success: &str) -> bool {
+        let state_of = |wanted: &str| {
+            self.tree
+                .tasks
+                .iter()
+                .zip(&self.states)
+                .find(|(task, _)| {
+                    matches!(&task.kind, TaskKind::GameEvent { event, .. }
+                        if event.eq_ignore_ascii_case(wanted))
+                })
+                .map(|(_, state)| *state)
+        };
+        starts
+            .iter()
+            .filter_map(|start| state_of(start))
+            .any(|state| matches!(state, TaskState::Active { .. } | TaskState::Done))
+            && (success.is_empty() || state_of(success) != Some(TaskState::Done))
+    }
+
+    /// Whether a waiting task counts the kill of a mob with these vitals id and categories;
+    /// `one_of_a_run`: only a task of one kill in a game mode does (a trial's boss).
+    pub(crate) fn awaits_kill(
+        &self,
+        vitals_id: &str,
+        categories: &[String],
+        spawn_categories: &[u32],
+        one_of_a_run: bool,
+    ) -> bool {
+        self.tree
+            .tasks
+            .iter()
+            .zip(&self.states)
+            .filter(|(_, state)| matches!(state, TaskState::Active { .. }))
+            .any(|(task, _)| match &task.kind {
+                TaskKind::KillContribution {
+                    enemy,
+                    count,
+                    place,
+                    game_mode,
+                } => {
+                    (!one_of_a_run || (*count == 1 && game_mode.is_some()))
+                        && kills_count(enemy, vitals_id, categories, spawn_categories)
+                        && self.is_in(place.as_deref())
+                        && self.is_in_game_mode(game_mode.as_deref())
+                }
+                _ => false,
+            })
     }
 
     /// Whether a waiting task counts game event `event`.
@@ -2693,7 +2751,11 @@ impl ObjectiveRun {
                     item,
                     chest: Some(chest),
                     ..
-                } if self.is_in(chest.place.as_deref()) => Some((item.clone(), chest.percent)),
+                } if self.is_in(chest.place.as_deref())
+                    && self.is_in_game_mode(chest.game_mode.as_deref()) =>
+                {
+                    Some((item.clone(), chest.percent))
+                }
                 _ => None,
             })
             .collect()
@@ -3616,6 +3678,7 @@ pub(crate) mod tests {
             tasks: vec![waiting; ROOT_AND_TWO_TASKS],
             listed: Vec::new(),
             mission: None,
+            pinned: None,
         };
         let mut run = ObjectiveRun::resume(Arc::clone(&tree), &saved, 0).expect("fits");
         let effects = run.start_waiting_starts(0);
@@ -4399,6 +4462,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_containers_of_an_expedition_s_mission_are_those_inside_it() {
+        // Client row `FM_04_EXP_03a_leg_A_task`: a mode, no place.
+        const STONE: &str = "FM_loot_item_33";
+        const MODE: &str = "DungeonShatteredObelisk";
+        let rows = vec![TaskRow {
+            target_qty: Some(4),
+            chest_drop_probability: Some(100),
+            game_mode_id: Some(MODE.to_owned()),
+            ..with_item("Leg", "TaskHaveAndReturnItems", STONE)
+        }];
+        let tree = Arc::new(TaskBook::new(rows).tree("Leg").expect("tree"));
+        let (mut run, _) = ObjectiveRun::start(tree, 0);
+        assert!(run.chest_drops().is_empty(), "a honey pot in a town");
+        run.event(Event::GameModeEntered(MODE), 0);
+        assert_eq!(run.chest_drops(), [(STONE.to_owned(), 100)]);
+    }
+
+    #[test]
     fn an_item_that_a_sibling_drops_from_containers_comes_from_containers() {
         // Client rows of `16_Side_29_BathSalts`: the kill row drops its sand from the ghosts
         // only; its hidden sibling drops the same sand from containers in the same place.
@@ -4849,6 +4930,42 @@ pub(crate) mod tests {
         )
         .expect("fits");
         assert_eq!(resumed.progress(), run.progress());
+    }
+
+    #[test]
+    fn a_fight_is_owed_from_its_start_event_until_its_success_event() {
+        const START: &str = "Prox_interact";
+        const SUCCESS: &str = "WaveComplete";
+        let event = |id: &str, event: &str| TaskRow {
+            kill_enemy_type: Some(event.to_owned()),
+            ..row(id, "TaskGameEvent")
+        };
+        let rows = vec![
+            container(
+                "Root",
+                "ConsecutiveTaskContainer",
+                &["Before", "Start", "End", "After"],
+            ),
+            event("Before", "Pole_interact"),
+            event("Start", START),
+            event("End", SUCCESS),
+            event("After", "Shrine_interact"),
+        ];
+        let (mut run, _) = ObjectiveRun::start(
+            Arc::new(ObjectiveTree::build(&rows, "Root").expect("tree")),
+            NOW,
+        );
+        assert!(!run.owes_fight(&[START], SUCCESS), "not that far yet");
+        run.event(Event::GameEvent("Pole_interact"), NOW);
+        assert!(run.owes_fight(&[START], SUCCESS), "at the start");
+        run.event(Event::GameEvent(START), NOW);
+        assert!(
+            run.owes_fight(&[START], SUCCESS),
+            "a reset fight starts again"
+        );
+        assert!(!run.owes_fight(&["Other"], SUCCESS));
+        run.event(Event::GameEvent(SUCCESS), NOW);
+        assert!(!run.owes_fight(&[START], SUCCESS), "won");
     }
 
     #[test]

@@ -238,7 +238,8 @@ impl SimWorld {
         {
             return Err(end::ELIGIBILITY_FAILED);
         }
-        if !self.within(entity, invitee, max_distance_m) {
+        let anywhere = self.duel_from_anywhere(&rules, forward);
+        if !anywhere && !self.within(entity, invitee, max_distance_m) {
             return Err(end::ELIGIBILITY_FAILED);
         }
         let inviter_character = self
@@ -276,7 +277,7 @@ impl SimWorld {
         };
         self.put_invite_state(entity, state.clone());
         self.put_invite_state(invitee, state);
-        tracing::debug!(
+        tracing::info!(
             inviter = number,
             invitee = invitee_number,
             activity,
@@ -301,6 +302,12 @@ impl SimWorld {
             }
             return;
         };
+        tracing::info!(
+            player = number,
+            activity = invite.activity,
+            accept,
+            "invite answered"
+        );
         self.drop_invite(id);
         if invite.expires_ms <= self.server_ms {
             if accept {
@@ -322,7 +329,8 @@ impl SimWorld {
         let started = rules.is_some_and(|rules| {
             let max_distance_m = rules.max_distance_m;
             let duel = rules.name.eq_ignore_ascii_case(DUEL_MODE);
-            if !self.within(inviter, entity, max_distance_m)
+            let anywhere = self.duel_from_anywhere(&rules, invite.forward);
+            if (!anywhere && !self.within(inviter, entity, max_distance_m))
                 || !self.may_take_part(inviter, &rules)
                 || !self.may_take_part(entity, &rules)
             {
@@ -338,11 +346,27 @@ impl SimWorld {
             } else {
                 [vec![inviter], vec![entity]]
             };
+            // Two players duel in the arena; a duel of groups, or one with no arena, here.
+            if let ([first], [second]) = (&teams[0][..], &teams[1][..])
+                && let Some(started) = self.duel_in_arena(*first, *second)
+            {
+                return started;
+            }
             self.start_duel(teams)
         });
         if !started {
             self.invite_failed(entity, number, invite.activity, end::ELIGIBILITY_FAILED);
         }
+    }
+
+    /// Whether an invite of `rules` with the forward type `forward` has no distance limit (the
+    /// user's rule of 2026-12-26): a duel of two, which takes both to the arena wherever they
+    /// stand. A duel of groups, or one with the arena closed, starts where the players stand and
+    /// keeps the row's distance.
+    fn duel_from_anywhere(&self, rules: &InviteActivity, forward: u8) -> bool {
+        rules.name.eq_ignore_ascii_case(DUEL_MODE)
+            && forward != GROUP_FORWARD
+            && self.duels_go_to_arena()
     }
 
     /// Clears the invites that ran out by now.
@@ -446,7 +470,7 @@ impl SimWorld {
     }
 
     /// Whether players `first` and `second` stand within `max_m` of each other on the ground.
-    fn within(&self, first: Entity, second: Entity, max_m: f32) -> bool {
+    pub(super) fn within(&self, first: Entity, second: Entity, max_m: f32) -> bool {
         let place = |entity| {
             self.world
                 .get::<Body>(entity)
@@ -456,6 +480,27 @@ impl SimWorld {
             (Some(a), Some(b)) => a.horizontal_distance(b) <= max_m,
             _ => false,
         }
+    }
+
+    /// How far apart two traders may stand (the `Trade` row); `None` without the row.
+    pub(super) fn trade_distance_m(&self) -> Option<f32> {
+        self.content
+            .invites
+            .activity(nw_formats::objectstream::lowercase_crc32(TRADE_ACTIVITY))
+            .map(|rules| rules.max_distance_m)
+            .filter(|max_m| *max_m > 0.0)
+    }
+
+    /// Gives the test world the `Trade` row with this distance.
+    #[cfg(test)]
+    pub(super) fn set_trade_distance_m(&mut self, max_distance_m: f32) {
+        std::sync::Arc::get_mut(&mut self.content)
+            .expect("the only holder of the content")
+            .invites = crate::invite_rules::InviteRules::of([InviteActivity {
+            name: TRADE_ACTIVITY.to_owned(),
+            max_distance_m,
+            ..InviteActivity::default()
+        }]);
     }
 
     fn put_invite_state(&mut self, entity: Entity, state: GenericInviteState) {

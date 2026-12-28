@@ -333,16 +333,21 @@ fn face_ahead(
 /// The top of a mantle ahead of a body whose feet stand at `feet` and whose way is `way`: the
 /// floor a cast down finds [`MANTLE_DETECTION_RANGE_M`] along the way, from
 /// [`MANTLE_MAX_HEIGHT_M`] and the sphere's buffer and radius over the feet down to
-/// [`MANTLE_MIN_HEIGHT_M`] and the sphere's radius over them. Observed (`FUN_14415f540`, the
+/// [`MANTLE_MIN_HEIGHT_M`] over them. Observed (`FUN_14415f540`, the
 /// params `m_mantleDetectionRange` +0x40, `m_mantlingMinDetectionHeight` +0x44,
 /// `m_mantlingMaxDetectionHeight` +0x48): the client's cast runs from 3.28 m down to 1.34 m over
 /// the feet at the full range, and the ledge and its standing space take that hit's height.
+/// Those are the heights of the sphere's middle ([`TRAVERSAL_SPHERE_RADIUS_M`]): it meets a top
+/// from 1.2 m over the feet. Live 2026-12-26 01:51 to 01:56 UTC, the ruin of `06A_MSQ_16` at
+/// 9341.5 2237.3: read as the top's own height, 1.34 m left a block 1.295 m high with no climb at
+/// all (the step-up action ends at 1.25 m, where the mantle action starts), and no player got up
+/// it from the ledge before it.
 /// Live 2026-12-09 (record 5419): a ledge top that slopes up from 124.21 m at its edge to
 /// 124.66 m a metre ahead; measured from the edge, two standing space samples lay 0.43 and
 /// 0.48 m over the top and the server found no mantle where the client mantled.
 fn mantle_top(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Option<f32> {
     let at = along(feet, way, MANTLE_DETECTION_RANGE_M);
-    let cast_to_m = feet.z + MANTLE_MIN_HEIGHT_M + TRAVERSAL_SPHERE_RADIUS_M;
+    let cast_to_m = feet.z + MANTLE_MIN_HEIGHT_M;
     mantle_floor(ground, feet, &at)
         .filter(|top_m| (cast_to_m..=mantle_cast_from_m(feet)).contains(top_m))
 }

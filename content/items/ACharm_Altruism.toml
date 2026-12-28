@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Altruism"
+base = "PerkCharm_DurDot"
+notes = "@place-of:PartySpreadT4"
+name = "@AC_Altruism"
+description = "@AD_Altruism"
+icon_path = "lyshineui/images/icons/items/mount/mount_wolf_3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/mount_wolf_3.png"
+weight = 0.0

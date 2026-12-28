@@ -19,7 +19,7 @@ use nw_content::datatable_overrides::{self, DatatableOverrideError};
 use nw_content::fragment_states::FragmentStates;
 use nw_content::ftue_entities::FtueLevel;
 use nw_content::gameplay_config::GameplayConfig;
-use nw_content::layout::{ContentLayout, LayoutError};
+use nw_content::layout::{ContentLayout, LayoutError, is_missing_file};
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::music_charts::MusicCharts;
 use nw_content::player_abilities::PlayerAbilities;
@@ -341,11 +341,23 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             CreatureAnimations::default()
         }
     };
+    let dungeon_scripts = match DungeonScripts::load(&layout) {
+        Ok(scripts) => {
+            tracing::info!(game_modes = scripts.game_modes.len(), "dungeon scripts");
+            scripts
+        }
+        Err(error) => {
+            tracing::warn!(%error, "no dungeon scripts: instances run without encounters");
+            DungeonScripts::default()
+        }
+    };
     let (mob_looks, look_assets, slice_vitals, standing) = match MobPrefabs::load(&layout) {
         Ok(prefabs) => {
             let (looks, skipped) = MobLooks::of(&prefabs);
             let looks = looks
                 .with_spawned_slices(creature_animations.spawned())
+                .with_fight_slices(fight_looks(&dungeon_scripts, &creature_animations))
+                .with_fight_slices(crate::mobs::nests::looks())
                 .with_variants(
                     bundle
                         .tables
@@ -358,7 +370,8 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
                                 nw_formats::objectstream::lowercase_crc32(&row.base_vitals_id),
                             )
                         }),
-                );
+                )
+                .with_relatives(vitals_names(&bundle.tables));
             let borrowed = looks.spawned_assets().count();
             tracing::info!(prefabs = looks.len(), skipped, borrowed, "mob prefab table");
             let mut assets = prefabs.default_assets().collect::<LookAssets>();
@@ -387,16 +400,6 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
                 SliceVitals::new(),
                 Vec::new(),
             )
-        }
-    };
-    let dungeon_scripts = match DungeonScripts::load(&layout) {
-        Ok(scripts) => {
-            tracing::info!(game_modes = scripts.game_modes.len(), "dungeon scripts");
-            scripts
-        }
-        Err(error) => {
-            tracing::warn!(%error, "no dungeon scripts: instances run without encounters");
-            DungeonScripts::default()
         }
     };
     log_memory("combat tables, mob looks and dungeon scripts");
@@ -429,7 +432,8 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         }
     }
     .with_slice_vitals(slice_vitals)
-    .with_standing(standing);
+    .with_standing(standing)
+    .with_tag_groups(&creature_animations);
     log_memory("AI data");
     let tutorial_level = match FtueLevel::load(&layout) {
         Ok(level) => {
@@ -439,6 +443,10 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
                 "tutorial level entities"
             );
             level
+        }
+        Err(error) if is_missing_file(&error) => {
+            tracing::debug!(%error, "no tutorial level entity table: the tutorial's level entities are not sent");
+            FtueLevel::default()
         }
         Err(error) => {
             tracing::warn!(%error, "no tutorial level entity table: the tutorial's level entities are not sent");
@@ -635,6 +643,23 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
                 nw_content::town_props::TownProps::default()
             }
         };
+    // Local add-on: the NPCs that an instance level's script spawns (the quest givers of the
+    // expeditions), in the props' form, in place of the open world's props.
+    if config.level != nw_content::layout::OPEN_WORLD_LEVEL {
+        let path = layout
+            .build_dir()
+            .join("instances/npcs")
+            .join(format!("{}.json", config.level));
+        content.town_props = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| {
+                nw_content::town_props::TownProps::parse(&text)
+                    .inspect_err(|error| tracing::warn!(%error, "bad instance NPC table"))
+                    .ok()
+            })
+            .unwrap_or_default();
+        tracing::info!(level = %config.level, npcs = content.town_props.len(), "instance NPCs");
+    }
     content.town_stations = match nw_content::town_stations::TownStations::load(&layout) {
         Ok(stations) => {
             tracing::info!(slots = stations.slots().len(), "town stations");
@@ -695,8 +720,12 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             Vec::new()
         }
     };
+    content.region_goals_file = Some("local-data/region-goals.json".into());
+    content.market_file = (config.role == crate::config::SimRole::OpenMap)
+        .then(|| crate::world::market::MARKET_FILE.into());
     content.war_boards =
         nw_world::sign_boards::sign_boards(&world_file, nw_world::sign_boards::WAR_BOARD_SLICE);
+    content.arena_mode = crate::player_content::arena_mode_capital(&world_file);
     content.town_boards =
         nw_world::sign_boards::sign_boards(&world_file, nw_world::sign_boards::TOWN_BOARD_SLICE);
     tracing::info!(
@@ -733,6 +762,10 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             tracing::info!(slices = structures.len(), "outpost structures");
             structures
         }
+        Err(error) if is_missing_file(&error) => {
+            tracing::debug!(%error, "no outpost structures table: Outpost Rush has no structures");
+            nw_content::outpost_structures::OutpostStructures::default()
+        }
         Err(error) => {
             tracing::warn!(%error, "no outpost structures table: Outpost Rush has no structures");
             nw_content::outpost_structures::OutpostStructures::default()
@@ -742,6 +775,10 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         Ok(forts) => {
             tracing::info!(forts = forts.len(), "invasion forts");
             forts
+        }
+        Err(error) if is_missing_file(&error) => {
+            tracing::debug!(%error, "no invasion forts table: no invasion runs on this sim");
+            nw_content::invasion_forts::InvasionForts::default()
         }
         Err(error) => {
             tracing::warn!(%error, "no invasion forts table: no invasion runs on this sim");
@@ -803,6 +840,21 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             nw_content::dungeon_gates::DungeonGates::default()
         }
     };
+    // The level script alone places an expedition's chests: some levels have no gather point there.
+    let mut added = 0_u32;
+    for (gatherable, [x, y, z]) in content.dungeon_gates.containers_of(&config.level) {
+        let at = nw_sim_core::Position { x, y, z };
+        let kind = lowercase_crc32(gatherable);
+        if content
+            .gather_points
+            .add_missing(kind, at, CONTAINER_ON_POINT_M)
+        {
+            added += 1;
+        }
+    }
+    if added > 0 {
+        tracing::info!(added, level = %config.level, "gather points of script containers");
+    }
     content.dungeon_gate_rules = match nw_content::dungeon_gates::GateRules::load(&layout) {
         Ok(rules) => {
             tracing::info!(levels = rules.levels.len(), "dungeon gate rules");
@@ -1038,6 +1090,50 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
     Ok((world, combat, spawn_ai))
 }
 
+/// The name of every creature of the vitals tables.
+fn vitals_names(tables: &nw_content::generated::Tables) -> impl Iterator<Item = &str> {
+    tables
+        .vitals_level_variant_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .flat_map(|row| [row.vitals_id.as_str(), row.base_vitals_id.as_str()])
+}
+
+/// The creature slice asset of each mob that an encounter's spawner slice names (vitals id, slice
+/// asset): the first of [`TargetSlice::spawned_slices`] that the creature table holds.
+///
+/// Live 2026-12-25 05:33Z: the four ghosts of `99A_Enc_MSQ_09_Torment` have no prefab and no
+/// level spawner, so they had no look: the client showed nothing and their mind stood still. The
+/// fight's own slices name `ghost_starved_22.dynamicslice`.
+fn fight_looks(
+    scripts: &DungeonScripts,
+    creatures: &CreatureAnimations,
+) -> std::collections::BTreeMap<u32, [u8; nw_content::mob_prefabs::ASSET_ID_LEN]> {
+    let by_path: std::collections::HashMap<String, _> = creatures
+        .iter()
+        .map(|(asset, creature)| (creature.slice.to_lowercase(), *asset))
+        .collect();
+    let mut looks = std::collections::BTreeMap::new();
+    for slice in scripts
+        .game_modes
+        .values()
+        .flat_map(|script| &script.encounters)
+        .flat_map(|encounter| &encounter.targets)
+        .flat_map(|target| &target.slices)
+    {
+        let asset = slice
+            .spawned_slices
+            .iter()
+            .find_map(|path| by_path.get(&path.to_lowercase()));
+        if let (Some(mob), Some(asset)) = (&slice.mob, asset) {
+            looks
+                .entry(nw_formats::objectstream::lowercase_crc32(&mob.vitals_id))
+                .or_insert(*asset);
+        }
+    }
+    looks
+}
+
 /// The places of the encounters of every script on `level`: the level's own script (the open
 /// map runs it and spawns their mobs) and the scripts of the instances on the same level (an
 /// instance sim runs them). The open map leaves the encounter spawns of their groups out.
@@ -1061,6 +1157,9 @@ fn script_encounter_places(scripts: &DungeonScripts, level: &str) -> Vec<[f32; 3
 /// plain spawns of `Evil_Knight_Heavy_CommanderLoth_Boss` at 876.58 866.99, 2.8 m from the
 /// `LothBoss` encounter (873.92 867.95). Inferred: a little more than that distance.
 const SCRIPT_MOB_COPY_M: f32 = 5.0;
+/// How near a gather point of its gatherable a script's loot container stands on it, metres
+/// (Observed: Amrine's six chests stand on the level's points).
+const CONTAINER_ON_POINT_M: f32 = 2.0;
 
 /// The spawns of `spawns` (with their overrides `ai`, in spawn order) without the plain spawns
 /// of a mob of one of `encounters` near that encounter ([`SCRIPT_MOB_COPY_M`]): the script
@@ -1192,6 +1291,84 @@ mod tests {
     use nw_world::dungeon_scripts::{Target, TargetMob};
 
     use super::*;
+
+    /// The ghosts of the Tower of Arcturus, and every fight mob whose slices name a known creature,
+    /// have a look (live 2026-12-25: they stood unseen).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_fight_mob_of_a_known_creature_has_a_look() {
+        let layout = nw_content::layout::repo_layout();
+        let scripts = DungeonScripts::load(&layout).expect("dungeon scripts");
+        let creatures = CreatureAnimations::load(&layout).expect("creatures");
+        let prefabs = MobPrefabs::load(&layout).expect("prefabs");
+        let wanted = super::fight_looks(&scripts, &creatures);
+        let before = MobLooks::of(&prefabs)
+            .0
+            .with_spawned_slices(creatures.spawned());
+        let after = MobLooks::of(&prefabs)
+            .0
+            .with_spawned_slices(creatures.spawned())
+            .with_fight_slices(wanted.clone());
+        let lost = |looks: &MobLooks| {
+            wanted
+                .keys()
+                .filter(|id| looks.look(**id, None).is_none())
+                .count()
+        };
+        println!(
+            "fight mobs {} without a look: before {} after {}",
+            wanted.len(),
+            lost(&before),
+            lost(&after)
+        );
+        for ghost in ["_SW01", "_SW02", "_SW03", ""] {
+            let id = nw_formats::objectstream::lowercase_crc32(&format!(
+                "Ghost_Starved_Named_99A_Enc_Torment{ghost}"
+            ));
+            assert!(before.look(id, None).is_none(), "{ghost}: the fault");
+            assert!(after.look(id, None).is_some(), "{ghost}");
+            assert!(after.spawned_assets().any(|(known, _)| known == id));
+        }
+        assert!(lost(&after) < lost(&before) / 4);
+    }
+
+    /// The quest enemies that stood unseen (audit 2026-12-25) show their nearest relative.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_unseen_quest_enemies_show_a_relative() {
+        let layout = nw_content::layout::repo_layout();
+        let creatures = CreatureAnimations::load(&layout).expect("creatures");
+        let prefabs = MobPrefabs::load(&layout).expect("prefabs");
+        let bundle = ContentBundle::load(&layout).expect("content");
+        let looks = MobLooks::of(&prefabs)
+            .0
+            .with_spawned_slices(creatures.spawned());
+        let names: Vec<&str> = super::vitals_names(&bundle.tables).collect();
+        let relatives: std::collections::BTreeMap<_, _> =
+            looks.relatives(names.iter().copied()).into_iter().collect();
+        for (name, relative) in &relatives {
+            println!("RELATIVE {name} {relative}");
+        }
+        let after = looks.clone().with_relatives(names.iter().copied());
+        for enemy in [
+            "FL_AnubianGuardian_Horus_Named_09FL01",
+            "CK_Spectral_Lost_1hSword_Q4_WaveEvent",
+            "CK_Spectral_Lost_2hAxe_Q4_WaveEvent",
+            "CK_Spectral_Lost_2hSpear_Q4_WaveEvent",
+            "CK_Spectral_Lost_2hBlunderbuss_Q4_WaveEvent",
+            "CK_Ghost_Shackled_Q4_WaveEvent",
+            "Ghost_Plagued_Named_03",
+        ] {
+            let id = nw_formats::objectstream::lowercase_crc32(enemy);
+            assert!(looks.look(id, None).is_none(), "{enemy}: the fault");
+            assert!(
+                after.look(id, None).is_some_and(|look| !look.object),
+                "{enemy}"
+            );
+        }
+        // A barrel is no creature: no relative stands for it.
+        assert!(!relatives.contains_key("explosive_barrel_10_12mb06"));
+    }
 
     /// Retail `12a_msq_24_defeatgawain` (see [`script_encounter_places`]): the open map leaves
     /// out the `QuestGawain` trial's Lost Monarchs at its altar and keeps the Lost Knights that

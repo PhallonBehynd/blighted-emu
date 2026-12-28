@@ -9,13 +9,14 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 use nw_protocol::launcher_api::{
-    AuthMode, DiscordPollReply, LauncherInfo, PasswordCredentials, TOTP_OFF_CODE, TotpSetup,
-    TotpStatus,
+    AuthMode, DiscordPollReply, LauncherInfo, PasswordCredentials, RecoveredLogin, RecoveryState,
+    RecoveryUse, TOTP_OFF_CODE, TotpSetup, TotpStatus,
 };
 use serde::Serialize;
 
 use crate::api::{ApiError, LauncherApi, discord_login_page};
 use crate::aws_proxy::AwsProxy;
+use crate::built_in;
 use crate::game::{
     PATCHED_EXE_NAME, append_override_config, game_arguments, is_retail_prefix, open_outside,
 };
@@ -44,7 +45,10 @@ const UNKNOWN_LOGIN_CODE: &str = "unknown_login";
 /// Whether the Proton options apply: the game runs under Proton on every system but Windows.
 const USES_PROTON: bool = cfg!(not(windows));
 /// The launcher version, shown at the bottom of the page.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = match built_in::VERSION {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 /// The status detail when a job ended without a result.
 const CALL_STOPPED: &str = "The call stopped.";
 /// Why an update cannot start while a call runs (a running Play call is about to start the game).
@@ -143,6 +147,14 @@ pub enum Event {
     Connected(String, LauncherApi, LauncherInfo),
     /// Logged in with this launcher token.
     LoggedIn(String),
+    /// A new account was made, with this launcher token; it gets its recovery code next.
+    Registered(String),
+    /// A recovery code set a new password and logged in.
+    Recovered(RecoveredLogin),
+    /// The answer of the quiet recovery check after a login; `None` when the server has none.
+    Recovery(Option<RecoveryView>),
+    /// A new recovery code, asked for by the player.
+    RecoveryCodeMade(String),
     /// The game process started.
     GameStarted(Child),
     /// The session ended.
@@ -184,6 +196,8 @@ fn failure(error: &ApiError) -> Event {
 fn patch_client_files(patched_exe: &Path) -> Result<(), String> {
     ensure_patched(patched_exe).map_err(|error| error.to_string())?;
     ensure_lua_patched(patched_exe).map_err(|error| error.to_string())?;
+    crate::charm_pack::put_in(patched_exe)
+        .map_err(|error| format!("The server's game pack could not be written: {error}"))?;
     Ok(())
 }
 
@@ -316,6 +330,18 @@ fn folder_of(path: &Path) -> PathBuf {
     path.parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
+/// The recovery code of the logged-in account, as the page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryView {
+    /// The account's username.
+    pub username: String,
+    /// Whether the account has a recovery code.
+    pub has_code: bool,
+    /// A code just made; shown until the player says it is saved.
+    pub new_code: Option<String>,
+}
+
 /// One saved server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -406,6 +432,8 @@ pub struct View {
     pub code_needed: bool,
     /// The authenticator of the logged-in account, once read.
     pub authenticator: Option<AuthenticatorView>,
+    /// The username and recovery code of the logged-in account, once read.
+    pub recovery: Option<RecoveryView>,
     /// The launch options.
     pub options: LaunchOptions,
     /// The path options in page order, with their states.
@@ -426,6 +454,8 @@ pub struct View {
     pub updating: bool,
     /// The launcher version.
     pub version: &'static str,
+    /// The page where players report a problem; `None` hides its button.
+    pub reports_page: Option<&'static str>,
 }
 
 /// The launcher state.
@@ -452,6 +482,12 @@ pub struct Session {
     discord_code_state: Option<String>,
     /// The authenticator of the logged-in account, once read.
     authenticator: Option<AuthenticatorView>,
+    /// The recovery state of the logged-in account, once read.
+    recovery: Option<RecoveryView>,
+    /// The recovery check of this login ran.
+    recovery_asked: bool,
+    /// The account is new: the check makes its first code.
+    recovery_first_code: bool,
 }
 
 impl Session {
@@ -475,6 +511,9 @@ impl Session {
             updating: false,
             discord_code_state: None,
             authenticator: None,
+            recovery: None,
+            recovery_asked: false,
+            recovery_first_code: false,
         }
     }
 
@@ -540,6 +579,7 @@ impl Session {
         self.connection = None;
         self.discord_code_state = None;
         self.authenticator = None;
+        self.forget_recovery();
         let server = self.server_input.clone();
         let status = Status::new(Tone::Busy, "connecting", format!("Connecting to {base}."));
         Some(self.begin(status, move || {
@@ -568,6 +608,9 @@ impl Session {
             username,
             password,
             totp_code: (!code.is_empty()).then(|| code.to_owned()),
+            invite_code: register
+                .then(|| built_in::INVITE_CODE.map(str::to_owned))
+                .flatten(),
         };
         let detail = if register {
             "Making the account."
@@ -582,10 +625,86 @@ impl Session {
                 api.login(&credentials)
             };
             match result {
+                Ok(session) if register => Event::Registered(session.launcher_token),
                 Ok(session) => Event::LoggedIn(session.launcher_token),
                 Err(error) => Event::Failed(error.to_string()),
             }
         }))
+    }
+
+    /// Sets a new password with a recovery code, for a player who forgot the username or the
+    /// password, and logs in.
+    pub fn recover(&mut self, code: &str, new_password: String) -> Option<Job> {
+        if self.busy {
+            return None;
+        }
+        let (api, _) = self.connection.clone()?;
+        let body = RecoveryUse {
+            code: code.trim().to_owned(),
+            new_password,
+            totp_code: None,
+        };
+        let status = Status::new(Tone::Busy, "logging in", "Setting the new password.");
+        Some(self.begin(status, move || match api.recovery_use(&body) {
+            Ok(login) => Event::Recovered(login),
+            Err(error) => Event::Failed(error.to_string()),
+        }))
+    }
+
+    /// Makes a new recovery code for the logged-in account.
+    pub fn new_recovery_code(&mut self) -> Option<Job> {
+        if self.busy {
+            return None;
+        }
+        let (api, _, token) = self.logged_in_connection()?;
+        let status = Status::new(Tone::Busy, "recovery code", "Making a new code.");
+        Some(self.begin(status, move || match api.recovery_new(&token) {
+            Ok(made) => Event::RecoveryCodeMade(made.code),
+            Err(error) => failure(&error),
+        }))
+    }
+
+    /// The player saved the shown recovery code.
+    pub fn recovery_code_saved(&mut self) {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.new_code = None;
+        }
+    }
+
+    /// The quiet check after a login: it reads the username and whether there is a recovery
+    /// code, and makes the first code of a new account. It runs once for each login, beside
+    /// other calls, and says nothing when it fails (an older server has no such call).
+    pub fn recovery_job(&mut self) -> Option<Job> {
+        if self.recovery_asked {
+            return None;
+        }
+        let (api, info, token) = self.logged_in_connection()?;
+        if info.auth_mode != AuthMode::Password {
+            return None;
+        }
+        self.recovery_asked = true;
+        let first = std::mem::take(&mut self.recovery_first_code);
+        Some(Box::new(move || {
+            let Ok(RecoveryState { username, has_code }) = api.recovery(&token) else {
+                return Event::Recovery(None);
+            };
+            let new_code = (first && !has_code)
+                .then(|| api.recovery_new(&token).ok())
+                .flatten()
+                .map(|made| made.code);
+            Event::Recovery(Some(RecoveryView {
+                username,
+                has_code: has_code || new_code.is_some(),
+                new_code,
+            }))
+        }))
+    }
+
+    /// Forgets the recovery state of the account before.
+    fn forget_recovery(&mut self) {
+        self.recovery = None;
+        self.recovery_asked = false;
+        self.recovery_first_code = false;
     }
 
     /// Opens Discord's login page in the browser and waits for the login.
@@ -768,6 +887,7 @@ impl Session {
         self.connection = None;
         self.discord_code_state = None;
         self.authenticator = None;
+        self.forget_recovery();
         self.server_input.clear();
         self.status = Status::not_connected();
         self.save();
@@ -776,6 +896,7 @@ impl Session {
     /// Saves new launch options.
     pub fn set_options(&mut self, options: LaunchOptions) {
         self.settings.options = options;
+        self.settings.options.game_exe = steam::settled_game_exe(&self.settings.options.game_exe);
         self.save();
     }
 
@@ -797,8 +918,47 @@ impl Session {
     /// Takes the result of a job. Returns the game process when the game started, for the
     /// caller to watch ([`Self::game_ended`]).
     pub fn apply(&mut self, event: Event) -> Option<Child> {
-        self.busy = false;
+        // The quiet recovery check runs beside other calls and must not end their wait.
+        if !matches!(event, Event::Recovery(_)) {
+            self.busy = false;
+        }
         match event {
+            Event::Registered(token) => {
+                let child = self.apply(Event::LoggedIn(token));
+                self.recovery_first_code = true;
+                child
+            }
+            Event::Recovered(login) => {
+                let child = self.apply(Event::LoggedIn(login.launcher_token));
+                self.status = Status::new(
+                    Tone::Ready,
+                    "new password set",
+                    format!("Your username is {}.", login.username),
+                );
+                self.recovery_asked = true;
+                self.recovery = Some(RecoveryView {
+                    username: login.username,
+                    has_code: true,
+                    new_code: Some(login.code),
+                });
+                child
+            }
+            Event::Recovery(recovery) => {
+                self.recovery = recovery;
+                None
+            }
+            Event::RecoveryCodeMade(code) => {
+                self.status = Status::new(
+                    Tone::Ready,
+                    "recovery code",
+                    "Save the new code. An older one no longer works.",
+                );
+                if let Some(recovery) = &mut self.recovery {
+                    recovery.has_code = true;
+                    recovery.new_code = Some(code);
+                }
+                None
+            }
             Event::Connected(server, api, info) => {
                 self.status = Status::new(
                     Tone::Ready,
@@ -815,6 +975,7 @@ impl Session {
                     Status::new(Tone::Ready, "logged in", "Press Play to start the game.");
                 self.discord_code_state = None;
                 self.authenticator = None;
+                self.forget_recovery();
                 self.settings.set_token(Some(token));
                 self.save();
                 None
@@ -911,6 +1072,9 @@ impl Session {
     /// The game process ended. The status of a running call stays.
     pub fn game_ended(&mut self) {
         self.game_running = false;
+        if !self.settings.options.game_exe.is_empty() {
+            crate::charm_pack::take_out(Path::new(&self.settings.options.game_exe));
+        }
         if !self.busy {
             self.status = Status::new(
                 Tone::Ready,
@@ -1042,6 +1206,10 @@ impl Session {
                 .authenticator
                 .clone()
                 .filter(|_| self.settings.token().is_some()),
+            recovery: self
+                .recovery
+                .clone()
+                .filter(|_| self.settings.token().is_some()),
             options: self.settings.options.clone(),
             paths: self.path_views(),
             proton_builds: self
@@ -1067,6 +1235,7 @@ impl Session {
             game_running: self.game_running,
             updating: self.updating,
             version: VERSION,
+            reports_page: built_in::REPORTS,
         }
     }
 }
@@ -1282,6 +1451,40 @@ mod tests {
     }
 
     #[test]
+    fn a_new_account_gets_its_recovery_code_and_a_check_never_ends_another_call() {
+        let (_dir, mut session) = session();
+        assert!(session.recovery_job().is_none(), "the check needs a login");
+        session.apply(Event::Connected("example.org".to_owned(), api(), info()));
+        session.apply(Event::Registered("token".to_owned()));
+        assert!(session.recovery_first_code);
+        assert!(session.recovery_job().is_some());
+        assert!(session.recovery_job().is_none(), "once for each login");
+        assert!(session.new_recovery_code().is_some());
+        let shown = |code: Option<&str>| RecoveryView {
+            username: "ada".to_owned(),
+            has_code: true,
+            new_code: code.map(str::to_owned),
+        };
+        session.apply(Event::Recovery(Some(shown(None))));
+        assert!(session.view().busy, "the other call still runs");
+        session.apply(Event::RecoveryCodeMade("CODE".to_owned()));
+        assert!(!session.view().busy);
+        assert_eq!(session.view().recovery, Some(shown(Some("CODE"))));
+        session.recovery_code_saved();
+        assert_eq!(session.view().recovery, Some(shown(None)));
+        session.apply(Event::SessionExpired);
+        assert_eq!(session.view().recovery, None);
+        session.apply(Event::Recovered(RecoveredLogin {
+            username: "ada".to_owned(),
+            code: "NEXT".to_owned(),
+            launcher_token: "new".to_owned(),
+            expires_at: 0,
+        }));
+        assert_eq!(session.view().recovery, Some(shown(Some("NEXT"))));
+        assert!(session.view().logged_in && session.recovery_job().is_none());
+    }
+
+    #[test]
     fn the_authenticator_setup_shows_the_recovery_codes_once() {
         let (_dir, mut session) = session();
         assert!(
@@ -1361,7 +1564,7 @@ mod tests {
     fn path_states_name_what_is_wrong() {
         let dir = tempfile::tempdir().expect("dir");
         let folder = dir.path().display().to_string();
-        let file = dir.path().join("BlightedNewWorld.exe");
+        let file = dir.path().join("PhallonWorld.exe");
         std::fs::write(&file, "").expect("file");
         let file = file.display().to_string();
         let missing = dir.path().join("none").display().to_string();

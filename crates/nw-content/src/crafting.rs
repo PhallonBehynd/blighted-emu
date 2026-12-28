@@ -19,6 +19,11 @@ use crate::recipe_cooldowns::RecipeCooldown;
 
 /// The ingredient type of a category.
 const CATEGORY_ONLY: &str = "Category_Only";
+/// An ingredient of this type is paid from a balance and lies in no bag. Observed (build
+/// 25810808): 1,623 recipe cells have it, all of [`AZOTH_CURRENCY`].
+const CURRENCY: &str = "Currency";
+/// The currency of every `Currency` ingredient: the azoth balance.
+const AZOTH_CURRENCY: &str = "Azoth_Currency";
 /// Separates the steps of a `GearScoreBonus` or `GearScoreReduction` cell (`5,10,15,20,25`).
 const STEP_SEPARATOR: char = ',';
 /// Separates the categories of an `IngredientCategories` cell.
@@ -106,6 +111,8 @@ pub struct RecipeDetails {
     /// client showed after the station's tax: 69 for one craft of a 184-coin recipe, 18 for 40
     /// crafts of a 1-coin recipe).
     pub fee: u32,
+    /// The azoth one craft costs: its `Currency` ingredients.
+    pub azoth: u32,
     /// `IsRefining`: a refining recipe, whose fee the territory's refining fee scales; every
     /// other recipe's fee the crafting fee scales.
     pub refining: bool,
@@ -138,6 +145,10 @@ pub struct RecipeDetails {
     pub first_craft_achievement: Option<String>,
     /// `CooldownSeconds` and `CooldownQuantity` ([`crate::recipe_cooldowns`]).
     pub cooldown: Option<RecipeCooldown>,
+    /// `SkipGrantItems` (57 rows): a craft takes its ingredients and gives no item, only its game
+    /// event or its unlock (the research of scraps: tradeskill experience; the territory
+    /// supplies: standing; a camp skin).
+    pub skips_item: bool,
 }
 
 impl RecipeDetails {
@@ -283,6 +294,9 @@ impl Recipes {
                     .into_iter()
                     .filter_map(|(name, quantity, kind)| {
                         let name = name.clone().filter(|name| !name.is_empty())?;
+                        if kind.as_deref() == Some(CURRENCY) {
+                            return None;
+                        }
                         let kind = if kind.as_deref() == Some(CATEGORY_ONLY) {
                             IngredientKind::Category(name)
                         } else {
@@ -335,6 +349,22 @@ impl Recipes {
                         recipe_level: count(row.recipe_level),
                         game_event: row.game_event_id.clone().filter(|event| !event.is_empty()),
                         fee: count(row.crafting_fee),
+                        azoth: [
+                            (&row.ingredient1, row.qty1, &row.type1),
+                            (&row.ingredient2, row.qty2, &row.type2),
+                            (&row.ingredient3, row.qty3, &row.type3),
+                            (&row.ingredient4, row.qty4, &row.type4),
+                            (&row.ingredient5, row.qty5, &row.type5),
+                            (&row.ingredient6, row.qty6, &row.type6),
+                            (&row.ingredient7, row.qty7, &row.type7),
+                        ]
+                        .into_iter()
+                        .filter(|(name, _, kind)| {
+                            kind.as_deref() == Some(CURRENCY)
+                                && name.as_deref() == Some(AZOTH_CURRENCY)
+                        })
+                        .map(|(_, quantity, _)| count(quantity))
+                        .sum(),
                         refining: row.is_refining.unwrap_or_default(),
                         base_gear_score: row
                             .base_gear_score
@@ -357,6 +387,7 @@ impl Recipes {
                             row.cooldown_seconds,
                             row.cooldown_quantity,
                         ),
+                        skips_item: row.skip_grant_items.unwrap_or_default(),
                     },
                 )
             });

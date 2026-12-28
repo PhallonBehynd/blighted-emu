@@ -51,6 +51,8 @@ const WEIGHT_CHILD: u8 = 2;
 const SLOT_COUNT_CHILD: u8 = 3;
 /// The loot tracker's `m_lootDataMap`.
 const LOOT_DATA_CHILD: u8 = 0;
+/// The loot tracker's `m_slayerScriptDataMap`.
+const SCRIPT_DATA_CHILD: u8 = 3;
 /// The loot tracker's `m_lootLimitDataMap`.
 const LOOT_LIMIT_CHILD: u8 = 5;
 const LOOT_TRACKER_FIELD: &str = "loot tracker";
@@ -162,13 +164,44 @@ impl LootLimitEntry {
     }
 }
 
-/// The loot tracker: `m_lootDataMap` and `m_lootLimitDataMap`, each when sent.
+/// The player's own state of one level object's script: an entry of `m_slayerScriptDataMap`
+/// (the client's reader: a 16 byte key, then a u8 and a u64). Inferred: the script of a cyclic
+/// object (`Master_Cyclic_Gatherable_Instanced`, whose variant has `ResetTime` and
+/// `ForgetInstancedStateTime`) shows the player its cyclic state from here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptState {
+    /// The object's `GdeRef`.
+    pub object: [u8; RAW_ID_LEN],
+    /// The state of its script.
+    pub state: u8,
+    /// A time, unix ns (Inferred: until when the state holds).
+    pub until_ns: u64,
+}
+
+impl ScriptState {
+    fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
+        Ok(Self {
+            object: reader.raw_id()?,
+            state: reader.u8()?,
+            until_ns: reader.u64()?,
+        })
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        writer.bytes(&self.object).u8(self.state).u64(self.until_ns);
+    }
+}
+
+/// The loot tracker: `m_lootDataMap`, `m_slayerScriptDataMap` and `m_lootLimitDataMap`, each
+/// when sent.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LootTrackerState {
     /// The player's bags.
     pub loot: Option<FullList<TrackedLoot>>,
     /// The counts of the player's loot limits.
     pub limits: Option<FullList<LootLimitEntry>>,
+    /// The player's own states of the level's scripts.
+    pub scripts: Option<FullList<ScriptState>>,
 }
 
 impl LootTrackerState {
@@ -176,7 +209,7 @@ impl LootTrackerState {
     ///
     /// # Errors
     ///
-    /// Returns [`MessageError`] when the body ends early, sets a child other than 0 and 5, or
+    /// Returns [`MessageError`] when the body ends early, sets a child other than 0, 3 and 5, or
     /// a map is a delta.
     pub fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let mut state = Self::default();
@@ -188,6 +221,9 @@ impl LootTrackerState {
                 match child {
                     LOOT_DATA_CHILD => {
                         state.loot = Some(FullList::read(reader, TrackedLoot::read)?);
+                    }
+                    SCRIPT_DATA_CHILD => {
+                        state.scripts = Some(FullList::read(reader, ScriptState::read)?);
                     }
                     LOOT_LIMIT_CHILD => {
                         state.limits = Some(FullList::read(reader, LootLimitEntry::read)?);
@@ -213,6 +249,7 @@ impl LootTrackerState {
     pub fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         let mut present = [false; LOOT_TRACKER_CHILDREN as usize];
         present[usize::from(LOOT_DATA_CHILD)] = self.loot.is_some();
+        present[usize::from(SCRIPT_DATA_CHILD)] = self.scripts.is_some();
         present[usize::from(LOOT_LIMIT_CHILD)] = self.limits.is_some();
         let children = children_mask(&present);
         if children == 0 {
@@ -224,14 +261,24 @@ impl LootTrackerState {
             writer,
             children,
             LOOT_TRACKER_CHILDREN,
-            |writer, child| match (child, &self.loot, &self.limits) {
-                (LOOT_DATA_CHILD, Some(loot), _) => loot.write(writer, |writer, loot| {
-                    loot.write(writer);
-                    Ok(())
+            |writer, child| match child {
+                LOOT_DATA_CHILD => self.loot.as_ref().map_or(Ok(()), |loot| {
+                    loot.write(writer, |writer, loot| {
+                        loot.write(writer);
+                        Ok(())
+                    })
                 }),
-                (LOOT_LIMIT_CHILD, _, Some(limits)) => limits.write(writer, |writer, limit| {
-                    limit.write(writer);
-                    Ok(())
+                SCRIPT_DATA_CHILD => self.scripts.as_ref().map_or(Ok(()), |scripts| {
+                    scripts.write(writer, |writer, script| {
+                        script.write(writer);
+                        Ok(())
+                    })
+                }),
+                LOOT_LIMIT_CHILD => self.limits.as_ref().map_or(Ok(()), |limits| {
+                    limits.write(writer, |writer, limit| {
+                        limit.write(writer);
+                        Ok(())
+                    })
                 }),
                 _ => Ok(()),
             },
@@ -407,6 +454,7 @@ mod tests {
                 }],
             }),
             limits: None,
+            scripts: None,
         }
     }
 

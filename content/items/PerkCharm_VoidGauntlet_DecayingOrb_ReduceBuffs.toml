@@ -1,0 +1,5 @@
+schema = 1
+kind = "item"
+action = "override"
+id = "PerkCharm_VoidGauntlet_DecayingOrb_ReduceBuffs"
+weight = 0.0

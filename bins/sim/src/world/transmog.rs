@@ -2,8 +2,9 @@
 //! Skins, the transmog collection and the paperdoll dye of a player (run-15 items2 study).
 //!
 //! **Collection.** The account's skins (world table `account_skin`) are the appearances of the
-//! items its characters held and the free skins ([`nw_content::skins`]); store, Twitch and
-//! season skins are never granted. A player's held items are scanned every
+//! items its characters held and the free skins ([`nw_content::skins`]). With the setting
+//! `javelin.transmog-own-all-appearances` every known skin may be worn, store, Twitch and season
+//! skins too; without it those are never granted. A player's held items are scanned every
 //! [`SCAN_INTERVAL_MS`]; a new skin and the first load go to the database as a [`SkinJob`]
 //! ([`SimWorld::take_skin_jobs`], answered by [`SimWorld::skins_collected`]).
 //!
@@ -17,6 +18,10 @@
 //! true). The screen flags (5302, 6105, 6463, 6486) had no answer in any capture. A skin hide
 //! (5978) has no answer message either; the paperdoll's `hideSkins` list carries it (retail
 //! `Hive_Transmog`: the slot's entry in the paperdoll change after each 5978).
+//!
+//! **A skin keeps its dye** (user 2026-12-28; retail `EquippedSkins` has one entry per skin of
+//! the character). The dye given to a skin is saved per character (world table
+//! `character_skin_dye`) and the skin has it again on every item it goes on later.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -31,9 +36,9 @@ use nw_messages::inventories::{
 use nw_messages::items::{DYE_BYTES, SYNC_CRAFT_USED};
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
-    DyeEntry, FacetHeader, INVENTORIES, InventoriesMsg, InventoryKey, ItemData, ItemLook,
-    ServerMessage, ServiceInventory, ServiceItem, ServiceRequest, TransmogClientMsg,
-    TransmogServerMsg, transmog_header,
+    FacetHeader, INVENTORIES, InventoriesMsg, InventoryKey, ItemData, ItemLook, ServerMessage,
+    ServiceInventory, ServiceItem, ServiceRequest, SkinError, TransmogClientMsg, TransmogServerMsg,
+    transmog_header,
 };
 use uuid::Uuid;
 
@@ -72,6 +77,9 @@ const NO_TRANSACTION: [u8; RAW_ID_LEN] = [0; RAW_ID_LEN];
 /// The dye members of an `EquippedSkins` entry, in the order retail sends them, with the dye
 /// channel each holds (record channels R, G, B, A).
 const DYE_MEMBERS: [(&str, usize); DYE_BYTES] = [("a", 3), ("b", 2), ("g", 1), ("r", 0)];
+/// The chat line of a dye call with too few dyes.
+const TOO_FEW_DYES: &str = "You do not have enough dyes for that. Dyes in your bag, in any of your \
+    storages and from the store all count. The store sells them for free.";
 /// A dye channel without a dye.
 const NO_DYE: u8 = 0;
 
@@ -84,6 +92,10 @@ pub(super) struct Wardrobe {
     collected: BTreeSet<u32>,
     /// Skins to add to the account.
     pending: BTreeSet<u32>,
+    /// The dye the character gave each skin.
+    dyes: BTreeMap<u32, [u8; DYE_BYTES]>,
+    /// The dyes of these skins are still to be saved.
+    unsaved_dyes: BTreeSet<u32>,
     /// A skin job runs.
     asking: bool,
     /// The login's 5792 are still due to its client.
@@ -96,7 +108,28 @@ pub(super) struct Wardrobe {
     version: u64,
 }
 
-/// A skin job: add `collect` to the account of `character` and load its skins.
+impl Wardrobe {
+    /// The dye of `skin` is `dye` now, to be saved.
+    fn dye_skin(&mut self, skin: u32, dye: [u8; DYE_BYTES]) {
+        if self.dyes.insert(skin, dye) != Some(dye) {
+            self.unsaved_dyes.insert(skin);
+        }
+    }
+
+    /// The look `look` comes off an item: a dye its skin got before dyes were kept per skin is
+    /// kept from here on.
+    fn keep_dye_of(&mut self, look: &ItemLook) {
+        if look.appearance != 0
+            && look.skin_dye != [NO_DYE; DYE_BYTES]
+            && !self.dyes.contains_key(&look.appearance)
+        {
+            self.dye_skin(look.appearance, look.skin_dye);
+        }
+    }
+}
+
+/// A skin job: add `collect` to the account of `character`, save the dyes `dyed` of its skins
+/// and load both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkinJob {
     /// The player's entity number.
@@ -105,6 +138,8 @@ pub struct SkinJob {
     pub character: Uuid,
     /// The skins to add.
     pub collect: Vec<u32>,
+    /// The skins the character dyed, with their dyes.
+    pub dyed: Vec<(u32, [u8; DYE_BYTES])>,
 }
 
 /// Why a transmog call was refused.
@@ -120,10 +155,21 @@ enum TransmogRefusal {
     WrongKind,
     /// The slot's item shows no skin.
     NoSkin,
-    /// A color is unknown or a store color.
-    StoreColor,
-    /// The listed bag slots hold too few dye items.
+    /// The bag, the storages and the account hold too few dyes.
     NotEnoughDyes,
+}
+
+impl TransmogRefusal {
+    /// The reason the client shows for a skin call.
+    const fn skin_error(self) -> SkinError {
+        match self {
+            Self::NotLoaded => SkinError::NotReady,
+            Self::NotCollected => SkinError::NotUnlocked,
+            Self::NoItem => SkinError::NoItem,
+            Self::WrongKind => SkinError::WrongKind,
+            Self::NoSkin | Self::NotEnoughDyes => SkinError::InvalidRequest,
+        }
+    }
 }
 
 /// The worn item a skin call names, as the answer needs it.
@@ -268,27 +314,49 @@ fn login_inventories(
     ]
 }
 
-/// The dye items `need` (color → count) takes from `listed` bag slots (slot, color, quantity):
-/// (bag slot, how many) in slot order; `None` when they hold too few of a color.
-fn dye_takes(need: &BTreeMap<u8, u32>, listed: &[(u32, u8, u32)]) -> Option<Vec<(u32, u32)>> {
-    let mut takes = Vec::new();
+/// Which item a dye call names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DyedItem {
+    /// The item worn in a paperdoll slot (2224).
+    Worn(u32),
+    /// The item in a bag slot (2994).
+    Bag(u32),
+}
+
+/// One item to dye: which, its new colors, and whether they go on its skin.
+type DyeOrder = (DyedItem, [u8; DYE_BYTES], bool);
+
+/// Counts in `need` the dyes that turn the colors `old` into `new`: one for each channel with a
+/// new color (taking a dye off costs nothing).
+fn count_dyes(need: &mut BTreeMap<u8, u32>, old: &[u8], new: &[u8]) {
+    for (new, old) in new.iter().zip(old) {
+        if *new != NO_DYE && new != old {
+            *need.entry(*new).or_default() += 1;
+        }
+    }
+}
+
+/// How `account` (each consumable entitlement and its count) pays `need` (color, count) with the
+/// entitlements `held_by` names for a color: what each entitlement pays, and what is missing.
+fn account_dyes<'c>(
+    need: &BTreeMap<u8, u32>,
+    account: &BTreeMap<String, i64>,
+    held_by: impl Fn(u8) -> &'c [String],
+) -> (Vec<(String, i64)>, u32) {
+    let mut paid = Vec::new();
+    let mut missing = 0;
     for (color, wanted) in need {
-        let mut left = *wanted;
-        for (bag_slot, held_color, quantity) in listed {
-            if left == 0 {
-                break;
-            }
-            if held_color == color {
-                let taken = left.min(*quantity);
-                takes.push((*bag_slot, taken));
+        let mut left = i64::from(*wanted);
+        for entitlement in held_by(*color) {
+            let taken = left.min(account.get(entitlement).copied().unwrap_or_default());
+            if taken > 0 {
+                paid.push((entitlement.clone(), taken));
                 left -= taken;
             }
         }
-        if left > 0 {
-            return None;
-        }
+        missing += u32::try_from(left).unwrap_or(u32::MAX);
     }
-    Some(takes)
+    (paid, missing)
 }
 
 impl SimWorld {
@@ -323,13 +391,20 @@ impl SimWorld {
                     .collect();
                 wardrobe.pending.extend(new);
             }
-            let wanted = wardrobe.account.is_none() || !wardrobe.pending.is_empty();
+            let wanted = wardrobe.account.is_none()
+                || !wardrobe.pending.is_empty()
+                || !wardrobe.unsaved_dyes.is_empty();
             if wanted && !wardrobe.asking && now_ms >= wardrobe.retry_at_ms {
                 wardrobe.asking = true;
                 jobs.push(SkinJob {
                     number: player.number,
                     character: player.character,
                     collect: wardrobe.pending.iter().copied().collect(),
+                    dyed: wardrobe
+                        .unsaved_dyes
+                        .iter()
+                        .filter_map(|skin| Some((*skin, *wardrobe.dyes.get(skin)?)))
+                        .collect(),
                 });
             }
         }
@@ -366,6 +441,18 @@ impl SimWorld {
                 return;
             }
         };
+        // The job's dyes are saved, but one changed since the job started is still to be saved
+        // and stays as it is here.
+        for (skin, dye) in &job.dyed {
+            if wardrobe.dyes.get(skin) == Some(dye) {
+                wardrobe.unsaved_dyes.remove(skin);
+            }
+        }
+        for (skin, dye) in skins.dyes {
+            if !wardrobe.unsaved_dyes.contains(&skin) {
+                wardrobe.dyes.insert(skin, dye);
+            }
+        }
         // A skin the account did not have is an unlock (5700) when the collection was
         // already loaded; the first load goes out as the login inventories below.
         let loaded = wardrobe.account.is_some();
@@ -406,6 +493,12 @@ impl SimWorld {
         let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
             return;
         };
+        // The skin the client waits for (0 for a skin taken off), and its slot.
+        let waits = match &call {
+            TransmogClientMsg::EnableItemSkin { slot, skin, .. } => Some((*slot, *skin)),
+            TransmogClientMsg::DisableItemSkin { slot, .. } => Some((*slot, 0)),
+            _ => None,
+        };
         let answer = match call {
             TransmogClientMsg::EnableItemSkin { slot, skin, .. } => {
                 self.enable_skin(entity, number, slot, skin)
@@ -413,9 +506,22 @@ impl SimWorld {
             TransmogClientMsg::DisableItemSkin { slot, .. } => {
                 self.disable_skin(entity, number, slot)
             }
-            TransmogClientMsg::PaperdollDye {
-                entries, bag_slots, ..
-            } => self.dye(entity, number, &entries, &bag_slots),
+            // The bag slots both name are not needed: the server finds the dyes itself, in the
+            // storages too.
+            TransmogClientMsg::PaperdollDye { entries, .. } => {
+                let orders: Vec<DyeOrder> = entries
+                    .iter()
+                    .map(|entry| (DyedItem::Worn(entry.slot), entry.dye, entry.skin.is_some()))
+                    .collect();
+                self.dye(entity, number, &orders)
+            }
+            TransmogClientMsg::InventoryItemDye {
+                slot, dye, skin, ..
+            } => self.dye(
+                entity,
+                number,
+                &[(DyedItem::Bag(slot), dye, skin.is_some())],
+            ),
             TransmogClientMsg::SetPreviewActive { active, .. } => {
                 tracing::trace!(player = number, active, "transmog preview");
                 Ok(Vec::new())
@@ -436,12 +542,35 @@ impl SimWorld {
                 Ok(Vec::new())
             }
         };
+        if let Some((slot, skin)) = waits {
+            // Players reported skins that never went on (2026-12-28): each try leaves a line.
+            let refusal = answer.as_ref().err();
+            tracing::info!(player = number, slot, skin, ?refusal, "skin call");
+            if let Some(refusal) = refusal {
+                let error = ServerMessage::Transmog(TransmogServerMsg::EnableSkinError {
+                    header: transmog_header(number),
+                    skin,
+                    error: refusal.skin_error(),
+                });
+                send_now(&mut self.combat_messages, connection, &[error]);
+            }
+        }
         match answer {
             Ok(messages) if !messages.is_empty() => {
                 send_now(&mut self.combat_messages, connection, &messages);
             }
             Ok(_) => {}
-            Err(refusal) => tracing::debug!(player = number, ?refusal, "transmog call refused"),
+            Err(refusal) => {
+                tracing::debug!(player = number, ?refusal, "transmog call refused");
+                if refusal == TransmogRefusal::NotEnoughDyes
+                    && let Some(character) = self
+                        .world
+                        .get::<Player>(entity)
+                        .map(|player| player.character)
+                {
+                    self.queue_system_lines(vec![character], vec![TOO_FEW_DYES.to_owned()]);
+                }
+            }
         }
     }
 
@@ -484,9 +613,37 @@ impl SimWorld {
 
     /// Whether the account of player `entity` collected `skin`.
     fn has_skin(&self, entity: Entity, skin: u32) -> bool {
-        self.world
-            .get::<Wardrobe>(entity)
-            .is_some_and(|wardrobe| wardrobe.collected.contains(&skin))
+        // Every look is free (user 2026-12-26): normal gear, store, Twitch and season skins.
+        // The client reads the same setting and offers them all.
+        let own_all = self.content.gameplay.transmog_own_all == Some(true);
+        (own_all && self.content.skins.is_skin(skin))
+            || self.world.get::<Wardrobe>(entity).is_some_and(|wardrobe| {
+                let collected = self.content.skins.collected_id(skin);
+                wardrobe.collected.contains(&collected)
+            })
+    }
+
+    /// Takes `paid` (entitlement, count) off the account of player `entity`: its count goes down
+    /// at once, and the loop saves it.
+    pub(super) fn pay_dyes(&mut self, entity: Entity, paid: Vec<(String, i64)>) {
+        for (entitlement, amount) in paid {
+            self.spend_from_account(entity, entitlement, amount);
+        }
+    }
+
+    /// Takes the dyes of the new colors `new` of a mount off the account of player `entity`, as
+    /// many as it holds (`old`: the mount's colors before). The client lists only held colors.
+    pub(super) fn pay_mount_dyes(&mut self, entity: Entity, old: &[u8], new: &[u8]) {
+        let content = Arc::clone(&self.content);
+        let mut need = BTreeMap::new();
+        count_dyes(&mut need, old, new);
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return;
+        };
+        let (paid, _) = account_dyes(&need, &player.balances.consumables, |color| {
+            content.dyes.held_for_mounts(color)
+        });
+        self.pay_dyes(entity, paid);
     }
 
     /// Gives player `entity` the look `look` on slot `slot`.
@@ -511,7 +668,10 @@ impl SimWorld {
         skin: u32,
     ) -> Result<Vec<ServerMessage>, TransmogRefusal> {
         if !self.has_skin(entity, skin) {
-            return Err(TransmogRefusal::NotCollected);
+            return Err(match self.world.get::<Wardrobe>(entity) {
+                Some(wardrobe) if wardrobe.account.is_some() => TransmogRefusal::NotCollected,
+                _ => TransmogRefusal::NotLoaded,
+            });
         }
         let WornForSkin {
             character,
@@ -523,11 +683,17 @@ impl SimWorld {
         if !self.content.skins.fits(skin, &classes) {
             return Err(TransmogRefusal::WrongKind);
         }
-        // The skin's dye stays while the same skin is shown again.
+        // The same skin again stays as it is; another one comes with the dye it was given.
         let skin_dye = if look.appearance == skin {
             look.skin_dye
         } else {
-            [NO_DYE; DYE_BYTES]
+            self.world
+                .get_mut::<Wardrobe>(entity)
+                .and_then(|mut wardrobe| {
+                    wardrobe.keep_dye_of(&look);
+                    wardrobe.dyes.get(&skin).copied()
+                })
+                .unwrap_or([NO_DYE; DYE_BYTES])
         };
         self.set_look(
             entity,
@@ -565,6 +731,9 @@ impl SimWorld {
         if look.appearance == 0 {
             return Err(TransmogRefusal::NoSkin);
         }
+        if let Some(mut wardrobe) = self.world.get_mut::<Wardrobe>(entity) {
+            wardrobe.keep_dye_of(&look);
+        }
         self.set_look(
             entity,
             slot,
@@ -597,15 +766,15 @@ impl SimWorld {
         ])
     }
 
-    /// 2224: dyes the worn items of `entries` with the dye items of `bag_slots` (module notes).
-    /// A channel set to a new color takes one dye item of that color; a store color or too few
-    /// dye items refuse the whole request ("Not enough dyes to complete dyeing request!").
+    /// 2224 and 2994: dyes the items of `orders` (module notes). A channel set to a new color
+    /// takes one dye of that color: out of the bag first, then out of the storages, then off the
+    /// account (the dyes of the store). Too few dyes refuse the whole request ("Not enough dyes
+    /// to complete dyeing request!").
     fn dye(
         &mut self,
         entity: Entity,
         number: u64,
-        entries: &[DyeEntry],
-        bag_slots: &[u32],
+        orders: &[DyeOrder],
     ) -> Result<Vec<ServerMessage>, TransmogRefusal> {
         let content = Arc::clone(&self.content);
         let player = self
@@ -615,68 +784,90 @@ impl SimWorld {
         let gear = player.gear.as_ref().ok_or(TransmogRefusal::NoItem)?;
         let mut need: BTreeMap<u8, u32> = BTreeMap::new();
         let mut changes = Vec::new();
-        for entry in entries {
-            let Some(worn) = gear.worn_look(entry.slot) else {
+        for (item, dye, of_skin) in orders {
+            let found = match item {
+                DyedItem::Worn(slot) => {
+                    gear.worn_look(*slot).map(|worn| (worn.instance, worn.look))
+                }
+                DyedItem::Bag(slot) => gear.bag_look(*slot),
+            };
+            let Some((instance, old)) = found else {
                 continue;
             };
-            let skinned = worn.look.appearance != 0;
-            let current = if skinned {
-                worn.look.skin_dye
-            } else {
-                worn.look.dye
-            };
-            for (new, old) in entry.dye.iter().zip(current) {
-                if *new == NO_DYE || *new == old {
-                    continue;
-                }
-                if !content.dyes.is_free_color(*new) {
-                    return Err(TransmogRefusal::StoreColor);
-                }
-                *need.entry(*new).or_default() += 1;
-            }
-            let look = if skinned {
+            let look = if *of_skin && old.appearance != 0 {
+                count_dyes(&mut need, &old.skin_dye, dye);
                 ItemLook {
-                    skin_dye: entry.dye,
-                    ..worn.look
+                    skin_dye: *dye,
+                    ..old
                 }
             } else {
-                ItemLook {
-                    dye: entry.dye,
-                    ..worn.look
-                }
+                count_dyes(&mut need, &old.dye, dye);
+                ItemLook { dye: *dye, ..old }
             };
-            if look != worn.look {
-                changes.push((entry.slot, look, worn.instance));
+            if look != old {
+                changes.push((*item, look, *of_skin, instance));
             }
         }
-        let listed: Vec<(u32, u8, u32)> = bag_slots
-            .iter()
-            .filter_map(|bag_slot| {
-                let (item_id, item) = gear.bag_item(*bag_slot)?;
-                Some((*bag_slot, content.dyes.color_of(item_id)?, item.quantity))
-            })
-            .collect();
-        let takes = dye_takes(&need, &listed).ok_or(TransmogRefusal::NotEnoughDyes)?;
+        // What the bag and the storages hold, then the account for the rest.
+        let mut items = Vec::new();
+        let mut rest = BTreeMap::new();
+        for (color, wanted) in &need {
+            let item = content.dyes.item_of(*color);
+            let held = item.map_or(0, |item| gear.craft_count(item)).min(*wanted);
+            if let Some(item) = item.filter(|_| held > 0) {
+                items.push((item, held));
+            }
+            if *wanted > held {
+                rest.insert(*color, wanted - held);
+            }
+        }
+        let (paid, missing) = account_dyes(&rest, &player.balances.consumables, |color| {
+            content.dyes.held_for_gear(color)
+        });
+        if missing > 0 {
+            tracing::info!(player = number, ?rest, missing, "dye refused: too few dyes");
+            return Err(TransmogRefusal::NotEnoughDyes);
+        }
+        tracing::info!(
+            player = number,
+            items = changes.len(),
+            ?need,
+            ?paid,
+            "items dyed"
+        );
         let character = player.character.to_string();
         if let Some(mut player) = self.world.get_mut::<Player>(entity)
             && let Some(gear) = player.gear.as_mut()
         {
             // Retail `Hive_Dye` 232.245 s: the dye stacks and the slots they left empty went
             // out with a craft's sync reason.
-            for (bag_slot, quantity) in takes {
-                gear.take_from_slot_as(bag_slot, (quantity, SYNC_CRAFT_USED), ItemReason::Use);
+            for (item, quantity) in items {
+                gear.take_with_storage(item, (quantity, SYNC_CRAFT_USED), ItemReason::Use);
             }
         }
+        self.pay_dyes(entity, paid);
         let mut messages = Vec::new();
-        for (slot, look, instance) in changes {
-            self.set_look(entity, slot, look);
-            if look.appearance == 0 {
+        for (item, look, of_skin, instance) in changes {
+            match item {
+                DyedItem::Worn(slot) => {
+                    self.set_look(entity, slot, look);
+                }
+                DyedItem::Bag(slot) => {
+                    if let Some(mut player) = self.world.get_mut::<Player>(entity)
+                        && let Some(gear) = player.gear.as_mut()
+                    {
+                        gear.set_bag_look(slot, look);
+                    }
+                }
+            }
+            if look.appearance == 0 || !of_skin {
                 continue;
             }
             let version =
                 self.world
                     .get_mut::<Wardrobe>(entity)
                     .map_or(FIRST_VERSION, |mut wardrobe| {
+                        wardrobe.dye_skin(look.appearance, look.skin_dye);
                         wardrobe.version = wardrobe.version.saturating_add(1);
                         wardrobe.version
                     });
@@ -721,16 +912,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dye_items_come_from_the_listed_slots_in_order() {
-        let need = BTreeMap::from([(4, 2), (9, 1)]);
-        let listed = [(7, 4, 1), (3, 9, 5), (8, 4, 3)];
+    fn a_dye_off_the_account_takes_what_each_entitlement_holds() {
+        let need = BTreeMap::from([(6, 3), (9, 1)]);
+        let account = BTreeMap::from([("gold".to_owned(), 2), ("gold_b".to_owned(), 5)]);
+        let gold = ["gold".to_owned(), "gold_b".to_owned()];
+        let held_by = |color| if color == 6 { &gold[..] } else { &[][..] };
         assert_eq!(
-            dye_takes(&need, &listed),
-            Some(vec![(7, 1), (8, 1), (3, 1)])
+            account_dyes(&need, &account, held_by),
+            (vec![("gold".to_owned(), 2), ("gold_b".to_owned(), 1)], 1)
         );
-        let short = BTreeMap::from([(4, 5)]);
-        assert_eq!(dye_takes(&short, &listed), None);
-        assert_eq!(dye_takes(&BTreeMap::new(), &listed), Some(Vec::new()));
+        let mut counted = BTreeMap::new();
+        count_dyes(&mut counted, &[1, 2, 0, 0], &[1, 6, 6, 0]);
+        assert_eq!(
+            counted,
+            BTreeMap::from([(6, 2)]),
+            "a kept color costs nothing"
+        );
     }
 
     #[test]
@@ -764,7 +961,11 @@ mod tests {
         use crate::player_content::PlayerContent;
         use crate::world::gear::Gear;
         use crate::world::gear::tests::{BACKSTORY, CHARACTER, FLINT, SWORD, kits};
-        use crate::world::tests::{NOW, connection, join, messages_to, tick, world_with_spawns};
+        use crate::world::Vitals;
+        use crate::world::tests::{
+            NOW, connection, join, messages_to, states_of, tick, world_with_spawns,
+        };
+        use nw_messages::{MemberState, ReplicatedList};
 
         const ACCOUNT: Uuid = Uuid::from_u128(0x5eed);
         const SWORD_CLASS: &str = "Weapon+EquippableMainHand+Sword+Melee";
@@ -801,7 +1002,11 @@ mod tests {
                     }],
                     ..SkinSource::default()
                 }),
-                dyes: DyeCatalog::build([(DYE_COLOR, false)], [(FLINT.to_owned(), DYE_COLOR)]),
+                dyes: DyeCatalog::build(
+                    [(FLINT.to_owned(), DYE_COLOR)],
+                    [(STORE_COLOR, STORE_DYE.to_owned())],
+                    [],
+                ),
                 ..PlayerContent::default()
             });
             join(&mut world, 1, 0.0);
@@ -811,6 +1016,128 @@ mod tests {
             let entity = world.by_connection[&connection(1)];
             world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
             world
+        }
+
+        /// Another player next to the wearer gets the skin of every weapon type and of armor in
+        /// the same way: the shown item with the skin's id, then without it. A viewer who comes
+        /// later gets it with the first look.
+        #[test]
+        fn another_player_sees_a_skin_on_daggers_as_on_any_weapon_and_armor() {
+            const SKIN: &str = "TheSkin";
+            let skin = nw_formats::objectstream::lowercase_crc32(SKIN);
+            // The skin of `slot` in what player `viewer` gets of player 1 this tick.
+            let seen = |world: &SimWorld, sent: &[crate::world::Outgoing], viewer, at: u32| {
+                states_of(world, sent, &connection(viewer), 1)
+                    .into_iter()
+                    .find_map(|state| {
+                        let MemberState::Paperdoll(paperdoll) = state else {
+                            return None;
+                        };
+                        let public = paperdoll.public?;
+                        let (Some(ReplicatedList::Full(slots)), Some(ReplicatedList::Full(looks))) =
+                            (public.visible_slots, public.visuals)
+                        else {
+                            return None;
+                        };
+                        let place = slots.elements.iter().position(|slot| *slot == at)?;
+                        Some(looks.elements.get(place)?.transmog)
+                    })
+            };
+            let mut shown = Vec::new();
+            for (slot, class) in [
+                (slot::MAIN_HAND_OPTION_1, SWORD_CLASS),
+                (
+                    slot::MAIN_HAND_OPTION_1,
+                    "Weapon+EquippableMainHand+Dagger+Melee",
+                ),
+                (
+                    slot::MAIN_HAND_OPTION_1,
+                    "Weapon+EquippableMainHand+Hatchet+Melee",
+                ),
+                (slot::MAIN_HAND_OPTION_1, "Weapon+EquippableTwoHand+Bow+Ranged"),
+                (slot::CHEST, "EquippableChest+Armor+Light"),
+            ] {
+                let mut world = world();
+                let entity = world.by_connection[&connection(1)];
+                let item_id = world
+                    .world
+                    .get::<Player>(entity)
+                    .and_then(|player| Some(player.gear.as_ref()?.worn_look(slot)?.item_id.to_owned()))
+                    .expect("a worn item");
+                let content = Arc::make_mut(&mut world.content);
+                content.gameplay.transmog_own_all = Some(true);
+                content.item_rolls = ItemRolls::build(
+                    [ItemRollRow {
+                        item_id,
+                        classes: parts(Some(class)),
+                        ..ItemRollRow::default()
+                    }],
+                    PerkTable::default(),
+                );
+                content.skins = SkinCatalog::build(SkinSource {
+                    items: vec![SkinItemRow {
+                        item_id: SKIN.to_owned(),
+                        classes: parts(Some(class)),
+                        armor_appearance: (slot == slot::CHEST).then(|| SKIN.to_owned()),
+                        armor_appearance_female: (slot == slot::CHEST).then(|| SKIN.to_owned()),
+                        weapon_appearance: None,
+                    }],
+                    ..SkinSource::default()
+                });
+                join(&mut world, 2, 3.0);
+                let spawn = |world: &mut SimWorld, number| {
+                    let entity = world.by_connection[&connection(number)];
+                    let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+                    vitals.spawned = true;
+                };
+                spawn(&mut world, 1);
+                spawn(&mut world, 2);
+                let mut at = NOW;
+                let mut before = None;
+                for _ in 0..20 {
+                    at += 33;
+                    let sent = tick(&mut world, at).messages;
+                    before = seen(&world, &sent, 2, slot).or(before);
+                }
+                world.transmog_arrived(1, false);
+                for job in world.take_skin_jobs(at) {
+                    let answer = AccountSkins {
+                        account: ACCOUNT,
+                        skins: Vec::new(),
+                        dyes: Vec::new(),
+                    };
+                    world.skins_collected(&job, Ok(answer));
+                }
+                world.transmog_call(
+                    &connection(1),
+                    TransmogClientMsg::EnableItemSkin {
+                        header: header(),
+                        slot,
+                        skin,
+                    },
+                );
+                let mut near = None;
+                for _ in 0..20 {
+                    at += 33;
+                    let sent = tick(&mut world, at).messages;
+                    near = seen(&world, &sent, 2, slot).or(near);
+                }
+                join(&mut world, 3, 4.0);
+                spawn(&mut world, 3);
+                let mut late = None;
+                for _ in 0..20 {
+                    at += 33;
+                    let sent = tick(&mut world, at).messages;
+                    late = seen(&world, &sent, 3, slot).or(late);
+                }
+                shown.push((class, before, near, late));
+            }
+            assert!(
+                shown
+                    .iter()
+                    .all(|now| (now.1, now.2, now.3) == (Some(0), Some(skin), Some(skin))),
+                "{shown:?}"
+            );
         }
 
         fn sword_look(world: &SimWorld) -> ItemLook {
@@ -835,6 +1162,7 @@ mod tests {
             let answer = AccountSkins {
                 account: ACCOUNT,
                 skins: vec![skin],
+                dyes: Vec::new(),
             };
             world.skins_collected(&jobs[0], Ok(answer));
             let sent = messages_to(&tick(&mut world, NOW).messages, 1);
@@ -880,6 +1208,7 @@ mod tests {
                 Ok(AccountSkins {
                     account: ACCOUNT,
                     skins: vec![skin],
+                    dyes: Vec::new(),
                 }),
             );
             world.transmog_call(&connection(1), enable);
@@ -889,6 +1218,15 @@ mod tests {
                 message,
                 ServerMessage::Transmog(TransmogServerMsg::EnableSkinSuccess { skin: shown, .. })
                     if *shown == skin
+            )));
+            // The try before the collection was there got its reason, so the client stops waiting.
+            assert!(sent.iter().any(|message| matches!(
+                message,
+                ServerMessage::Transmog(TransmogServerMsg::EnableSkinError {
+                    skin: refused,
+                    error: SkinError::NotReady,
+                    ..
+                }) if *refused == skin
             )));
             world.transmog_call(
                 &connection(1),
@@ -901,16 +1239,227 @@ mod tests {
         }
 
         #[test]
+        fn with_the_own_all_setting_any_known_skin_goes_on_uncollected() {
+            let mut world = world();
+            let skin = world.content.skins.skin_of(SWORD).expect("skin");
+            world.transmog_arrived(1, false);
+            let jobs = world.take_skin_jobs(NOW);
+            let empty = AccountSkins {
+                account: ACCOUNT,
+                skins: Vec::new(),
+                dyes: Vec::new(),
+            };
+            world.skins_collected(&jobs[0], Ok(empty));
+            let enable = |skin| TransmogClientMsg::EnableItemSkin {
+                header: header(),
+                slot: slot::MAIN_HAND_OPTION_1,
+                skin,
+            };
+            world.transmog_call(&connection(1), enable(skin));
+            assert_eq!(
+                sword_look(&world).appearance,
+                0,
+                "not collected, setting off"
+            );
+            Arc::make_mut(&mut world.content).gameplay.transmog_own_all = Some(true);
+            world.transmog_call(&connection(1), enable(skin));
+            assert_eq!(sword_look(&world).appearance, skin);
+            world.transmog_call(&connection(1), enable(skin ^ 1));
+            assert_eq!(
+                sword_look(&world).appearance,
+                skin,
+                "an unknown skin is refused"
+            );
+        }
+
+        /// Gives the running skin job of `world` the answer of a database that holds `dyes`.
+        fn loaded(world: &mut SimWorld, now_ms: u64, dyes: &[(u32, [u8; DYE_BYTES])]) -> SkinJob {
+            let skin = world.content.skins.skin_of(SWORD).expect("skin");
+            let job = world.take_skin_jobs(now_ms).pop().expect("a job");
+            let answer = AccountSkins {
+                account: ACCOUNT,
+                skins: vec![skin],
+                dyes: dyes.to_vec(),
+            };
+            world.skins_collected(&job, Ok(answer));
+            job
+        }
+
+        fn show(world: &mut SimWorld, skin: Option<u32>) {
+            let slot = slot::MAIN_HAND_OPTION_1;
+            let call = match skin {
+                Some(skin) => TransmogClientMsg::EnableItemSkin {
+                    header: header(),
+                    slot,
+                    skin,
+                },
+                None => TransmogClientMsg::DisableItemSkin {
+                    header: header(),
+                    slot,
+                },
+            };
+            world.transmog_call(&connection(1), call);
+        }
+
+        #[test]
+        fn a_skin_keeps_its_dye_when_it_comes_off_and_goes_on_again() {
+            const DYED: [u8; DYE_BYTES] = [DYE_COLOR, 0, 0, 0];
+            let mut world = world();
+            let skin = world.content.skins.skin_of(SWORD).expect("skin");
+            world.transmog_arrived(1, false);
+            loaded(&mut world, NOW, &[]);
+            show(&mut world, Some(skin));
+            assert_eq!(sword_look(&world).skin_dye, [0; DYE_BYTES], "never dyed");
+            world.transmog_call(
+                &connection(1),
+                TransmogClientMsg::PaperdollDye {
+                    header: header(),
+                    entries: vec![nw_messages::DyeEntry {
+                        slot: slot::MAIN_HAND_OPTION_1,
+                        dye: DYED,
+                        skin: Some(skin),
+                    }],
+                    bag_slots: vec![0],
+                },
+            );
+            assert_eq!(sword_look(&world).skin_dye, DYED);
+            show(&mut world, None);
+            assert_eq!(sword_look(&world).skin_dye, [0; DYE_BYTES], "the bare item");
+            show(&mut world, Some(skin));
+            assert_eq!(sword_look(&world).skin_dye, DYED);
+            // The dye goes to the database once.
+            let job = loaded(&mut world, NOW, &[(skin, DYED)]);
+            assert_eq!(job.dyed, [(skin, DYED)]);
+            assert!(world.take_skin_jobs(NOW + SCAN_INTERVAL_MS).is_empty());
+        }
+
+        #[test]
+        fn a_saved_dye_comes_with_the_skin_after_a_login_and_a_failed_save_runs_again() {
+            const SAVED: [u8; DYE_BYTES] = [9, 0, 7, 0];
+            let mut world = world();
+            let skin = world.content.skins.skin_of(SWORD).expect("skin");
+            world.transmog_arrived(1, true);
+            let job = loaded(&mut world, NOW, &[(skin, SAVED)]);
+            assert_eq!(job.dyed, []);
+            show(&mut world, Some(skin));
+            assert_eq!(sword_look(&world).skin_dye, SAVED);
+            let entity = world.by_connection[&connection(1)];
+            let mut wardrobe = world.world.get_mut::<Wardrobe>(entity).expect("wardrobe");
+            wardrobe.dye_skin(skin, [0; DYE_BYTES]);
+            let jobs = world.take_skin_jobs(NOW);
+            assert_eq!(jobs[0].dyed, [(skin, [0; DYE_BYTES])]);
+            world.skins_collected(
+                &jobs[0],
+                Err(DbError::SchemaNotCurrent {
+                    expected: 1,
+                    found: 0,
+                }),
+            );
+            let later = world.last_now_ms + RETRY_MS;
+            assert_eq!(world.take_skin_jobs(later.max(NOW))[0].dyed, jobs[0].dyed);
+        }
+
+        #[test]
+        fn a_dye_from_before_the_dyes_were_kept_is_kept_when_the_skin_comes_off() {
+            const OLD: [u8; DYE_BYTES] = [55, 0, 0, 0];
+            let mut world = world();
+            let skin = world.content.skins.skin_of(SWORD).expect("skin");
+            world.transmog_arrived(1, false);
+            loaded(&mut world, NOW, &[]);
+            let entity = world.by_connection[&connection(1)];
+            let look = ItemLook {
+                appearance: skin,
+                skin_dye: OLD,
+                ..sword_look(&world)
+            };
+            assert!(world.set_look(entity, slot::MAIN_HAND_OPTION_1, look));
+            show(&mut world, None);
+            show(&mut world, Some(skin));
+            assert_eq!(sword_look(&world).skin_dye, OLD);
+        }
+
+        const STORE_COLOR: u8 = 148;
+        const STORE_DYE: &str = "gold_dye";
+
+        #[test]
+        fn a_store_dye_comes_off_the_account_for_worn_and_bag_items() {
+            let mut world = world();
+            let entity = world.by_connection[&connection(1)];
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .balances
+                .consumables
+                .insert(STORE_DYE.to_owned(), 3);
+            let held = |world: &SimWorld| {
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .balances
+                    .consumables[STORE_DYE]
+            };
+            let gold = [STORE_COLOR, STORE_COLOR, 0, 0];
+            world.transmog_call(
+                &connection(1),
+                TransmogClientMsg::PaperdollDye {
+                    header: header(),
+                    entries: vec![nw_messages::DyeEntry {
+                        slot: slot::MAIN_HAND_OPTION_1,
+                        dye: gold,
+                        skin: None,
+                    }],
+                    bag_slots: Vec::new(),
+                },
+            );
+            assert_eq!(sword_look(&world).dye, gold);
+            assert_eq!(held(&world), 1);
+            let of_bag = |dye| TransmogClientMsg::InventoryItemDye {
+                header: header(),
+                slot: 0,
+                dye,
+                skin: None,
+                bag_slots: Vec::new(),
+            };
+            let bag_dye = |world: &SimWorld| {
+                let player = world.world.get::<Player>(entity).expect("player");
+                player
+                    .gear
+                    .as_ref()
+                    .and_then(|gear| gear.bag_look(0))
+                    .expect("item")
+                    .1
+                    .dye
+            };
+            // Two are too many: nothing changes. One is there.
+            world.transmog_call(&connection(1), of_bag(gold));
+            assert_eq!((bag_dye(&world), held(&world)), ([0; DYE_BYTES], 1));
+            world.transmog_call(&connection(1), of_bag([STORE_COLOR, 0, 0, 0]));
+            assert_eq!(bag_dye(&world), [STORE_COLOR, 0, 0, 0]);
+            assert_eq!(held(&world), 0);
+            let paid: Vec<_> = world
+                .take_store_grants()
+                .into_iter()
+                .map(|grant| (grant.entitlement, grant.kind))
+                .collect();
+            let spend = |amount| {
+                let kind = crate::world::store_purchase::GrantKind::Spend { amount };
+                (STORE_DYE.to_owned(), kind)
+            };
+            assert_eq!(paid, [spend(2), spend(1)]);
+        }
+
+        #[test]
         fn a_dye_takes_one_dye_item_per_new_color() {
             let mut world = world();
             let dye = |dye| TransmogClientMsg::PaperdollDye {
                 header: header(),
-                entries: vec![DyeEntry {
+                entries: vec![nw_messages::DyeEntry {
                     slot: slot::MAIN_HAND_OPTION_1,
                     dye,
                     skin: None,
                 }],
-                extra: 0,
                 bag_slots: vec![0],
             };
             world.transmog_call(&connection(1), dye([DYE_COLOR, DYE_COLOR, 0, 0]));
@@ -938,7 +1487,7 @@ mod tests {
                 bag.elements[0].sync_reason, SYNC_CRAFT_USED,
                 "retail Hive_Dye 232.245 s"
             );
-            // A store color and too few dyes change nothing.
+            // A color no dye holds and too few dyes change nothing.
             world.transmog_call(&connection(1), dye([9, 0, 0, 0]));
             world.transmog_call(&connection(1), dye([DYE_COLOR; DYE_BYTES]));
             assert_eq!(sword_look(&world).dye, [DYE_COLOR, DYE_COLOR, 0, 0]);

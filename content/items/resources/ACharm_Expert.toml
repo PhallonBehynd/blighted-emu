@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_Expert"
+base = "PerkCharm_PvP_ArmorPenetration_OnHeadshot"
+socket_type = "Offense"
+perk_bucket = "ACB_Expert"

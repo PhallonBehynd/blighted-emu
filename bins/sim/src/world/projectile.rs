@@ -62,6 +62,16 @@ const HEAD_SHARE: f32 = 0.15;
 /// is 2 mm (retail's rain opened 0.01 m from the look's meeting with the floor).
 const TERRAIN_HALVINGS: u32 = 8;
 
+/// The flat indices in the ranged attack database ([`nw_content::shot_entities`]) of the player
+/// shots that go on through the bodies they hit: `Bow` / `PenetratingShot`, `PenetratingShotA1`
+/// and `PenetratingShotA2`, and `Musket` / `Basic`, `Basic_Ranged`, `ChargedShot`,
+/// `ChargedShot_CleanPowder` and `ChargedShot_PowerRange` (build 25810808). Observed: their
+/// `m_collideWithFilterStr` is `PhysicsParticles_StaticsAndDynamics`, the other arrows' is empty.
+/// Inferred: that filter leaves out the bodies; the Penetrating Shot's text says it hurts "all
+/// targets they pass through along their path". Player report 2026-12-28 (musket). The void
+/// gauntlet's heavy bolt has the filter too, with no text that says so: left as it was.
+const PIERCING_ATTACKS: [u64; 8] = [255, 256, 257, 296, 297, 298, 299, 300];
+
 /// How a projectile or hit scan of one attack meets bodies.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Shot {
@@ -199,6 +209,8 @@ pub(super) struct ProjectileFlight {
     volume: Option<MetVolume>,
     /// The slot key of its projectile entity ([`super::shot_entity`]), when it has one.
     entity: Option<u64>,
+    /// It is a further body of a piercing shot: no attack of its own for the attack interval.
+    further: bool,
 }
 
 /// A flight of `flight_s` seconds in whole milliseconds.
@@ -223,6 +235,9 @@ pub(super) struct AimLine {
 
 /// Half of a height.
 const HALF: f32 = 0.5;
+/// The most a shot at a locked body is aimed above it to make up for its fall, metres per metre
+/// of its way: 45 degrees (this server's own).
+const MAX_LOB: f32 = 1.0;
 
 impl AimLine {
     /// The line of a shot from a shooter standing at `from`: to the point under the crosshair
@@ -457,12 +472,57 @@ impl SimWorld {
         let shot_places = self.shot_places(places, position, aim);
         let places = shot_places.as_slice();
         let met = first_on_line(&shot, position, aim, places);
+        // A piercing shot's entity flies on to the last body it reaches; the ones before it are
+        // hit on the way.
+        let (met, passed) = if self.pierces(hit.damage_id) {
+            self.pierced(&shot, (position, aim), met, places)
+        } else {
+            (met, Vec::new())
+        };
         let end = self.on_quest_object(
             attacker,
             self.shot_stop(&shot, (position, aim), met, places),
         );
-        tracing::debug!(attacker = ?attacker, damage_id = ?hit.damage_id, ?aim, end = ?end, "player cast");
+        // A player's report of 2026-12-25: the Splitting Grenade lands at the thrower's feet.
+        if hit
+            .damage_id
+            .is_some_and(|row| row.starts_with("Blunderbuss_ZeroDamage"))
+        {
+            tracing::info!(
+                ?attacker,
+                damage_id = ?hit.damage_id,
+                ?position,
+                ?aim,
+                ?end,
+                bodies = places.len(),
+                "grenade thrown"
+            );
+        } else {
+            tracing::debug!(attacker = ?attacker, damage_id = ?hit.damage_id, ?aim, end = ?end, "player cast");
+        }
         let entity = self.shot_entity_of(attacker, &shot, &hit, (position, aim), now_ms);
+        if let Some(shooter) = self.by_connection.get(attacker).copied() {
+            self.pass_through(
+                shooter,
+                (&shot, hit.damage_id),
+                (position, aim),
+                end,
+                now_ms,
+            );
+        }
+        let first_flight = self.projectile_flights.len();
+        for (target, flight_s) in passed {
+            let hit = ShotHit {
+                headshot: meets_head(&shot, (position, aim), target, places),
+                volume: self.line_volume(&shot, (position, aim), target, places),
+                ..hit
+            };
+            self.launch(attacker, (shot, hit), (target, None), flight_s, now_ms);
+        }
+        let pierced = self.projectile_flights.len() > first_flight;
+        for flight in self.projectile_flights.iter_mut().skip(first_flight + 1) {
+            flight.further = true;
+        }
         match end {
             ShotEnd::Body { target, flight_s } => {
                 let headshot = meets_head(&shot, (position, aim), target, places);
@@ -481,6 +541,9 @@ impl SimWorld {
                     flight_s,
                     now_ms,
                 );
+                if pierced && let Some(last) = self.projectile_flights.last_mut() {
+                    last.further = true;
+                }
                 (Vec::new(), end)
             }
             ShotEnd::Level { stop, flight_s } => {
@@ -489,6 +552,40 @@ impl SimWorld {
             }
             ShotEnd::Free => (vec![Ok(AttackOutcome::Missed)], end),
         }
+    }
+
+    /// Whether the player's shot with the hit row `damage_id` goes on through the bodies it hits
+    /// ([`PIERCING_ATTACKS`]).
+    fn pierces(&self, damage_id: Option<&str>) -> bool {
+        damage_id
+            .and_then(|row| self.content.shot_entities.of(row))
+            .is_some_and(|shot| PIERCING_ATTACKS.contains(&shot.ranged_attack))
+    }
+
+    /// The bodies a piercing `shot` from `position` along `aim` hits, whose first is `met`: the
+    /// last one that no solid of the level stands before ([`SimWorld::shot_stop`]), and those
+    /// before it, nearest first, each with its flight time.
+    fn pierced(
+        &self,
+        shot: &Shot,
+        (position, aim): (Position, AimLine),
+        met: Option<(u64, f32)>,
+        places: &[(u64, Position, Capsule)],
+    ) -> (Option<(u64, f32)>, Vec<(u64, f32)>) {
+        let mut on_line = Vec::new();
+        let mut left = places.to_vec();
+        let mut next = met;
+        while let Some((target, flight_s)) = next {
+            let end = self.shot_stop(shot, (position, aim), next, places);
+            if !matches!(end, ShotEnd::Body { .. }) {
+                break;
+            }
+            on_line.push((target, flight_s));
+            left.retain(|(body, _, _)| *body != target);
+            next = first_on_line(shot, position, aim, &left);
+        }
+        // Without a free body the shot ends as any other: on the solid before the first.
+        on_line.pop().map_or((met, Vec::new()), |last| (Some(last), on_line))
     }
 
     /// `end` of a shot of the player of `attacker`, with a stop on a solid of a quest object
@@ -682,12 +779,29 @@ impl SimWorld {
                 .map(|(effects, source)| (effects.to_vec(), source)),
             headshot: hit.headshot,
             volume: hit.volume,
+            further: false,
         });
     }
 
+    /// The place and body of the lock of `aim` when it is among `bodies`.
+    pub(super) fn locked_body(
+        aim: Aim,
+        bodies: &[(u64, Position, Capsule)],
+    ) -> Option<(Position, Capsule)> {
+        let target = aim.lock_target?;
+        bodies
+            .iter()
+            .find(|(body, _, _)| *body == target)
+            .map(|(_, at, body)| (*at, *body))
+    }
+
     /// The line of `shot` that a player standing at `from` fires with `aim` (`bodies`: the mobs
-    /// and foes it can meet): along the yaw of a lock and the camera's pitch; else to the aim
-    /// point of the input; else to the point under the crosshair of the input's camera
+    /// and foes it can meet): to the middle of the body a lock is on when it is among `bodies`
+    /// (Inferred; with the camera's pitch a locked throw at a mob on lower or higher ground, or
+    /// from a camera over the shoulder, went into the floor: live 2026-12-26 11:53:29 to
+    /// 11:53:45, four hatchet throws, no hit), above it by what the shot falls on its way (at
+    /// most [`MAX_LOB`]); without that body along the camera's angles; else to the aim point of
+    /// the input; else to the point under the crosshair of the input's camera
     /// ([`SimWorld::crosshair_point`], module doc **Crosshair**); else along the camera's
     /// angles. `None` without a yaw or a pitch.
     pub(super) fn shot_aim(
@@ -698,7 +812,18 @@ impl SimWorld {
     ) -> Option<AimLine> {
         let yaw = Self::aim_yaw(aim.lock_target, aim.facing, from, bodies);
         let unlocked = aim.lock_target.is_none();
-        let point = aim.point.filter(|_| unlocked).or_else(|| {
+        let locked_on = Self::locked_body(aim, bodies).map(|(at, body)| {
+            let along_m = from.horizontal_distance(at);
+            let drop_m = shot
+                .flight
+                .and_then(|flight| Some(flight.drop_at(flight.time_to(along_m)?)))
+                .unwrap_or_default();
+            Position {
+                z: at.z + body.height_m * HALF + drop_m.min(along_m * MAX_LOB),
+                ..at
+            }
+        });
+        let point = locked_on.or(aim.point.filter(|_| unlocked)).or_else(|| {
             let camera = aim.camera.filter(|_| unlocked)?;
             let look = AimLine {
                 yaw: aim.facing?,
@@ -737,7 +862,12 @@ impl SimWorld {
         Some((
             place,
             AimLine {
-                pitch: line.pitch - launch.pitch_deg.to_radians(),
+                pitch: if Self::locked_body(aim, bodies).is_some() {
+                    // Its line already makes up for the fall ([`SimWorld::shot_aim`]).
+                    line.pitch
+                } else {
+                    line.pitch - launch.pitch_deg.to_radians()
+                },
                 ..line
             },
         ))
@@ -841,7 +971,7 @@ impl SimWorld {
                 };
                 // Only the target it flew to takes it on the head; the splash does not.
                 let pace = Pace {
-                    paced,
+                    paced: paced && !flight.further,
                     headshot: paced && flight.headshot,
                     input: true,
                     volume: flight.volume.filter(|_| paced),
@@ -926,6 +1056,10 @@ impl SimWorld {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::collections::BTreeMap;
+
+    use nw_content::player_attacks::{AttackHit, BasicAttack};
+
     use super::*;
 
     const FROM: Position = Position {
@@ -1001,6 +1135,33 @@ pub(super) mod tests {
             Some(7),
             "the yaw convention of yaw_toward"
         );
+    }
+
+    /// Player report 2026-12-28: a musket shot stopped at the first of two enemies in line.
+    #[test]
+    fn a_piercing_shot_reaches_every_body_on_its_line() {
+        let world = world_on(SolidFloor(FROM.z - 0.01));
+        let bodies = [
+            (1, at(0.0, 15.0), BODY),
+            (2, at(0.2, 8.0), BODY),
+            (3, at(3.0, 5.0), BODY),
+            (4, at(0.0, 20.0), BODY),
+        ];
+        let met = first_on_line(&ARROW, FROM, NORTH, &bodies);
+        let (last, before) = world.pierced(&ARROW, (FROM, NORTH), met, &bodies);
+        assert_eq!(last.map(|(body, _)| body), Some(4));
+        assert_eq!(before.iter().map(|(body, _)| *body).collect::<Vec<_>>(), [2, 1]);
+        assert!(before[0].1 < before[1].1 && before[1].1 < last.expect("last").1);
+        // A lone body is hit as by any other shot; no body, no hit.
+        let lone = &bodies[..1];
+        let met = first_on_line(&ARROW, FROM, NORTH, lone);
+        assert_eq!(world.pierced(&ARROW, (FROM, NORTH), met, lone), (met, Vec::new()));
+        assert_eq!(world.pierced(&ARROW, (FROM, NORTH), None, &[]), (None, Vec::new()));
+        // Aimed into the floor before the second body: only the first.
+        let down = AimLine { yaw: 0.0, pitch: 0.09 };
+        let met = first_on_line(&ARROW, FROM, down, &bodies);
+        let (last, before) = world.pierced(&ARROW, (FROM, down), met, &bodies);
+        assert_eq!((last.map(|(body, _)| body), before), (Some(2), Vec::new()));
     }
 
     #[test]
@@ -1528,13 +1689,25 @@ pub(super) mod tests {
             lock_target: Some(1),
             ..live_aim(1.0, 0.1, camera)
         };
+        let line = world
+            .shot_aim(&ARROW, (FROM, locked), &bodies)
+            .expect("aim");
+        let flight = ARROW.flight.expect("flies");
+        let drop_m = flight.drop_at(flight.time_to(6.0).expect("gets there"));
+        let rise_m = (BODY.height_m - PLAYER_CAPSULE.height_m) * HALF + drop_m;
+        assert!(line.yaw.abs() < 1e-6, "toward the lock: {line:?}");
+        assert!(
+            (line.pitch + (rise_m / 6.0).atan()).abs() < 1e-5,
+            "at the middle of the locked body, not along the camera's pitch: {line:?}"
+        );
+        let gone = world.shot_aim(&ARROW, (FROM, locked), &[]);
         assert_eq!(
-            world.shot_aim(&ARROW, (FROM, locked), &bodies),
+            gone,
             Some(AimLine {
-                yaw: 0.0,
+                yaw: 1.0,
                 pitch: 0.1
             }),
-            "toward the lock with the camera's pitch"
+            "along the camera when the locked body is not there"
         );
         let pointed = Aim {
             point: Some(at(3.0, 6.0)),
@@ -1551,6 +1724,197 @@ pub(super) mod tests {
             world.shot_aim(&ARROW, (FROM, Aim::default()), &bodies),
             None
         );
+    }
+
+    /// Live 2026-12-26 11:53:29: a hatchet thrown with a lock went into the floor a few metres
+    /// ahead. A locked shot meets its target on level, lower and higher ground, whatever the
+    /// camera's pitch.
+    #[test]
+    fn a_locked_shot_meets_its_target_whatever_the_camera_pitch() {
+        let world = wall_world();
+        for height_m in [-3.0, 0.0, 3.0] {
+            for pitch in [-0.3, 0.0, 0.35] {
+                let target = Position {
+                    z: FROM.z + height_m,
+                    ..at(0.0, 9.0)
+                };
+                let bodies = [(1, target, BODY)];
+                let camera = Position {
+                    z: FROM.z + 1.7,
+                    ..at(0.0, -4.0)
+                };
+                let locked = Aim {
+                    lock_target: Some(1),
+                    ..live_aim(0.4, pitch, camera)
+                };
+                let line = world
+                    .shot_aim(&ARROW, (FROM, locked), &bodies)
+                    .expect("aim");
+                assert!(
+                    first_on_line(&ARROW, FROM, line, &bodies).is_some(),
+                    "{height_m} m higher, camera pitch {pitch}: {line:?}"
+                );
+            }
+        }
+    }
+
+    /// Every attack of `value` (a weapon table's JSON) with its cases, and every flying spell,
+    /// into `attacks` and `spells`.
+    fn collect_attacks(
+        value: &serde_json::Value,
+        attacks: &mut BTreeMap<String, BasicAttack>,
+        spells: &mut BTreeMap<String, Shot>,
+    ) {
+        match value {
+            serde_json::Value::Array(list) => {
+                for value in list {
+                    collect_attacks(value, attacks, spells);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if map.contains_key("action")
+                    && map.contains_key("damage_row")
+                    && let Ok(attack) = serde_json::from_value::<BasicAttack>(value.clone())
+                {
+                    let cases = attack.hit_cases.iter().map(|case| BasicAttack {
+                        damage_row: case.damage_row.clone(),
+                        hit: case.hit.clone(),
+                        ..attack.clone()
+                    });
+                    for attack in std::iter::once(attack.clone()).chain(cases) {
+                        let hit = serde_json::to_string(&attack.hit).expect("json");
+                        let name = format!(
+                            "{} {} #{:08x}",
+                            attack.damage_row,
+                            attack.fragment,
+                            nw_formats::objectstream::lowercase_crc32(&hit)
+                        );
+                        attacks.entry(name).or_insert(attack);
+                    }
+                }
+                if let (Some(id), Some(projectile)) = (map.get("id"), map.get("projectile"))
+                    && let Ok(projectile) = serde_json::from_value::<
+                        nw_content::player_abilities::SpellProjectile,
+                    >(projectile.clone())
+                {
+                    let shot = projectile
+                        .flight
+                        .map_or(Shot::hit_scan(projectile.range_m), |flight| {
+                            Shot::projectile(projectile.range_m, projectile.radius_m, flight)
+                        });
+                    spells.insert(format!("spell {id}"), shot);
+                }
+                // The spells inside another open where it ends: nobody aims them.
+                for (_, value) in map
+                    .iter()
+                    .filter(|(key, _)| *key != "secondary" && *key != "tertiary")
+                {
+                    collect_attacks(value, attacks, spells);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every attack of every weapon and skill of the content's tables, by row, fragment and hit;
+    /// and every flying spell.
+    pub(in crate::world) fn every_attack() -> (BTreeMap<String, BasicAttack>, BTreeMap<String, Shot>)
+    {
+        let layout = nw_content::layout::repo_layout();
+        let (mut attacks, mut spells) = Default::default();
+        for file in [
+            nw_content::layout::PLAYER_ATTACKS,
+            nw_content::layout::PLAYER_CAGE,
+        ] {
+            let text = std::fs::read_to_string(layout.file(file)).expect("weapon table");
+            let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+            collect_attacks(&value, &mut attacks, &mut spells);
+        }
+        (attacks, spells)
+    }
+
+    /// The user's request of 2026-12-26: every shot and flying spell of every weapon meets the
+    /// locked body, near and far, on level, lower and higher ground, with the camera off to
+    /// the side, up or down, a second body beside it.
+    #[test]
+    fn every_weapon_s_locked_shot_hits_the_locked_target() {
+        let (attacks, mut shots) = every_attack();
+        for (name, attack) in attacks {
+            match attack.hit {
+                AttackHit::Projectile {
+                    range_m,
+                    radius_m,
+                    flight,
+                    ..
+                } => {
+                    shots.insert(name, Shot::projectile(range_m, radius_m, flight));
+                }
+                AttackHit::HitScan { range_m, .. } => {
+                    shots.insert(name, Shot::hit_scan(range_m));
+                }
+                AttackHit::Melee { .. } => {}
+            }
+        }
+        assert!(shots.len() > 60, "{} shots", shots.len());
+        // The floor the target stands on, or the shooter's when that is lower.
+        let level = world_on(SolidFloor(FROM.z - 0.01));
+        let low = world_on(SolidFloor(FROM.z - 3.01));
+        let (mut tried, mut failed) = (0, BTreeMap::new());
+        for (name, shot) in &shots {
+            for along_m in [2.0, 5.0, 9.0, 15.0, 25.0, 40.0] {
+                if along_m > shot.end().0 {
+                    continue;
+                }
+                for height_m in [-3.0_f32, 0.0, 3.0] {
+                    if height_m.abs() > along_m * HALF {
+                        continue;
+                    }
+                    let world = if height_m < 0.0 { &low } else { &level };
+                    for (yaw, pitch) in [(0.0, 0.0), (0.4, 0.35), (-0.4, -0.3), (3.0, 0.8)] {
+                        let target = Position {
+                            z: FROM.z + height_m,
+                            ..at(0.0, along_m)
+                        };
+                        let beside = Position {
+                            z: FROM.z + height_m,
+                            ..at(3.5, along_m)
+                        };
+                        let bodies = [(1, beside, BODY), (2, target, BODY)];
+                        let camera = Position {
+                            z: FROM.z + 1.7,
+                            ..at(0.5, -4.0)
+                        };
+                        let locked = Aim {
+                            lock_target: Some(2),
+                            ..live_aim(yaw, pitch, camera)
+                        };
+                        let (from, line) = world
+                            .launch_aim(shot, (FROM, locked), &bodies)
+                            .expect("aim");
+                        let met = first_on_line(shot, from, line, &bodies);
+                        let end = world.shot_stop(shot, (from, line), met, &bodies);
+                        tried += 1;
+                        if !matches!(end, ShotEnd::Body { target: 2, .. }) {
+                            failed
+                                .entry(name.clone())
+                                .or_insert_with(Vec::new)
+                                .push(format!(
+                                    "{along_m} m, {height_m} m up, camera {yaw}/{pitch}: {end:?}"
+                                ));
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "locked shots: {} kinds, {tried} tries, {} kinds fail",
+            shots.len(),
+            failed.len()
+        );
+        for (name, cases) in &failed {
+            println!("LOCKFAIL {name}: {} x, first {}", cases.len(), cases[0]);
+        }
+        assert!(failed.is_empty());
     }
 
     /// The life staff's light orb (`Spell_LifeStaff_Light_Projectile_Heal`, build 25810808:

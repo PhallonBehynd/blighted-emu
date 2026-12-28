@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_ElementalAffinity"
+base = "PerkCharm_PvP_ArmorPenetration_OnBackstab"
+notes = "@place-of:MeasuringVesselT2"
+name = "@AC_ElementalAffinity"
+description = "@AD_ElementalAffinity"
+icon_path = "lyshineui/images/icons/items/weapon/1hclubt5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/1hclubt5.png"
+weight = 0.0

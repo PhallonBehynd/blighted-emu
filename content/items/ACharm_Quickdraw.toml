@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Quickdraw"
+base = "PerkCharm_PotionHeal"
+notes = "@place-of:BoarTuskT3"
+name = "@AC_Quickdraw"
+description = "@AD_Quickdraw"
+icon_path = "lyshineui/images/icons/items/consumable/foodminert3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodminert3.png"
+weight = 0.0

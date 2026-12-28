@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
+use nw_content::character_points::{STATION_FEE_BONUS, station_fee_discount, territory_pool_crc};
 use nw_content::crafting::{
     IngredientGearScore, IngredientKind, Recipe, RecipeDetails, Recipes, StructureCosts,
 };
@@ -37,7 +38,7 @@ use nw_messages::crafting_state::{CraftingCooldown, CraftingState};
 use nw_messages::entity_ids::gde_ref_of;
 use nw_messages::facet::component;
 use nw_messages::item_descriptor::ItemDescriptor;
-use nw_messages::items::{FIRST_VERSION, SYNC_CRAFT_USED, SYNC_CRAFTED};
+use nw_messages::items::{FIRST_VERSION, SYNC_CRAFTED};
 use nw_messages::keyed_list::KeyedList;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
@@ -117,6 +118,11 @@ pub(super) struct Stations {
     /// The state changes of camps for the viewers that have their card: by slot key, the
     /// changed members and the ticks left that send them.
     changes: BTreeMap<u64, (Vec<BundleMember>, u8)>,
+    /// The camps every player of the sim gets, however far ([`Stations::show_everywhere`]).
+    everywhere: std::collections::BTreeSet<u64>,
+    /// The camps a player gets only once it has been in the game for a while
+    /// ([`Stations::show_late`]).
+    late: std::collections::BTreeSet<u64>,
 }
 
 /// How many ticks send a camp's state change to the viewers that have its card. Retail sent
@@ -292,6 +298,8 @@ impl Stations {
             camps: BTreeMap::new(),
             camps_placed: 0,
             changes: BTreeMap::new(),
+            everywhere: std::collections::BTreeSet::new(),
+            late: std::collections::BTreeSet::new(),
         }
     }
 
@@ -322,8 +330,31 @@ impl Stations {
         number
     }
 
+    /// Every player of the sim gets the camp of slot key `number`, at any distance: an
+    /// instance's game mode entity, whose objective is the run's task list on the screen (it
+    /// went away 100 m from the entrance, Amrine 2026-12-24).
+    pub(super) fn show_everywhere(&mut self, number: u64) {
+        self.everywhere.insert(number);
+    }
+
+    /// The camp of slot key `number` goes only to players that have been in the game for a while
+    /// (`super::LATE_ENTITY_MS`): an expedition's game mode entity. User reports 2026-12-24 and
+    /// 2026-12-26: the task list showed after the player had left the entity's view and come
+    /// back, and never when the entity came once, right at the entry. Inferred: the client's
+    /// objective code is not up yet then.
+    pub(super) fn show_late(&mut self, number: u64) {
+        self.late.insert(number);
+    }
+
+    /// Whether the camp of slot key `number` waits ([`Self::show_late`]).
+    pub(super) fn is_late(&self, number: u64) -> bool {
+        self.late.contains(&number)
+    }
+
     /// Takes the camp of slot key `number` away: it leaves every view.
     pub(super) fn remove_camp(&mut self, number: u64) {
+        self.everywhere.remove(&number);
+        self.late.remove(&number);
         self.camps.remove(&number);
         self.changes.remove(&number);
     }
@@ -376,7 +407,7 @@ impl Stations {
             .chain(
                 self.camps
                     .iter()
-                    .filter(move |(_, camp)| near(camp))
+                    .filter(move |(number, camp)| near(camp) || self.everywhere.contains(number))
                     .map(|(number, _)| *number),
             )
     }
@@ -390,6 +421,9 @@ impl Stations {
             None => self.stations.get(Self::level_index(number)?)?,
         };
         let members = if slot.new {
+            if self.is_late(number) {
+                tracing::info!(number, "the expedition's task list goes to a player");
+            }
             station.members.clone()
         } else {
             self.changes.get(&number)?.0.clone()
@@ -418,6 +452,15 @@ impl Stations {
             None => self.stations.get(Self::level_index(number)?)?,
         };
         Some(&station.members)
+    }
+
+    /// Where the camp or level station with the `GdeRef` `gde_ref` stands.
+    pub(super) fn place_of(&self, gde_ref: &[u8; RAW_ID_LEN]) -> Option<Position> {
+        let number = self.number_of(gde_ref)?;
+        match self.camps.get(&number) {
+            Some(camp) => Some(camp.position),
+            None => Some(self.stations.get(Self::level_index(number)?)?.position),
+        }
     }
 
     /// The level station or camp nearest to `position` whose station type `makes` takes.
@@ -454,6 +497,8 @@ pub(super) struct PendingCraft {
     taken: Vec<Taken>,
     /// The coins it takes at its end.
     fee: u32,
+    /// The azoth it takes at its end.
+    azoth: u32,
     recipe: String,
     item: String,
     /// The items it makes: the recipe's output times the crafts.
@@ -474,6 +519,8 @@ pub(super) struct PendingCraft {
     cooldown: Option<RecipeCooldown>,
     /// The header the answers go to.
     header: FacetHeader,
+    /// The recipe gives no item ([`RecipeDetails::skips_item`]).
+    skips_item: bool,
 }
 
 /// What the player picked for a craft besides the recipe and ingredients (2997).
@@ -508,7 +555,9 @@ enum CraftRefusal {
     RecipeLevel,
     /// The wallet holds less than the fee.
     Fee,
-    /// The bag lacks an ingredient.
+    /// The azoth balance holds less than the recipe's azoth.
+    Azoth,
+    /// The bag, with every storage chest, lacks an ingredient.
     Ingredient,
     /// The player lacks the recipe's required achievement, has its hiding one, or has the one
     /// it unlocks and that blocks a recraft.
@@ -601,7 +650,7 @@ impl SimWorld {
                     .allows(&recipe.id, cooldown, crafts, now_ns)
             })
         });
-        let charged = station_fee(&details, crafts);
+        let charged = self.fee_for(entity, &details, crafts, fee);
         if fee != charged {
             tracing::debug!(
                 player = number,
@@ -611,10 +660,13 @@ impl SimWorld {
             );
         }
         let perk_items = self.perk_items_of(entity, &recipe.item, choice, details.max_perk_items);
+        let azoth = details.azoth.saturating_mul(crafts);
         let taken = if !open {
             Err(CraftRefusal::Locked)
         } else if !cooled {
             Err(CraftRefusal::Cooldown)
+        } else if self.azoth_balance(entity) < azoth {
+            Err(CraftRefusal::Azoth)
         } else if level_reached {
             self.ingredients_of(entity, &recipe, crafts, picked, &perk_items, charged)
         } else {
@@ -640,6 +692,7 @@ impl SimWorld {
             number,
             taken,
             fee: charged,
+            azoth,
             recipe: recipe.id.clone(),
             item: recipe.item,
             quantity: recipe.quantity.saturating_mul(crafts.saturating_add(bonus)),
@@ -650,6 +703,7 @@ impl SimWorld {
             roll,
             achievements,
             cooldown: details.cooldown,
+            skips_item: details.skips_item,
         });
     }
 
@@ -711,11 +765,7 @@ impl SimWorld {
         let limit = allowed.map_or(PERK_SLOTS, |allowed| {
             usize::try_from(allowed).unwrap_or(PERK_SLOTS)
         });
-        let carried: Vec<String> = gear
-            .carried()
-            .into_iter()
-            .map(|carried| carried.item_id)
-            .collect();
+        let carried = craft_items(gear);
         choice
             .perk_items
             .iter()
@@ -843,7 +893,7 @@ impl SimWorld {
             return Err(CraftRefusal::Ingredient);
         };
         let mut takes =
-            bag_stacks(gear, recipes, recipe, crafts, picked).ok_or(CraftRefusal::Ingredient)?;
+            craft_stacks(gear, recipes, recipe, crafts, picked).ok_or(CraftRefusal::Ingredient)?;
         for perk_item in perk_items {
             let needed = takes
                 .iter()
@@ -851,7 +901,7 @@ impl SimWorld {
                 .map(|(_, quantity, _)| quantity)
                 .sum::<u32>()
                 .saturating_add(crafts);
-            if gear.bag_count(perk_item) < needed {
+            if gear.craft_count(perk_item) < needed {
                 return Err(CraftRefusal::Ingredient);
             }
             takes.push((perk_item.clone(), crafts, false));
@@ -887,12 +937,12 @@ impl SimWorld {
         }
         if needed
             .iter()
-            .any(|(item, quantity)| gear.bag_count(item) < *quantity)
+            .any(|(item, quantity)| gear.craft_count(item) < *quantity)
         {
             return Err(CraftRefusal::Ingredient);
         }
         for (item, quantity, _) in taken {
-            gear.take_as(item, (*quantity, SYNC_CRAFT_USED), ItemReason::Craft);
+            gear.take_for_craft(item, *quantity);
         }
         let (carried, stored) = (gear.carried(), gear.stored_stacks());
         let used: Vec<&str> = needed.iter().map(|(item, _)| *item).collect();
@@ -902,6 +952,43 @@ impl SimWorld {
             player.set_coins(coins, CoinReason::Craft);
         }
         Ok(())
+    }
+
+    /// The fee player `entity` pays for `crafts` crafts of a recipe of `details` when its client
+    /// shows `shown`: the station fee less the discount of its standing points
+    /// ([`station_fee_discount`]) in the territory it is in. The client's own number is taken
+    /// when it is within a coin of that, for how it rounds is not known; never above the full
+    /// fee, and any other number gets ours.
+    fn fee_for(&mut self, entity: Entity, details: &RecipeDetails, crafts: u32, shown: u32) -> u32 {
+        let full = station_fee(details, crafts);
+        let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
+            return full;
+        };
+        let territory = self.current_territory(number);
+        let points =
+            territory
+                .zip(self.world.get::<Player>(entity))
+                .map_or(0, |(territory, player)| {
+                    player.masteries.territory_point_level(
+                        territory_pool_crc(&territory),
+                        lowercase_crc32(STATION_FEE_BONUS),
+                    )
+                });
+        if full == 0 || points == 0 {
+            return full;
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a share below 1 of a u32"
+        )]
+        let reduced = (f64::from(full) * (1.0 - station_fee_discount(points))).round() as u32;
+        let reduced = reduced.max(1);
+        if shown > 0 && shown <= full && shown.abs_diff(reduced) <= 1 {
+            shown
+        } else {
+            reduced
+        }
     }
 
     /// The station fee of one craft of `recipe` when the wallet of player `entity` holds less:
@@ -932,12 +1019,19 @@ impl SimWorld {
             let Some(entity) = self.player_by_number(craft.number) else {
                 continue;
             };
-            if let Err(refusal) = self.take_stacks(entity, &craft.taken, craft.fee) {
+            let paid = if self.azoth_balance(entity) < craft.azoth {
+                Err(CraftRefusal::Azoth)
+            } else {
+                self.take_stacks(entity, &craft.taken, craft.fee)
+            };
+            if let Err(refusal) = paid {
                 tracing::debug!(player = craft.number, recipe = %craft.recipe, ?refusal, "craft failed at its end");
                 self.send_idle(entity, craft.header);
                 continue;
             }
+            self.spend_azoth(entity, craft.azoth);
             match &craft.roll {
+                _ if craft.skips_item => {}
                 Some(roll) => {
                     let content = Arc::clone(&self.content);
                     let dice = &mut self.dice;
@@ -1007,6 +1101,18 @@ impl SimWorld {
                     count: craft.quantity,
                 },
             );
+            if !craft.skips_item
+                && self.content.market_file.is_some()
+                && self.content.trading.by_id(&craft.item).is_some()
+                && let Some(player) = self.world.get::<Player>(entity)
+            {
+                let character = player.character;
+                self.economy_job(super::economy::EconomyJob::NoteCrafted {
+                    character,
+                    item_id: craft.item.clone(),
+                    units: craft.quantity,
+                });
+            }
             for achievement in &craft.achievements {
                 self.earn_achievement(craft.number, achievement, now_ms);
             }
@@ -1082,41 +1188,49 @@ impl SimWorld {
     }
 }
 
-/// Queues the crafting state of `player` with its recipe cooldown counts when `sent` calls for
-/// it: after a change, or at a spawn with counts (retail's login state lists them; with none it
-/// sends no `m_cooldowns`).
-/// The stacks of `gear`'s bag that `crafts` of `recipe` (of `recipes`) take: for each
-/// ingredient, the item of `picked` that fits it, else the first carried one that fits; `None`
-/// when the bag lacks one.
-pub(super) fn bag_stacks(
+/// The item ids a craft can use: the bag's first, then those of every storage chest.
+fn craft_items(gear: &Gear) -> Vec<String> {
+    let bag = gear.bag_stacks().into_iter().map(|(_, item, _, _)| item);
+    let stored = gear.stored_stacks().into_iter().map(|(item, _, _, _)| item);
+    bag.chain(stored).collect()
+}
+
+/// The stacks that `crafts` of `recipe` (of `recipes`) take from `gear`'s bag and
+/// storage chests (the client counts the stored items too, and a server that looked in the bag
+/// alone refused the craft, "Crafting attempt failed", 2026-12-24): for each ingredient, the item of `picked` that fits it,
+/// else the first one that fits and is enough; `None` when one is lacking.
+fn craft_stacks(
     gear: &Gear,
     recipes: &Recipes,
     recipe: &Recipe,
     crafts: u32,
     picked: &[CraftIngredient],
 ) -> Option<Vec<Taken>> {
-    let carried: Vec<String> = gear
-        .carried()
-        .into_iter()
-        .map(|item| item.item_id)
-        .collect();
+    let items = craft_items(gear);
     recipe
         .ingredients
         .iter()
         .map(|ingredient| {
             let needed = ingredient.quantity.saturating_mul(crafts);
-            let fits = |item: &&String| recipes.fits(ingredient, item);
-            let chosen = carried
+            let enough =
+                |item: &&String| recipes.fits(ingredient, item) && gear.craft_count(item) >= needed;
+            let chosen = items
                 .iter()
-                .filter(fits)
-                .find(|item| picked.iter().any(|pick| pick.item == lowercase_crc32(item)))
-                .or_else(|| carried.iter().find(fits))?;
+                .filter(|item| recipes.fits(ingredient, item))
+                .find(|item| picked.iter().any(|pick| pick.item == lowercase_crc32(item)));
+            let chosen = match chosen {
+                Some(item) => Some(item).filter(enough),
+                None => items.iter().find(enough),
+            }?;
             let category = matches!(ingredient.kind, IngredientKind::Category(_));
-            (gear.bag_count(chosen) >= needed).then(|| (chosen.clone(), needed, category))
+            Some((chosen.clone(), needed, category))
         })
         .collect()
 }
 
+/// Queues the crafting state of `player` with its recipe cooldown counts when `sent` calls for
+/// it: after a change, or at a spawn with counts (retail's login state lists them; with none it
+/// sends no `m_cooldowns`).
 fn send_recipe_cooldowns(player: &mut Player, sent: LimitsSent) {
     let changed = player.recipe_cooldowns.take_changed();
     let shown = player.recipe_cooldowns.shown();
@@ -1278,6 +1392,33 @@ mod tests {
         );
     }
 
+    /// An expedition's game mode entity reaches a player beyond the view radius (its task list
+    /// left the screen 100 m from the entrance), until it goes.
+    #[test]
+    fn a_camp_shown_everywhere_reaches_a_far_player() {
+        let mut stations = Stations::default();
+        let camp = |_| Station {
+            gde_ref: [1; RAW_ID_LEN],
+            position: NEAR,
+            station_type: String::new(),
+            name: Vec::new(),
+            members: Vec::new(),
+        };
+        let mode = stations.place_camp(camp);
+        stations.place_camp(camp);
+        stations.show_everywhere(mode);
+        let far = Position {
+            x: NEAR.x + RADIUS_M + 1.0,
+            ..NEAR
+        };
+        assert_eq!(
+            stations.numbers_near(far, RADIUS_M).collect::<Vec<_>>(),
+            [mode]
+        );
+        stations.remove_camp(mode);
+        assert_eq!(stations.numbers_near(far, RADIUS_M).count(), 0);
+    }
+
     #[test]
     fn a_station_goes_out_on_view_entry_only_and_names_its_answer() {
         let stations = Stations::build(&[campfire()], &costs(), &TownProps::default());
@@ -1406,6 +1547,108 @@ mod tests {
             .map_or(0, |gear| gear.bag_count(item))
     }
 
+    /// Live 2026-12-24: a player with 2 station fee points saw 181 and paid 200.
+    #[test]
+    fn standing_points_lower_the_station_fee_to_what_the_client_shows() {
+        const FEE_POINTS: u16 = 2;
+        const TERRITORY: u16 = 12;
+        let (mut world, entity) = at_the_smelter(ORE_PER_CRAFT, COINS);
+        let details = RecipeDetails {
+            fee: 200,
+            ..RecipeDetails::default()
+        };
+        let content = Arc::make_mut(&mut world.content);
+        content.progression = std::mem::take(&mut content.progression).with_progressions([
+            nw_content::progression::ProgressionSource {
+                id: TERRITORY.to_string(),
+                max_level: 0,
+                auto_rank_up: false,
+                ranks: vec![(0, 1_000)],
+            },
+        ]);
+        assert_eq!(world.fee_for(entity, &details, 2, 181), 200, "no points");
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.masteries = std::mem::take(&mut player.masteries).with_territory_points(&[(
+                territory_pool_crc("12"),
+                lowercase_crc32(STATION_FEE_BONUS),
+                FEE_POINTS,
+            )]);
+        }
+        world.territory_changed(entity, TERRITORY, true);
+        for (shown, paid) in [(181, 181), (180, 180), (1, 181), (200, 181), (0, 181)] {
+            assert_eq!(
+                world.fee_for(entity, &details, 2, shown),
+                paid,
+                "shown {shown}"
+            );
+        }
+        world.territory_changed(entity, TERRITORY, false);
+        assert_eq!(
+            world.fee_for(entity, &details, 2, 181),
+            200,
+            "another place"
+        );
+    }
+
+    /// Player report 2026-12-24 (`ArmorScrapExtractMetalT2`: 3 scraps and 20 `Azoth_Currency`
+    /// of type `Currency`): the craft was refused, for the server looked for the azoth in the
+    /// bag. It comes from the azoth balance, once per craft; too little refuses the craft.
+    #[test]
+    fn a_craft_s_azoth_comes_from_the_balance() {
+        use nw_content::progression::{AZOTH_PROGRESSION, ProgressionSource};
+        const AZOTH_PER_CRAFT: u32 = 20;
+        const CRAFTS: u32 = 2;
+        for (balance, made, left) in [(50, CRAFTS, 10), (39, 0, 39)] {
+            let (mut world, entity) = at_the_smelter(ORE_PER_CRAFT * CRAFTS, COINS);
+            let content = Arc::make_mut(&mut world.content);
+            content.progression =
+                std::mem::take(&mut content.progression).with_progressions([ProgressionSource {
+                    id: AZOTH_PROGRESSION.to_owned(),
+                    max_level: 0,
+                    auto_rank_up: false,
+                    ranks: vec![(0, 1_000)],
+                }]);
+            let details = RecipeDetails {
+                azoth: AZOTH_PER_CRAFT,
+                ..content.recipes.details(lowercase_crc32(INGOT))
+            };
+            let recipe = content.recipes.get(lowercase_crc32(INGOT)).cloned();
+            content.recipes = Recipes::build([recipe.expect("the recipe")], [])
+                .with_details([(INGOT.to_owned(), details)]);
+            let azoth = content
+                .progression
+                .categorical(AZOTH_PROGRESSION)
+                .cloned()
+                .expect("azoth");
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .masteries
+                .set(&azoth, balance);
+            assert_eq!(world.azoth_balance(entity), balance);
+            world.craft(
+                entity,
+                NUMBER,
+                lowercase_crc32(INGOT),
+                CRAFTS,
+                1,
+                &[],
+                &CraftChoice::default(),
+                NOW,
+            );
+            assert_eq!(
+                world.azoth_balance(entity),
+                balance,
+                "the request takes nothing"
+            );
+            world.crafts_due(NOW + CRAFT_MS);
+            assert_eq!(bag_count(&world, entity, INGOT), made, "balance {balance}");
+            assert_eq!(world.azoth_balance(entity), left, "balance {balance}");
+        }
+    }
+
     #[test]
     fn a_batch_craft_takes_its_fee_and_gives_its_items_and_tradeskill_experience() {
         const CRAFTS: u32 = 2;
@@ -1502,6 +1745,36 @@ mod tests {
             world.quests_of_player(NUMBER)[0].run.is_done("t_smelt"),
             "two crafts, two events"
         );
+    }
+
+    /// Player report 2026-12-26: the research of scraps gave useless notes besides its experience.
+    #[test]
+    fn a_recipe_that_skips_its_item_takes_the_ingredients_and_gives_only_its_event() {
+        const CRAFTS: u32 = 2;
+        for skips_item in [false, true] {
+            let (mut world, entity) = at_the_smelter(ORE_PER_CRAFT * CRAFTS, COINS);
+            let content = Arc::make_mut(&mut world.content);
+            let crc = lowercase_crc32(INGOT);
+            let mut details = content.recipes.details(crc);
+            details.skips_item = skips_item;
+            content.recipes =
+                Recipes::build([content.recipes.get(crc).cloned().expect("recipe")], [])
+                    .with_details([(INGOT.to_owned(), details)]);
+            world.craft(
+                entity,
+                NUMBER,
+                crc,
+                CRAFTS,
+                FEE_PER_CRAFT * CRAFTS,
+                &[],
+                &CraftChoice::default(),
+                NOW,
+            );
+            world.crafts_due(NOW + CRAFT_MS);
+            let made = if skips_item { 0 } else { CRAFTS };
+            assert_eq!(bag_count(&world, entity, INGOT), made, "{skips_item}");
+            assert_eq!(bag_count(&world, entity, ORE), 0, "the ore is used up");
+        }
     }
 
     #[test]
@@ -1603,6 +1876,50 @@ mod tests {
             answers.iter().all(|answer| answer.recipe.is_empty()),
             "idle only"
         );
+    }
+
+    /// A craft takes the bag's ore first, then that of more than one storage chest, with none
+    /// of them open.
+    #[test]
+    fn a_craft_takes_from_every_storage_what_the_bag_lacks() {
+        const SPARE: u32 = 1;
+        let (mut world, entity) = at_the_smelter(ORE_PER_CRAFT + SPARE, COINS);
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            // One ore in a first chest, all but one of the rest in a second.
+            for (storage, quantity) in [([1; RAW_ID_LEN], 1), ([2; RAW_ID_LEN], ORE_PER_CRAFT - 1)]
+            {
+                let (_, _, ore, _) = gear
+                    .bag_stacks()
+                    .into_iter()
+                    .find(|(_, item, _, _)| item == ORE)
+                    .expect("ore");
+                gear.open_storage(storage, true);
+                gear.deposit(ore, quantity).expect("deposit");
+                gear.close_container();
+            }
+            assert_eq!(
+                (gear.bag_count(ORE), gear.craft_count(ORE)),
+                (1, ORE_PER_CRAFT + SPARE)
+            );
+        }
+        world.craft(
+            entity,
+            NUMBER,
+            lowercase_crc32(INGOT),
+            1,
+            FEE_PER_CRAFT,
+            &[],
+            &CraftChoice::default(),
+            NOW,
+        );
+        world.crafts_due(NOW + CRAFT_MS);
+        assert_eq!(bag_count(&world, entity, INGOT), 1);
+        let player = world.world.get::<Player>(entity).expect("player");
+        let gear = player.gear.as_ref().expect("gear");
+        assert_eq!((gear.bag_count(ORE), gear.craft_count(ORE)), (0, SPARE));
+        assert_eq!(gear.stored_stacks().len(), 1, "the first chest is used up");
     }
 
     /// The craft answers of `world`'s player since the last call, also those waiting for the
@@ -2051,5 +2368,109 @@ mod tests {
             world.crafts.is_empty(),
             "a tier-1 station makes no tier-2 recipe"
         );
+    }
+
+    /// Every charm made from an artifact's effect (design files `ACharm_*`) comes out of the
+    /// station with its matrix and its trade skill at 250, and not a rank lower or without the
+    /// matrix; the matrix has a recipe itself. Skipped without those design files.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_artifact_charm_is_crafted_with_its_matrix_at_250() {
+        const CHARM_PREFIX: &str = "ACharm_";
+        const RANK: u16 = 250;
+        const COINS_HELD: u64 = 1_000_000;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let kits = nw_content::starter::StarterKits::from_tables(tables);
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            recipes: Recipes::from_tables(tables),
+            progression: Progression::of_tables(tables),
+            kits: gear::tests::kits_with(&[]),
+            ..PlayerContent::default()
+        });
+        let mut admit = admit_at(NUMBER, 0.0, true);
+        admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.by_connection[&connection(NUMBER)];
+        Arc::make_mut(&mut world.content).kits = kits;
+        let content = Arc::clone(&world.content);
+        let recipes: Vec<&Recipe> = content
+            .recipes
+            .iter()
+            .filter(|recipe| recipe.item.starts_with(CHARM_PREFIX))
+            .collect();
+        let mut made = 0;
+        for recipe in &recipes {
+            let crc = lowercase_crc32(&recipe.id);
+            let details = content.recipes.details(crc);
+            let skill = details.tradeskill.as_deref().expect("a trade skill");
+            let mastery = content.progression.tradeskill(skill).expect("known");
+            let items: Vec<(String, u32)> = recipe
+                .ingredients
+                .iter()
+                .map(|ingredient| {
+                    let item = content.recipes.item_for(ingredient);
+                    (item.expect("an item"), ingredient.quantity)
+                })
+                .collect();
+            let matrix = items
+                .iter()
+                .find(|(item, _)| item.starts_with("Matrix_"))
+                .map(|(item, _)| item.clone())
+                .unwrap_or_else(|| panic!("{}: no matrix", recipe.id));
+            assert!(
+                content.recipes.making(&matrix).is_some(),
+                "{matrix} has a recipe"
+            );
+            for (rank, with_matrix, works) in [
+                (RANK - 1, true, false),
+                (RANK, false, false),
+                (RANK, true, true),
+            ] {
+                {
+                    let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                    player.station = Some(recipe.stations[0].clone());
+                    player.coins = COINS_HELD;
+                    player
+                        .masteries
+                        .set(mastery, mastery.experience_for_rank(rank));
+                    let gear = player.gear.as_mut().expect("gear");
+                    for (item, quantity) in &items {
+                        let held = gear.bag_count(item);
+                        if *item == matrix && !with_matrix {
+                            assert_eq!(held, 0);
+                            continue;
+                        }
+                        let row = content.kits.item(item).expect("an item row");
+                        if held < *quantity {
+                            assert!(gear.add(row, quantity - held, ItemReason::GmGive), "{item}");
+                        }
+                    }
+                }
+                // The matrix of the refused first try goes out of the bag again.
+                world.craft(entity, NUMBER, crc, 1, 0, &[], &CraftChoice::default(), NOW);
+                assert_eq!(
+                    world.crafts.len(),
+                    usize::from(works),
+                    "{} at rank {rank}, matrix {with_matrix}",
+                    recipe.id
+                );
+                if !works && with_matrix {
+                    let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                    let gear = player.gear.as_mut().expect("gear");
+                    let held = gear.bag_count(&matrix);
+                    assert!(gear.take(&matrix, held, ItemReason::GmGive));
+                }
+            }
+            world.crafts_due(NOW + CRAFT_MS);
+            assert_eq!(bag_count(&world, entity, &recipe.item), 1, "{}", recipe.id);
+            for (item, _) in &items {
+                assert_eq!(bag_count(&world, entity, item), 0, "{}: {item}", recipe.id);
+            }
+            made += 1;
+        }
+        println!("{made} artifact charms crafted");
     }
 }

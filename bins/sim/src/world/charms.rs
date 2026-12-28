@@ -32,6 +32,27 @@ const PERK_NAME_KEY: &str = "perkname";
 /// The placeholder of the item's name.
 const ITEM_NAME_KEY: &str = "itemname";
 
+/// How long after a charm request the same one again is a repeat, ms: the live client asked twice
+/// for one confirm (2026-12-27), and a repeat would use a second gem up or show a false refusal.
+const REPEAT_MS: u64 = 2_000;
+
+/// The last charm request of a player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LastCharmRequest {
+    target: ItemRef,
+    charm: ItemRef,
+    perk_index: u32,
+    at_ms: u64,
+}
+
+impl LastCharmRequest {
+    /// Whether `next` asks for the same within [`REPEAT_MS`].
+    fn repeated_by(&self, next: &Self) -> bool {
+        (self.target, self.charm, self.perk_index) == (next.target, next.charm, next.perk_index)
+            && next.at_ms.saturating_sub(self.at_ms) < REPEAT_MS
+    }
+}
+
 impl SimWorld {
     /// Player `number` (`entity`) puts the gem or charm `charm` into perk slot `perk_index` of
     /// the item `target` (6983); the answer is the success or the refusal notification and the
@@ -44,6 +65,12 @@ impl SimWorld {
         charm: ItemRef,
         perk_index: u32,
     ) {
+        let request = LastCharmRequest {
+            target,
+            charm,
+            perk_index,
+            at_ms: self.server_ms,
+        };
         let content = Arc::clone(&self.content);
         let dice = &mut self.dice;
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
@@ -51,6 +78,20 @@ impl SimWorld {
         };
         let player = &mut *player;
         let connection = player.connection.clone();
+        if player
+            .last_charm
+            .is_some_and(|last| last.repeated_by(&request))
+        {
+            tracing::info!(
+                player = number,
+                ?target,
+                ?charm,
+                perk_index,
+                "charm request repeated, ignored"
+            );
+            return;
+        }
+        player.last_charm = Some(request);
         let result = if charm.location != LOCATION_BAG {
             Err(CharmRefusal::NoCharm)
         } else {
@@ -76,6 +117,7 @@ impl SimWorld {
         };
         let (notification, shown) = match result {
             Ok(slotted) => {
+                tracing::info!(player = number, item = %slotted.item_id, perk = %slotted.perk_id, perk_index, "gem or charm slotted");
                 let perk_name = content
                     .item_rolls
                     .perks
@@ -105,7 +147,14 @@ impl SimWorld {
                 )
             }
             Err(refusal) => {
-                tracing::debug!(player = number, ?refusal, "gem or charm refused");
+                tracing::info!(
+                    player = number,
+                    ?refusal,
+                    ?target,
+                    ?charm,
+                    perk_index,
+                    "gem or charm refused"
+                );
                 let notification = lowercase_crc32(CHARM_REFUSED);
                 (
                     notification,
@@ -127,6 +176,38 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_request_at_once_is_a_repeat() {
+        let item = |slot| ItemRef {
+            location: LOCATION_BAG,
+            slot,
+            instance: [0; 16],
+            extra: 0,
+        };
+        let first = LastCharmRequest {
+            target: item(1),
+            charm: item(9),
+            perk_index: 0,
+            at_ms: 1_000,
+        };
+        let at = |at_ms| LastCharmRequest { at_ms, ..first };
+        assert!(first.repeated_by(&at(1_000)) && first.repeated_by(&at(1_200)));
+        assert!(
+            !first.repeated_by(&at(1_000 + REPEAT_MS)),
+            "asked again later"
+        );
+        let other_slot = LastCharmRequest {
+            perk_index: 1,
+            ..first
+        };
+        assert!(!first.repeated_by(&other_slot), "two charms of one confirm");
+        let other_charm = LastCharmRequest {
+            charm: item(10),
+            ..first
+        };
+        assert!(!first.repeated_by(&other_charm));
+    }
 
     #[test]
     fn the_placeholders_are_the_retail_keys() {

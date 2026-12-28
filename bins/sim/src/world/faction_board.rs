@@ -82,6 +82,32 @@ pub(super) fn mission_territory(id: &str) -> Option<u16> {
         .and_then(|part| part[..TERRITORY_DIGITS].parse().ok())
 }
 
+/// The missions no player can finish, by a part of their id: a step names an object, a mob or a
+/// place that the game's level does not hold (the tombs of 1617 and 1620, the control areas of
+/// Brightwood's and First Light's PvP missions, the black alligators and pirates of two Windsward
+/// places, the two raid and event hunts). No board offers them.
+const CANNOT_END: [&str; 11] = [
+    "_1617_",
+    "_1620_",
+    "FM_08_PVP_Control_Marauder",
+    "FM_08_PVP_Control_Syndicate",
+    "FM_11_PVP_ControlSpot_Covenant",
+    "FM_11_PVP_ControlSpot_Marauder",
+    "FM_11_PVP_ControlSpot_Syndicate",
+    "_Hunt_R1011",
+    "_Raid_R1001",
+    "_12_EXP_02_",
+    "DarknessHunt_R0901",
+];
+
+/// Whether mission `id` has a step that no player can finish ([`CANNOT_END`]).
+fn cannot_end(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    CANNOT_END
+        .iter()
+        .any(|part| id.contains(&part.to_ascii_lowercase()))
+}
+
 impl SimWorld {
     /// The offers of the faction board `provider` for player `entity` at `now_ms`: the ones
     /// it has while they have not expired, else new ones. Gives the expiration and the list.
@@ -146,6 +172,7 @@ impl SimWorld {
             .collect();
         let fits = |mission: &MissionRow| {
             mission.required_faction.is_some()
+                && !cannot_end(&mission.id)
                 && faction_requirement_met(mission.required_faction.as_deref(), faction)
                 && mission.levels.0.is_none_or(|min| level >= min)
                 && mission.levels.1.is_none_or(|max| level <= max)
@@ -231,6 +258,7 @@ impl SimWorld {
             return;
         }
         tracing::info!(player = number, mission = %id, "faction mission taken");
+        self.flag_for_mission(entity, now_ms);
         let taken_offer = offer.taken(accepted_ns);
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
@@ -261,6 +289,25 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mission_with_a_step_nobody_can_finish_is_not_offered() {
+        for id in [
+            "FactionMission_C_1617_quest",
+            "FactionMission_1620_quest",
+            "FM_S_Hunt_R1011",
+            "FM_11_PVP_ControlSpot_Covenant_quest",
+        ] {
+            assert!(cannot_end(id), "{id}");
+        }
+        for id in [
+            "FM_S_Hunt_R1012",
+            "FM_C_Raid_0314",
+            "FactionMission_C_1618_quest",
+        ] {
+            assert!(!cannot_end(id), "{id}");
+        }
+    }
 
     #[test]
     fn a_mission_id_names_its_territory() {

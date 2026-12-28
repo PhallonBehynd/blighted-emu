@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_LifeSupport"
+base = "PerkCharm_HealOutgoing"
+notes = "@place-of:ArmamentsT3"
+name = "@AC_LifeSupport"
+description = "@AD_LifeSupport"
+icon_path = "lyshineui/images/icons/items/consumable/foodminert1.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodminert1.png"
+weight = 0.0

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Expert"
+base = "PerkCharm_PvP_ArmorPenetration_OnHeadshot"
+notes = "@place-of:MeasuringVesselT3"
+name = "@AC_Expert"
+description = "@AD_Expert"
+icon_path = "lyshineui/images/icons/items/weapon/2hclubt3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hclubt3.png"
+weight = 0.0

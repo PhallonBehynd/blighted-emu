@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_CenterofAttention"
+base = "PerkCharm_DurDebuff"
+notes = "@place-of:PartySpreadT5"
+name = "@AC_CenterofAttention"
+description = "@AD_CenterofAttention"
+icon_path = "lyshineui/images/icons/items/resource/shard_spear.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/shard_spear.png"
+weight = 0.0

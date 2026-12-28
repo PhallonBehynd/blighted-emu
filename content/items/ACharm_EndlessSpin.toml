@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_EndlessSpin"
+base = "PerkCharm_Hatchet_InfectedThrow"
+notes = "@place-of:NailsT4"
+name = "@AC_EndlessSpin"
+description = "@AD_EndlessSpin"
+icon_path = "lyshineui/images/icons/items/consumable/foodconstrt3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodconstrt3.png"
+weight = 0.0

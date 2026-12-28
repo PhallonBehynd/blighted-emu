@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_NegativeEnergy"
+base = "PerkCharm_DmgVoid"
+notes = "@place-of:PracticeDummyT3"
+name = "@AC_NegativeEnergy"
+description = "@AD_NegativeEnergy"
+icon_path = "lyshineui/images/icons/items/resource/focbonust4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/focbonust4.png"
+weight = 0.0

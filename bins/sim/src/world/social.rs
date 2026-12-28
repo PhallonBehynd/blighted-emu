@@ -93,6 +93,7 @@ impl SimWorld {
                     player.look.as_ref(),
                     level,
                     world,
+                    true,
                 );
                 (player.character, view)
             })
@@ -211,6 +212,10 @@ mod tests {
         assert_eq!(views.len(), 1, "only players of this sim");
         assert_eq!(view.name, format!("Player{PLAYER}").as_bytes());
         assert_eq!(view.world, world_id.hyphenated().to_string().as_bytes());
+        assert_eq!(
+            view.presence,
+            nw_messages::social::players::ONLINE_STATE_ONLINE
+        );
         assert_eq!(world.character_of(&connection(OTHER + 1)), None);
     }
 

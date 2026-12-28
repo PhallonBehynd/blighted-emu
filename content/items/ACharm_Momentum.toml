@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Momentum"
+base = "PerkCharm_DmgIce"
+notes = "@place-of:DispellingKitT3"
+name = "@AC_Momentum"
+description = "@AD_Momentum"
+icon_path = "lyshineui/images/icons/items/resource/focbonust1.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/focbonust1.png"
+weight = 0.0

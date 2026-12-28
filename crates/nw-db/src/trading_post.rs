@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::character_save::{CharacterSave, save_characters_in};
 use crate::error::DbError;
 use crate::items::{SavedItemRolls, dye_column};
+use crate::market::{MARKET_CHARACTER, take_crafted};
 
 /// SQLSTATE of a serialization failure.
 const SERIALIZATION_FAILURE: &str = "40001";
@@ -33,7 +34,7 @@ const MILLIS_PER_SECOND: f64 = 1000.0;
 /// Most matches a search counts (retail answers report at most 10,000).
 pub const MAX_COUNTED_MATCHES: i64 = 10_000;
 /// The stored required level of an item without one (`-1` on the wire).
-const NO_REQUIRED_LEVEL: i32 = -1;
+pub(crate) const NO_REQUIRED_LEVEL: i32 = -1;
 /// Audit kinds.
 const AUDIT_POST: &str = "trading_post_post";
 const AUDIT_BUY: &str = "trading_post_buy";
@@ -66,7 +67,9 @@ macro_rules! search_filter {
          AND ($4::TEXT IS NULL OR category = $4) AND ($5::TEXT IS NULL OR family = $5) \
          AND ($6::TEXT IS NULL OR item_group = $6) AND ($7::TEXT IS NULL OR item_id = $7) \
          AND ($8::INTEGER IS NULL OR tier = $8) \
-         AND (cardinality($9::BIGINT[]) = 0 OR outpost = ANY($9)) AND perks @> $10::JSONB"
+         AND (cardinality($9::BIGINT[]) = 0 OR outpost = ANY($9) \
+          OR creator_id = '4d41524b-4554-4000-8000-000000000001'::uuid) \
+         AND perks @> $10::JSONB"
     };
 }
 
@@ -159,7 +162,7 @@ impl OrderStatus {
 /// The stored status of an open order.
 pub(crate) const STATUS_AVAILABLE: i16 = 0;
 const STATUS_COMPLETED: i16 = 3;
-const STATUS_RESOLVED: i16 = 4;
+pub(crate) const STATUS_RESOLVED: i16 = 4;
 
 /// How an order ended for its creator (`ContractCompletionReason`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +338,8 @@ pub enum OrderRefusal {
     OwnOrder,
     /// Only the creator can cancel an order.
     NotCreator,
+    /// The market merchant buys only what the seller crafted (local addition).
+    NotCrafted,
 }
 
 /// A completion that went through.
@@ -543,16 +548,16 @@ fn unsigned<T: TryFrom<i64>>(value: i64, field: &'static str) -> Result<T, DbErr
     T::try_from(value).map_err(|_| out_of_range(field))
 }
 
-fn signed<T: TryInto<i64>>(value: T, field: &'static str) -> Result<i64, DbError> {
+pub(crate) fn signed<T: TryInto<i64>>(value: T, field: &'static str) -> Result<i64, DbError> {
     value.try_into().map_err(|_| out_of_range(field))
 }
 
-fn int<T: TryInto<i32>>(value: T, field: &'static str) -> Result<i32, DbError> {
+pub(crate) fn int<T: TryInto<i32>>(value: T, field: &'static str) -> Result<i32, DbError> {
     value.try_into().map_err(|_| out_of_range(field))
 }
 
 /// The stored form of an outpost id (its bits, as `BIGINT`).
-const fn outpost_column(outpost: u64) -> i64 {
+pub(crate) const fn outpost_column(outpost: u64) -> i64 {
     i64::from_be_bytes(outpost.to_be_bytes())
 }
 
@@ -561,7 +566,7 @@ const fn outpost_of_column(column: i64) -> u64 {
 }
 
 /// Unix ms as the seconds `to_timestamp` takes.
-fn seconds(ms: u64) -> f64 {
+pub(crate) fn seconds(ms: u64) -> f64 {
     ms as f64 / MILLIS_PER_SECOND
 }
 
@@ -936,7 +941,43 @@ pub async fn complete_order(
         units,
         completer_rate,
         request,
-        (given, completer_save),
+        (given, completer_save, None),
+        now_ms
+    ))
+}
+
+/// Sells `units` of `completer` (with `crafted_only`: that it crafted) to the market merchant's buy order `order` at
+/// `price` each, the price of its own crafting level ([`crate::market`]); else as
+/// [`complete_order`].
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when PostgreSQL fails (nothing changes) and
+/// [`DbError::OutOfRange`] for a total outside the coin range.
+#[allow(clippy::too_many_arguments, reason = "the arguments of complete_order")]
+pub async fn sell_to_market(
+    world: &PgPool,
+    order: Uuid,
+    completer: Uuid,
+    units: u32,
+    completer_rate: f64,
+    request: Uuid,
+    (given, completer_save, price, crafted_only): (
+        &SavedItemRolls,
+        Option<&CharacterSave>,
+        u64,
+        bool,
+    ),
+    now_ms: u64,
+) -> Result<Result<Completed, OrderRefusal>, DbError> {
+    with_retries!(try_complete_order(
+        world,
+        order,
+        completer,
+        units,
+        completer_rate,
+        request,
+        (given, completer_save, Some((price, crafted_only))),
         now_ms
     ))
 }
@@ -949,7 +990,11 @@ async fn try_complete_order(
     units: u32,
     completer_rate: f64,
     request: Uuid,
-    (given, completer_save): (&SavedItemRolls, Option<&CharacterSave>),
+    (given, completer_save, market_price): (
+        &SavedItemRolls,
+        Option<&CharacterSave>,
+        Option<(u64, bool)>,
+    ),
     now_ms: u64,
 ) -> Result<Result<Completed, OrderRefusal>, DbError> {
     let mut transaction = serializable(world).await?;
@@ -965,8 +1010,17 @@ async fn try_complete_order(
     if units == 0 || stored.open < units {
         return Ok(Err(OrderRefusal::NotEnoughUnits));
     }
-    let total = stored
-        .price
+    let of_market = stored.creator == MARKET_CHARACTER;
+    if of_market
+        && stored.kind == OrderKind::Buy
+        && !take_crafted(&mut transaction, completer, &stored.item.item_id, units).await?
+        && market_price.is_none_or(|(_, crafted_only)| crafted_only)
+    {
+        return Ok(Err(OrderRefusal::NotCrafted));
+    }
+    let total = market_price
+        .filter(|_| of_market && stored.kind == OrderKind::Buy)
+        .map_or(stored.price, |(price, _)| price)
         .checked_mul(u64::from(units))
         .ok_or_else(|| out_of_range("price"))?;
     let tax = tax_of(total, completer_rate);
@@ -1053,7 +1107,10 @@ async fn try_complete_order(
             AUDIT_SELL,
         ),
     };
-    deliver(&mut transaction, &creator_gets).await?;
+    // The market merchant keeps no goods.
+    if !of_market {
+        deliver(&mut transaction, &creator_gets).await?;
+    }
     deliver(&mut transaction, &completer_gets).await?;
     let (completer_items, completer_rolls) = match stored.kind {
         OrderKind::Sell => (signed_units, stored.item.stack_rolls()),

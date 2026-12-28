@@ -24,8 +24,8 @@ use nw_protocol::game_api::{
     AUTH_STACK_STAGE, AUTH_STACK_TAG, CHARACTER_PATH, CHARACTERS_SEGMENT, ChannelDocument,
     CharacterSummary, Cluster, CreateCharacterReply, CreateCharacterRequestBody, GATEWAY_STAGE,
     GET_LOGIN_INFO_PATH, HTTP_GATEWAY_TAG, LIST_WORLDS_PATH, LOGIN_GATEWAY_TAG, ListWorldsBody,
-    ListWorldsReply, LoginInfoList, LoginInfoReply, NO_TRANSFER_REGION, NameRecord,
-    PUBLIC_STATUS_OPEN, PublicApi, QUEUE_LOGIN_PATH, STEAM_AUTH_PATH, SteamAuthReply,
+    ListWorldsReply, LoginInfoList, LoginInfoReply, MUST_RENAME_NAME_TAKEN, NO_TRANSFER_REGION,
+    NameRecord, PUBLIC_STATUS_OPEN, PublicApi, QUEUE_LOGIN_PATH, STEAM_AUTH_PATH, SteamAuthReply,
     VALIDATOR_SEGMENT, ValidateCharacterRequest, WORLD_SET_LIVE, WORLD_STATUS_ACTIVE,
     WORLD_TYPE_OPEN_WORLD, WORLD_VERSION, WORLDS_PATH, WorldModel,
 };
@@ -193,7 +193,10 @@ where
         )
         .route(
             &gateway_route(&format!("{CHARACTER_PATH}/{{character_id}}")),
-            delete(delete_character::<G, C, R, Q>),
+            delete(delete_character::<G, C, R, Q>)
+                .patch(rename_character::<G, C, R, Q>)
+                .put(rename_character::<G, C, R, Q>)
+                .post(rename_character::<G, C, R, Q>),
         )
         .route(
             &gateway_route(QUEUE_LOGIN_PATH),
@@ -393,6 +396,8 @@ pub(crate) fn character_summary(
         persona_id: character.account_id.to_string(),
         world_id: world_id.to_string(),
         published_elapsed_seconds: now_unix.saturating_sub(character.last_played_unix).max(0),
+        must_rename: false,
+        must_rename_reason: None,
     }
 }
 
@@ -423,6 +428,7 @@ where
             characters.push(character_summary(world.id, &character, now_unix));
         }
     }
+    mark_renames(&state, &mut characters).await;
     Ok(Json(LoginInfoReply {
         login_info_list: LoginInfoList {
             characters,
@@ -511,6 +517,102 @@ where
     Ok(Json(serde_json::Map::new()))
 }
 
+/// Marks those of `characters` that have a name change to use: the main menu asks for the new
+/// name. A failed read marks none, so a player can still play.
+async fn mark_renames<G, C: CharacterStore, R, Q>(
+    state: &GameState<G, C, R, Q>,
+    characters: &mut [CharacterSummary],
+) {
+    let ids: Vec<Uuid> = characters
+        .iter()
+        .filter_map(|character| Uuid::parse_str(&character.character_id).ok())
+        .collect();
+    let ordered = state
+        .characters
+        .renames_ordered(&ids)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "name changes not read");
+            Vec::new()
+        });
+    for character in characters {
+        if ordered
+            .iter()
+            .any(|id| id.to_string() == character.character_id)
+        {
+            character.must_rename = true;
+            character.must_rename_reason = Some(MUST_RENAME_NAME_TAKEN.to_owned());
+        }
+    }
+}
+
+/// The new name in the body of a rename: the text of the first key that ends in `name`, in any
+/// letter case, at any depth. The body's model is Unknown (JSON note section 5, slot 6).
+fn new_name(body: &serde_json::Value) -> Option<&str> {
+    let object = body.as_object()?;
+    object
+        .iter()
+        .find(|(key, value)| key.to_ascii_lowercase().ends_with("name") && value.is_string())
+        .and_then(|(_, value)| value.as_str())
+        .or_else(|| object.values().find_map(new_name))
+}
+
+/// The keys of `body` without its values, for the log.
+fn shape_of(body: &serde_json::Value) -> String {
+    match body {
+        serde_json::Value::Object(object) => {
+            let keys: Vec<String> = object
+                .iter()
+                .map(|(key, value)| format!("{key}:{}", shape_of(value)))
+                .collect();
+            format!("{{{}}}", keys.join(","))
+        }
+        serde_json::Value::Array(_) => "array".to_owned(),
+        serde_json::Value::String(_) => "text".to_owned(),
+        _ => "value".to_owned(),
+    }
+}
+
+/// Gives a character of the session's account its new name, once for each name change of the
+/// store. Inferred: the client's rename uses the character path, as its delete does (its
+/// program has no other path with a character id); the method and the body are Unknown, so each
+/// method that writes is taken and the log keeps the shape of the first ones.
+async fn rename_character<G, C, R, Q>(
+    State(state): State<GameState<G, C, R, Q>>,
+    SessionAccount(account): SessionAccount,
+    Path(path): Path<CharacterPath>,
+    method: Method,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError>
+where
+    C: CharacterStore,
+{
+    let request: serde_json::Value = parse_json(&body)?;
+    tracing::info!(%method, shape = %shape_of(&request).chars().take(300).collect::<String>(), "character rename request");
+    let name = new_name(&request).ok_or(ApiError::BadRequest)?;
+    check_character_name(name)?;
+    let world = world_of_character(&state, account, path.character_id).await?;
+    let done = state
+        .characters
+        .rename(world.id, path.character_id, name)
+        .await?;
+    tracing::info!(character = %path.character_id, ?done, "character rename");
+    match done {
+        nw_db::RenameOutcome::Renamed | nw_db::RenameOutcome::Kept => {}
+        nw_db::RenameOutcome::Taken => return Err(ApiError::CharacterNameTaken),
+        nw_db::RenameOutcome::NotOrdered => return Err(ApiError::UnknownCharacter),
+    }
+    let character = state
+        .characters
+        .character(world.id, path.character_id)
+        .await?
+        .ok_or(ApiError::UnknownCharacter)?;
+    // The create reply's shape; the rename's own is Unknown.
+    Ok(Json(serde_json::json!({
+        "Character": character_summary(world.id, &character, unix_seconds()),
+    })))
+}
+
 /// Checks a name. The reply body model is Unknown (JSON note section 5.4), so a free name gets an
 /// empty JSON object and a refused name gets an error status.
 async fn validate_character<G, C, R, Q>(
@@ -573,6 +675,7 @@ async fn queue_step<G, C, R, Q: QueueStore>(
     state: &GameState<G, C, R, Q>,
     world: &WorldConfig,
     account: Uuid,
+    peer: SocketAddr,
     action: QueueAction,
 ) -> Result<Json<LoginQueueReply>, ApiError> {
     let status = state
@@ -588,6 +691,7 @@ async fn queue_step<G, C, R, Q: QueueStore>(
     Ok(Json(queue_reply(
         &status,
         world,
+        world.rep_address_for(peer.ip(), state.config.https_listen.ip()),
         &state.signing_key,
         unix_seconds(),
     )))
@@ -626,6 +730,7 @@ async fn world_of_character<G, C: CharacterStore, R, Q>(
 async fn queue_join<G, C, R, Q>(
     State(state): State<GameState<G, C, R, Q>>,
     SessionAccount(account): SessionAccount,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     body: Bytes,
 ) -> Result<Json<LoginQueueReply>, ApiError>
 where
@@ -658,13 +763,14 @@ where
         character_id,
         new_ticket_id: new_ticket_id(world.id)?,
     };
-    queue_step(&state, world, account, action).await
+    queue_step(&state, world, account, peer, action).await
 }
 
 /// `RefreshQueuedLogin`: the ticket id in the path is the whole request (JSON note section 5.5).
 async fn queue_refresh<G, C, R, Q>(
     State(state): State<GameState<G, C, R, Q>>,
     SessionAccount(account): SessionAccount,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(path): Path<TicketPath>,
 ) -> Result<Json<LoginQueueReply>, ApiError>
 where
@@ -676,7 +782,7 @@ where
     let action = QueueAction::Refresh {
         ticket_id: path.ticket_id,
     };
-    queue_step(&state, world, account, action).await
+    queue_step(&state, world, account, peer, action).await
 }
 
 /// `text` split at `separator`, with `mask` applied to each part.
@@ -1353,6 +1459,64 @@ pub(crate) mod tests {
             (status, error_code(&body).as_str()),
             (StatusCode::BAD_REQUEST, "bad_request")
         );
+    }
+
+    #[tokio::test]
+    async fn a_name_change_is_asked_for_and_used_once() {
+        let fixture = fixture().await;
+        let app = routes(&fixture);
+        let own = character_of(&fixture.state, fixture.account, NAME).await;
+        let (_, other_account) = new_session(&fixture.state).await;
+        let foreign = character_of(&fixture.state, other_account, "Other").await;
+        let gateway = |rest: &str| game_path(&fixture.session, &format!("{GATEWAY_STAGE}{rest}"));
+        let path = |character: Uuid| gateway(&format!("{CHARACTER_PATH}/{character}"));
+        let shown = async || {
+            let (_, body) = call(&app, "GET", &gateway(GET_LOGIN_INFO_PATH)).await;
+            let reply: serde_json::Value = serde_json::from_slice(&body).expect("list");
+            let character = &reply["LoginInfoList"]["Characters"][0];
+            (
+                character["Name"].as_str().map(str::to_owned),
+                character["MustRename"].clone(),
+                character["MustRenameReason"].clone(),
+            )
+        };
+        let null = serde_json::Value::Null;
+        assert_eq!(
+            shown().await,
+            (Some(NAME.to_owned()), null.clone(), null.clone())
+        );
+        let body = r#"{"RenameCharacterRequest":{"NewName":"Mary Sue"}}"#;
+        let (status, _) = post(&app, &path(own), body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "no name change bought");
+        for character in [own, foreign] {
+            fixture.state.characters.order_rename(character);
+        }
+        let (_, must, reason) = shown().await;
+        assert_eq!((must, reason), (true.into(), "NameTaken".into()));
+        let (status, _) = post(&app, &path(foreign), body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "of another account");
+        let (status, body_taken) = post(&app, &path(own), r#"{"Name":"other"}"#).await;
+        assert_eq!(
+            (status, error_code(&body_taken).as_str()),
+            (StatusCode::CONFLICT, "character_name_taken")
+        );
+        let (status, _) = post(&app, &path(own), r#"{"Name":"A1"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = post(&app, &path(own), body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            shown().await,
+            (Some("Mary Sue".to_owned()), null.clone(), null)
+        );
+        let (status, _) = post(&app, &path(own), body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "used");
+    }
+
+    #[test]
+    fn the_log_of_a_rename_holds_no_name() {
+        let body = serde_json::json!({"Request": {"Name": "Mary Sue", "Force": true}});
+        assert_eq!(new_name(&body), Some("Mary Sue"));
+        assert_eq!(shape_of(&body), "{Request:{Force:value,Name:text}}");
     }
 
     #[tokio::test]

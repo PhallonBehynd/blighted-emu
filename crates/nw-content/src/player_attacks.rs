@@ -292,6 +292,14 @@ pub struct BasicAttack {
     /// `_mod2v2` (16 m) on its upgrades (`player_blunderbuss.adb`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hit_cases: Vec<HitCase>,
+    /// The ranged clips of its fragment after the first when none has a run-time condition: each
+    /// fires too, at its own time with its own row. Observed (`player_bow.adb` and
+    /// `player_dagger.adb`, build 25810808): `Ability_Bow_RapidShot` fires at 333, 867 and
+    /// 1,733 ms, the last with `Bow_RapidAttack_KnockBack`; `Ability_Dagger_Throw_4` throws two
+    /// daggers at 533 ms. With the first clip alone the second and third arrows neither flew nor
+    /// hurt (player report, live 2026-12-26).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later_shots: Vec<HitCase>,
     /// The shot of its ranged or cast clip, its case's when it has cases
     /// ([`BasicAttack::pick_case`]): the shot's flat index in the ranged attack database (the
     /// clip's `RangedAttackName`, or the ranged attack of its spell; the projectile state's
@@ -450,6 +458,24 @@ impl BasicAttack {
         self.ranged_attack = case.ranged_attack;
         self.spell.clone_from(&case.spell);
         true
+    }
+
+    /// The attack of each of its later shots ([`BasicAttack::later_shots`]): its row, hit and
+    /// shot are the clip's, and it moves nobody (the first shot's attack does).
+    pub fn later_attacks(&self) -> Vec<Self> {
+        self.later_shots
+            .iter()
+            .map(|shot| Self {
+                damage_row: shot.damage_row.clone(),
+                hit: shot.hit.clone(),
+                ranged_attack: shot.ranged_attack,
+                spell: shot.spell.clone(),
+                motion: None,
+                hit_cases: Vec::new(),
+                later_shots: Vec::new(),
+                ..self.clone()
+            })
+            .collect()
     }
 
     /// Whether a melee shape, a grit window or a hit case of it has a run-time condition.
@@ -1193,6 +1219,7 @@ mod tests {
             motion: None,
             grit: Vec::new(),
             hit_cases: Vec::new(),
+            later_shots: Vec::new(),
             ranged_attack: None,
             spell: None,
         }

@@ -946,6 +946,38 @@ impl TagDefinition {
         self.tags.contains_key(name)
     }
 
+    /// Whether `one` and `other` are two tags of one group: they share the bits of one value, so
+    /// at most one of them is on at a time (from the bits: a stored table has no group names).
+    pub fn exclude_each_other(&self, one: &str, other: &str) -> bool {
+        one != other
+            && self
+                .tags
+                .get(one)
+                .zip(self.tags.get(other))
+                .is_some_and(|(one, other)| (one.byte, one.shift) == (other.byte, other.shift))
+    }
+
+    /// The tags of which at most one of each list is on at a time, by value
+    /// ([`Self::exclude_each_other`]).
+    pub fn exclusive(&self) -> Vec<Vec<&str>> {
+        let mut shared: std::collections::BTreeMap<(u8, u8), Vec<(u8, &str)>> =
+            std::collections::BTreeMap::new();
+        for (name, bits) in &self.tags {
+            shared
+                .entry((bits.byte, bits.shift))
+                .or_default()
+                .push((bits.value, name));
+        }
+        shared
+            .into_values()
+            .filter(|tags| tags.len() > 1)
+            .map(|mut tags| {
+                tags.sort_unstable();
+                tags.into_iter().map(|(_, name)| name).collect()
+            })
+            .collect()
+    }
+
     /// The tag state that sets `names`; a name the definition does not have sets nothing.
     pub fn state<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> [u8; TAG_STATE_LEN] {
         let mut state = [0; TAG_STATE_LEN];
@@ -2398,6 +2430,12 @@ pub trait CageWorld {
     }
     /// The emote the input record asks for; `None` when it asks for none.
     fn emote(&self) -> Option<EmoteRequest> {
+        None
+    }
+
+    /// The wire value of the state of the player's fishing machine; `None` for a world without
+    /// one.
+    fn fishing_state(&self) -> Option<u32> {
         None
     }
     /// The mana compares with cost `cost` as `compare` says.

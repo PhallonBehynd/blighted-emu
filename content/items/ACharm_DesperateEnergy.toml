@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_DesperateEnergy"
+base = "PerkCharm_CritChance"
+notes = "@place-of:StructuralBracesT4"
+name = "@AC_DesperateEnergy"
+description = "@AD_DesperateEnergy"
+icon_path = "lyshineui/images/icons/items/weapon/2hclubt4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hclubt4.png"
+weight = 0.0

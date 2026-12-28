@@ -1,0 +1,12 @@
+schema = 1
+kind = "recipe"
+action = "add"
+id = "ACR_EndlessSpin"
+base = "SkillCharmRefinement_Hatchet_InfectedThrow_High"
+first_craft_achievement_id = ""
+item_id = "ACharm_EndlessSpin"
+ingredient5 = "Matrix_Trinket"
+tradeskill = "Jewelcrafting"
+game_event_id = "Craft_JewelcraftingT5"
+recipe_level = 250
+b_known_by_default = true

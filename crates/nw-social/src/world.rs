@@ -511,6 +511,15 @@ impl SocialWorld {
         let Some(person) = self.people.get_mut(&character) else {
             return;
         };
+        // A character renamed since this service read it (the store's name change).
+        if person.name != player.name {
+            let old = person.name.to_lowercase();
+            if self.names.get(&old) == Some(&character) {
+                self.names.remove(&old);
+            }
+            self.names.insert(player.name.to_lowercase(), character);
+            person.name.clone_from(&player.name);
+        }
         let came_online = person.online.is_none();
         let (east, north) = (
             player.position[0] - person.moved_at[0],

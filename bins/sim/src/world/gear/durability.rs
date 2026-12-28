@@ -6,6 +6,7 @@
 
 use nw_content::item_repair::death_loss;
 use nw_content::item_rolls::ItemRolls;
+use nw_content::perk_effects::PerkEffects;
 use nw_messages::wire::RAW_ID_LEN;
 
 use super::{Gear, Stack};
@@ -57,6 +58,11 @@ impl Stack {
         self.item.max_durability > 0 && self.item.durability < self.item.max_durability
     }
 
+    /// Whether a perk of it stops its wear ("This item no longer loses durability").
+    fn is_lasting(&self, perks: &PerkEffects) -> bool {
+        perks.is_lasting(self.perks.iter().map(|perk| perk.as_str()))
+    }
+
     /// Takes `amount` of its durability, down to 0 (a broken item stays usable: the client
     /// switch `javelin.disable-broken-equipment` is 0); whether it changed.
     fn wear(&mut self, amount: u32) -> bool {
@@ -77,7 +83,12 @@ impl Gear {
     /// Every worn item loses what a death takes of it (`DurabilityDmgOnDeath` of its full
     /// durability, less in PvP); unworn items lose nothing (`javelin-server.disable-unequipped-
     /// items-take-durability-on-death` defaults to 1). Whether an item changed.
-    pub(in crate::world) fn wear_at_death(&mut self, rolls: &ItemRolls, pvp: bool) -> bool {
+    pub(in crate::world) fn wear_at_death(
+        &mut self,
+        rolls: &ItemRolls,
+        perks: &PerkEffects,
+        pvp: bool,
+    ) -> bool {
         let mut changed = false;
         for (_, stack) in &mut self.worn {
             let Some(stack) = stack.as_mut() else {
@@ -86,6 +97,9 @@ impl Gear {
             let Some(row) = rolls.item(&stack.item_id) else {
                 continue;
             };
+            if stack.is_lasting(perks) {
+                continue;
+            }
             changed |= stack.wear(death_loss(row, pvp));
         }
         if changed {
@@ -101,13 +115,20 @@ impl Gear {
 
     /// The item worn in paperdoll slot `slot_id` loses `amount` of its durability; whether it
     /// changed.
-    pub(in crate::world) fn wear_slot(&mut self, slot_id: u32, amount: u32) -> bool {
+    pub(in crate::world) fn wear_slot(
+        &mut self,
+        slot_id: u32,
+        amount: u32,
+        perks: &PerkEffects,
+    ) -> bool {
         let changed = self
             .worn
             .iter_mut()
             .filter(|(worn, _)| *worn == slot_id)
             .filter_map(|(_, stack)| stack.as_mut())
-            .any(|stack| stack.max_durability_known() && stack.wear(amount));
+            .any(|stack| {
+                stack.max_durability_known() && !stack.is_lasting(perks) && stack.wear(amount)
+            });
         if changed {
             self.item_changed();
         }
@@ -259,7 +280,7 @@ mod tests {
     #[test]
     fn a_death_wears_the_worn_items_and_a_repair_makes_them_whole() {
         let mut gear = gear();
-        assert!(gear.wear_at_death(&rolls(), false));
+        assert!(gear.wear_at_death(&rolls(), &PerkEffects::default(), false));
         // ceil(375 × 0.12) = 45.
         assert_eq!(sword(&gear).item.durability, SWORD_DURABILITY - 45);
         assert_eq!(sword(&gear).item.max_durability, SWORD_DURABILITY);
@@ -281,19 +302,26 @@ mod tests {
     #[test]
     fn a_tool_slot_wears_by_its_cost_and_stops_at_zero() {
         let mut gear = gear();
-        assert!(gear.wear_slot(slot::MAIN_HAND_OPTION_1, SWORD_DURABILITY * 2));
+        assert!(gear.wear_slot(
+            slot::MAIN_HAND_OPTION_1,
+            SWORD_DURABILITY * 2,
+            &PerkEffects::default()
+        ));
         assert_eq!(sword(&gear).item.durability, 0);
         assert!(
-            !gear.wear_slot(slot::MAIN_HAND_OPTION_1, 1),
+            !gear.wear_slot(slot::MAIN_HAND_OPTION_1, 1, &PerkEffects::default()),
             "already broken"
         );
-        assert!(!gear.wear_slot(slot::HEAD, 1), "an empty slot");
+        assert!(
+            !gear.wear_slot(slot::HEAD, 1, &PerkEffects::default()),
+            "an empty slot"
+        );
     }
 
     #[test]
     fn a_class_repair_takes_only_its_class() {
         let mut gear = gear();
-        gear.wear_at_death(&rolls(), true);
+        gear.wear_at_death(&rolls(), &PerkEffects::default(), true);
         assert!(
             gear.damaged(RepairPick::ItemClass, |item| item == FLINT)
                 .is_empty()

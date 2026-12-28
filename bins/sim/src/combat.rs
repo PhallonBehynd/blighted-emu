@@ -184,6 +184,13 @@ pub struct CombatSettings {
     /// The share of dropped items that keep each rarity
     /// ([`crate::config::CombatConfig::rarity_scales`]).
     pub loot_rarity_scales: nw_content::perks::RarityScales,
+    /// Expeditions, raids and trials for a small party (local add-on).
+    pub party_scaling: crate::config::PartyScaling,
+    /// Whether entering an expedition starts the wait for the next one
+    /// ([`crate::config::CombatConfig::expedition_wait`]).
+    pub expedition_wait: bool,
+    /// The rotating world bosses (local add-on).
+    pub world_bosses: crate::world::world_bosses::WorldBossRules,
     /// The block of entity numbers of the mobs this sim makes beside its level spawns
     /// ([`crate::config::SimConfig::mob_id_block`]).
     pub mob_id_block: u16,

@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_LightTouch"
+base = "PerkCharm_Hammer_ClearOut"
+notes = "@place-of:CraftersDream_EarringT5"
+name = "@AC_LightTouch"
+description = "@AD_LightTouch"
+icon_path = "lyshineui/images/icons/items/consumable/fooddexcont4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/fooddexcont4.png"
+weight = 0.0

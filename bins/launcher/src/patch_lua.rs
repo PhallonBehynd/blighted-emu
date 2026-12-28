@@ -17,6 +17,10 @@
 //! keeps every byte before the official central directory, appends the new
 //! entry, then writes a new central directory that points at it.
 //!
+//! The copy also changes four English store texts ([`STORE_TEXTS`]), the name and the
+//! description of the server's free name change; the Python script does not. When the text
+//! entry does not read, the copy is made without that change: it is no reason not to play.
+//!
 //! The official pak is never modified. The first build backs it up to
 //! `DataStrm-part3.pak.orig`. A marker next to the copy skips the rebuild
 //! while both paks are unchanged. Keep the target and the signature strings
@@ -38,7 +42,28 @@ pub const BACKUP_PAK_NAME: &str = "DataStrm-part3.pak.orig";
 /// The Lua-patched copy (it ends in `nw_formats::pak::PATCHED_PAK_SUFFIX`).
 pub const PATCHED_PAK_NAME: &str = "DataStrm-part3.blighted.pak";
 /// Marker next to the copy: the official and patched pak facts at the last build.
-pub const LUA_PATCH_MARKER_NAME: &str = ".blighted.lua-patched";
+/// The number goes up when the copy's contents change, so older copies are built again.
+pub const LUA_PATCH_MARKER_NAME: &str = ".blighted.lua-patched.3";
+
+/// The entry with the English store texts.
+const TEXT_ENTRY: &str = "localization/en-us/mtxtext.loc.xml";
+/// The store texts that change, by key: the server sells its free name change as this product
+/// (`nw_protocol::store_api::RENAME_TOKEN`), and the game has no product of a name change.
+const STORE_TEXTS: [(&str, &str); 4] = [
+    ("reward_type_transmog", "Name Change"),
+    (
+        "reward_type_tooltip_transmog",
+        "To use it, log out to the main menu: the Play button there says Rename. Press it and \
+         type the new name.",
+    ),
+    ("Token_Transmog_X1_name", "Name Change"),
+    (
+        "Token_Transmog_X1_description",
+        "Changes this character's name for free, once every 30 days.\\n\\n1. Stand in a settlement \
+         or next to a spirit shrine and get the token here.\\n2. Log out to the main menu.\\n3. The \
+         Play button of this character now says Rename: press it and type the new name.",
+    ),
+];
 
 /// The script that opens the Amazon account-link pop-up.
 pub const TARGET_ENTRY: &str = "lyshineui/main menu/landingscreenv2.luac";
@@ -124,7 +149,7 @@ fn ensure_lua_patched_in(assets: &Path) -> Result<PatchOutcome, LuaPatchError> {
         );
         return Ok(PatchOutcome::SkippedByMarker);
     }
-    let touched = build_patched_pak(&official, &patched)?;
+    let touched = build_patched_pak(&official, &patched, true)?;
     let backup = assets.join(BACKUP_PAK_NAME);
     if !backup.exists() {
         fs::copy(&official, &backup).map_err(|source| LuaPatchError::Write {
@@ -155,7 +180,8 @@ fn ensure_lua_patched_in(assets: &Path) -> Result<PatchOutcome, LuaPatchError> {
 
 /// Write the patched copy of `official` to `patched` through a temporary file,
 /// then check it. Returns how many Lua functions were stubbed.
-fn build_patched_pak(official: &Path, patched: &Path) -> Result<usize, LuaPatchError> {
+/// `texts` also changes the store texts.
+fn build_patched_pak(official: &Path, patched: &Path, texts: bool) -> Result<usize, LuaPatchError> {
     let script = read_target_script(official, false)?;
     let (patched_script, touched) = patch_lua_script(&script)?;
     for (index, needle) in &touched {
@@ -171,8 +197,16 @@ fn build_patched_pak(official: &Path, patched: &Path) -> Result<usize, LuaPatchE
     let mut source = File::open(official).map_err(read_error)?;
     let layout =
         read_layout(&mut source).map_err(|error| error.into_error(official, read_error))?;
+    let mut changes = vec![(TARGET_ENTRY, patched_script)];
+    if texts {
+        match read_entry_of(official, TEXT_ENTRY, false).map(|text| with_store_texts(&text)) {
+            Ok(Some(text)) => changes.push((TEXT_ENTRY, text)),
+            Ok(None) => eprintln!("lua patch: store texts not found, left as they are"),
+            Err(error) => eprintln!("lua patch: store texts not read ({error}), left as they are"),
+        }
+    }
     let temporary = patched.with_extension("tmp");
-    write_patched_pak(&mut source, &layout, &patched_script, &temporary).map_err(|error| {
+    write_patched_pak(&mut source, &layout, &changes, &temporary).map_err(|error| {
         error.into_error(official, |source| LuaPatchError::Write {
             path: temporary.clone(),
             source,
@@ -191,11 +225,28 @@ fn build_patched_pak(official: &Path, patched: &Path) -> Result<usize, LuaPatchE
 /// Read the decoded target script from the pak at `path`. With
 /// `require_stored`, the entry must be stored (method 0), as the copy writes it.
 fn read_target_script(path: &Path, require_stored: bool) -> Result<Vec<u8>, LuaPatchError> {
+    read_entry_of(path, TARGET_ENTRY, require_stored)
+}
+
+/// The text file `xml` with [`STORE_TEXTS`] in it; `None` when one of the keys is missing.
+fn with_store_texts(xml: &[u8]) -> Option<Vec<u8>> {
+    let mut xml = String::from_utf8(xml.to_vec()).ok()?;
+    for (key, text) in STORE_TEXTS {
+        let at = xml.find(&format!("<string key=\"{key}\""))?;
+        let start = at + xml[at..].find('>')? + 1;
+        let end = start + xml[start..].find("</string>")?;
+        xml.replace_range(start..end, text);
+    }
+    Some(xml.into_bytes())
+}
+
+/// Read the decoded entry `name` of the pak at `path` ([`read_target_script`]).
+fn read_entry_of(path: &Path, name: &str, require_stored: bool) -> Result<Vec<u8>, LuaPatchError> {
     let mut archive = PakArchive::open(path)?;
     let entries = archive.entries()?;
     let matches: Vec<&PakEntry> = entries
         .iter()
-        .filter(|entry| entry.path.eq_ignore_ascii_case(TARGET_ENTRY))
+        .filter(|entry| entry.path.eq_ignore_ascii_case(name))
         .collect();
     let [target] = matches.as_slice() else {
         return Err(LuaPatchError::TargetCount {
@@ -404,47 +455,45 @@ fn read_layout(file: &mut File) -> Result<PakLayout, LayoutOrIo> {
 /// Write the patched pak to `destination`:
 ///
 /// 1. Every byte before the official central directory, unchanged. The old
-///    local header and data of the changed entry stay as dead space: the pak
-///    loader follows the central directory, not the old header.
-/// 2. A new local header and the new stored script, where the old central
-///    directory started.
-/// 3. The central directory with the one changed record pointing at it.
+///    local headers and data of the changed entries stay as dead space: the pak
+///    loader follows the central directory, not the old headers.
+/// 2. For each of `changes` (entry name, contents) a new local header and the
+///    stored contents, from where the old central directory started.
+/// 3. The central directory with the changed records pointing at them.
 /// 4. A new end record with the official archive comment.
 fn write_patched_pak(
     source: &mut File,
     layout: &PakLayout,
-    script: &[u8],
+    changes: &[(&str, Vec<u8>)],
     destination: &Path,
 ) -> Result<(), LayoutOrIo> {
-    let targets: Vec<usize> = layout
-        .records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| record.name.eq_ignore_ascii_case(TARGET_ENTRY.as_bytes()))
-        .map(|(index, _)| index)
-        .collect();
-    let [target_index] = targets.as_slice() else {
-        return Err(LayoutError::TargetCount(targets.len()).into());
-    };
-    let script_len = zip_u32(script.len())?;
-    let new_record = CentralRecord {
-        method: METHOD_STORE,
-        crc32: crc32fast::hash(script),
-        compressed_size: script_len,
-        uncompressed_size: script_len,
-        local_header_offset: zip_u32_from_u64(layout.central_offset)?,
-        ..layout.records[*target_index].clone()
-    };
-    let local_header = new_record.local_header()?;
-    let mut central = Vec::new();
-    for (index, record) in layout.records.iter().enumerate() {
-        if index == *target_index {
-            new_record.write_to(&mut central)?;
-        } else {
-            record.write_to(&mut central)?;
-        }
+    let mut records = layout.records.clone();
+    let mut added = Vec::new();
+    for (name, data) in changes {
+        let mut targets = records
+            .iter_mut()
+            .filter(|record| record.name.eq_ignore_ascii_case(name.as_bytes()));
+        let (Some(record), 0) = (targets.next(), targets.count()) else {
+            let count = layout
+                .records
+                .iter()
+                .filter(|record| record.name.eq_ignore_ascii_case(name.as_bytes()))
+                .count();
+            return Err(LayoutError::TargetCount(count).into());
+        };
+        record.method = METHOD_STORE;
+        record.crc32 = crc32fast::hash(data);
+        record.compressed_size = zip_u32(data.len())?;
+        record.uncompressed_size = record.compressed_size;
+        record.local_header_offset = zip_u32_from_u64(layout.central_offset + added.len() as u64)?;
+        added.extend_from_slice(&record.local_header()?);
+        added.extend_from_slice(data);
     }
-    let new_central_offset = layout.central_offset + (local_header.len() + script.len()) as u64;
+    let mut central = Vec::new();
+    for record in &records {
+        record.write_to(&mut central)?;
+    }
+    let new_central_offset = layout.central_offset + added.len() as u64;
     let entry_count = zip_u16(layout.records.len())?;
     let mut end = Vec::with_capacity(EOCD_LEN + layout.comment.len());
     end.extend_from_slice(&EOCD_SIGNATURE);
@@ -466,8 +515,7 @@ fn write_patched_pak(
     if copied != layout.central_offset {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
     }
-    out.write_all(&local_header)?;
-    out.write_all(script)?;
+    out.write_all(&added)?;
     out.write_all(&central)?;
     out.write_all(&end)?;
     out.sync_all()?;
@@ -1192,6 +1240,35 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_names_the_free_name_change() {
+        let script = fixture_script(&fixture_root());
+        let text = |[kind, tip, name, about]: [&str; 4]| {
+            format!(
+                "<resources>\r\n<string key=\"a\">A</string>\r\n\
+                 <string key=\"reward_type_transmog\">{kind}</string>\r\n\
+                 <string key=\"reward_type_tooltip_transmog\">{tip}</string>\r\n\
+                 <string key=\"Token_Transmog_X1_name\" rel_version=\"S\">{name}</string>\r\n\
+                 <string key=\"Token_Transmog_X1_description\">{about}</string>\r\n</resources>"
+            )
+        };
+        let before = text(["Token", "Go there", "Transmog Token", "Each token"]);
+        let (_dir, exe, assets) = fixture_game(&[
+            (TEXT_ENTRY, before.as_bytes()),
+            (OTHER_ENTRY, OTHER_DATA),
+            (TARGET_ENTRY, &script),
+        ]);
+        ensure_lua_patched(&exe).expect("build");
+        let patched = assets.join(PATCHED_PAK_NAME);
+        assert_eq!(
+            read_entry(&patched, TEXT_ENTRY),
+            text(STORE_TEXTS.map(|(_, new)| new)).into_bytes()
+        );
+        assert_eq!(read_entry(&patched, OTHER_ENTRY), OTHER_DATA);
+        assert!(is_patched(&read_entry(&patched, TARGET_ENTRY)).expect("check"));
+        assert_eq!(with_store_texts(b"<resources></resources>"), None);
+    }
+
+    #[test]
     fn ensure_reports_a_missing_official() {
         let (_dir, exe, assets) = fixture_game(&[]);
         fs::remove_file(assets.join(OFFICIAL_PAK_NAME)).expect("remove");
@@ -1249,7 +1326,8 @@ mod tests {
         let assets = PathBuf::from(std::env::var("NW_CLIENT_ASSETS").expect("NW_CLIENT_ASSETS"));
         let dir = tempfile::tempdir().expect("tempdir");
         let ours = dir.path().join(PATCHED_PAK_NAME);
-        let touched = build_patched_pak(&assets.join(OFFICIAL_PAK_NAME), &ours).expect("build");
+        let touched =
+            build_patched_pak(&assets.join(OFFICIAL_PAK_NAME), &ours, false).expect("build");
         assert_eq!(touched, AGID_SIGNATURE_STRINGS.len());
         let mut reference = File::open(assets.join(PATCHED_PAK_NAME)).expect("reference");
         let mut copy = File::open(&ours).expect("ours");

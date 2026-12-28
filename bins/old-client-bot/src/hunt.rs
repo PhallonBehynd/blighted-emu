@@ -82,6 +82,8 @@ pub struct HuntSettings {
     pub reach_m: f32,
     /// Time between two attacks of a bot.
     pub attack_interval: Duration,
+    /// Every second attack is one of the three skills on the ability keys, in turn.
+    pub skills: bool,
     /// Time from a 4299 to the bot's 1938.
     pub respawn_wait: Duration,
     /// Longest gap between two own bundles.
@@ -537,9 +539,20 @@ const LEVEL_PITCH: f32 = 0.0;
 /// (its release), so that a second attack queued after it is a press again.
 pub(crate) const ATTACK_FRAMES: [&[ClientKey]; 2] = [&[ClientKey::Attack], &[]];
 
+/// The frames of a press of each ability key.
+const SKILL_FRAMES: [[&[ClientKey]; 2]; 3] = [
+    [&[ClientKey::Ability1], &[]],
+    [&[ClientKey::Ability2], &[]],
+    [&[ClientKey::Ability3], &[]],
+];
+
 /// One bot during its run.
 struct HuntBot {
     hunter: Hunter,
+    /// It uses its skills too ([`HuntSettings::skills`]).
+    skills: bool,
+    /// Its attacks so far.
+    attacks: usize,
     ground: Arc<dyn Ground + Send + Sync>,
     /// Its walk: every input record ([`Mover`]), from the server's places of its body.
     mover: Mover,
@@ -601,7 +614,13 @@ impl FleetBot for HuntBot {
             Some(HuntAction::Attack { yaw }) => {
                 self.mover.halt();
                 self.mover.look([yaw, LEVEL_PITCH]);
-                self.mover.press(&ATTACK_FRAMES);
+                self.attacks += 1;
+                if self.skills && self.attacks.is_multiple_of(2) {
+                    self.mover
+                        .press(&SKILL_FRAMES[self.attacks / 2 % SKILL_FRAMES.len()]);
+                } else {
+                    self.mover.press(&ATTACK_FRAMES);
+                }
             }
             Some(HuntAction::Respawn) => {
                 if let Some(own) = self.view.own_number() {
@@ -674,6 +693,8 @@ pub async fn run_hunt(
     let fleet = Arc::new(settings.fleet.clone());
     let new_bot: NewBot<HuntBot> = Arc::new(move |n| HuntBot {
         hunter: Hunter::new(Arc::clone(&settings), n),
+        skills: settings.skills,
+        attacks: 0,
         ground: Arc::clone(&ground.0),
         mover: Mover::new(InputDevice::Keys, (Arc::clone(&ground.0), ground.1)),
         view: CombatView::default(),
@@ -710,6 +731,7 @@ mod tests {
             starts: vec![[ORIGIN, ORIGIN]],
             reach_m: REACH_M,
             attack_interval: ATTACK_INTERVAL,
+            skills: false,
             respawn_wait: RESPAWN_WAIT,
             max_bundle_gap: Duration::from_millis(250),
         })

@@ -44,6 +44,19 @@ pub struct QueueJoin {
     pub instance_game_mode: Option<String>,
 }
 
+/// Two players of one sim whose duel is fought as an arena match (our rule, 2026-12-26).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuelCall {
+    /// The sim both players are on: it gets the news and the result.
+    pub sim: BusId,
+    /// The arena's game mode (`GameModeID`).
+    pub game_mode: String,
+    /// The level folder of the map the arena plays now.
+    pub level: String,
+    /// The inviter and the player it invited: team 0 and team 1.
+    pub players: [Uuid; 2],
+}
+
 /// A sim to the director: one queue call of a player.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueueCall {
@@ -60,6 +73,18 @@ pub enum QueueCall {
         character: Uuid,
         /// The match.
         match_id: Uuid,
+    },
+    /// Two players accepted a duel: their arena match opens at once, with no queue and no pop.
+    Duel(DuelCall),
+    /// An arena sim: `winner` beat `loser` in the match of `instance`. The director passes it
+    /// to the sim the duel came from; a match of the queue goes nowhere.
+    DuelWon {
+        /// The instance.
+        instance: Uuid,
+        /// The winner's character.
+        winner: Uuid,
+        /// The loser's character.
+        loser: Uuid,
     },
 }
 
@@ -114,6 +139,24 @@ pub enum QueueNewsKind {
     /// The player may move to its match: every player accepted the arena match, or the player
     /// accepted the open Outpost Rush match.
     Ready(MatchPlace),
+    /// The arena match of the duel of the player and `opponent` is open: both go in, the player
+    /// to the first place.
+    DuelReady {
+        /// The other player.
+        opponent: Uuid,
+        /// The player's place and the other's.
+        places: Box<[MatchPlace; 2]>,
+    },
+    /// No arena opened for the duel of the player and `opponent`.
+    DuelNotOpened {
+        /// The other player.
+        opponent: Uuid,
+    },
+    /// The player beat `loser` in their duel in the arena.
+    DuelWon {
+        /// The other player.
+        loser: Uuid,
+    },
 }
 
 /// The director to a sim: what happened to its queued player `character`.

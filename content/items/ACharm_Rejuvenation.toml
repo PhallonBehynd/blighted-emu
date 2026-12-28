@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Rejuvenation"
+base = "PerkCharm_DefBasic"
+notes = "@place-of:BellowsT3"
+name = "@AC_Rejuvenation"
+description = "@AD_Rejuvenation"
+icon_path = "lyshineui/images/icons/items/resource/shard_musket.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/shard_musket.png"
+weight = 0.0

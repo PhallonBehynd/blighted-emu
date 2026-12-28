@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_ChillingEnd"
+base = "PerkCharm_DmgArcane"
+notes = "@place-of:IsabellasBraceletT1"
+name = "@AC_ChillingEnd"
+description = "@AD_ChillingEnd"
+icon_path = "lyshineui/images/icons/items/ammo/arrowbt4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/arrowbt4.png"
+weight = 0.0

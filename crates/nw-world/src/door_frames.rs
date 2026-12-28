@@ -90,14 +90,19 @@ impl DoorFrame {
         self.at
     }
 
+    /// How far `from` is ahead of the door plane (local y), metres: negative behind it.
+    pub fn ahead_m(&self, from: Position) -> f32 {
+        let (sin, cos) = self.yaw.sin_cos();
+        (from.y - self.at.y).mul_add(cos, -(from.x - self.at.x) * sin)
+    }
+
     /// Where a player at `from` lands when it passes the door: the same place along the door
     /// and the same height, [`DOOR_PASS_M`] from the door plane on the other side.
     pub fn other_side(&self, from: Position) -> Position {
         let (sin, cos) = self.yaw.sin_cos();
         let (dx, dy) = (from.x - self.at.x, from.y - self.at.y);
         let along = dx.mul_add(cos, dy * sin);
-        let before = dy.mul_add(cos, -dx * sin);
-        let after = if before < 0.0 {
+        let after = if self.ahead_m(from) < 0.0 {
             DOOR_PASS_M
         } else {
             -DOOR_PASS_M

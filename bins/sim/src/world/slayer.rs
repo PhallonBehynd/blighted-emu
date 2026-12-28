@@ -417,9 +417,28 @@ pub(super) struct SlayerDue {
     pub(super) upper_times: UpperSequenceTimes,
 }
 
+/// How many changes of the keys are kept ([`SlayerTrack::note_keys`]).
+const KEYS_NOTES: usize = 24;
+
+/// The keys and actions of one record ([`SlayerTrack::note_keys`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct KeysNote {
+    /// The record.
+    counter: u16,
+    /// The inputs that are on.
+    inputs: Vec<String>,
+    /// The record flags.
+    flags: u64,
+    /// The fragments the server played before the record.
+    plays: Vec<String>,
+}
+
 /// One player's slayer state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct SlayerTrack {
+    /// The newest changes of the keys held and the actions run, oldest first, for the log line
+    /// of a camp placement the client gave up ([`Self::note_keys`]).
+    recent_keys: std::collections::VecDeque<KeysNote>,
     /// The own states handed out for sending, kept for a test ([`SlayerTrack::keep_sent`]);
     /// `None`: none kept.
     #[cfg(test)]
@@ -461,6 +480,9 @@ pub(super) struct SlayerTrack {
     /// What this tick's own state carries, until that state takes it.
     due: SlayerDue,
 }
+
+/// How the names of the bow's, the guns' and the blunderbuss abilities' own movements start.
+const BOW_FRAGMENTS: [&str; 3] = ["Bow_", "Firearm_", "Ability_Blunderbuss_"];
 
 impl SlayerTrack {
     /// The player's client took its first own state ([`nw_messages::AlcState::spawn`]), whose
@@ -562,6 +584,37 @@ impl SlayerTrack {
         self.newest_frame_s = motion.newest_frame_s;
     }
 
+    /// Notes the inputs `inputs` and the record flags `flags` of record `counter` when they are
+    /// not those of the record before (player report 2026-12-25: a camp's ghost goes at once).
+    pub(super) fn note_keys(&mut self, counter: u16, inputs: &[String], flags: u64) {
+        if self
+            .recent_keys
+            .back()
+            .is_some_and(|note| note.inputs == inputs && note.flags == flags)
+        {
+            return;
+        }
+        if self.recent_keys.len() >= KEYS_NOTES {
+            self.recent_keys.pop_front();
+        }
+        self.recent_keys.push_back(KeysNote {
+            counter,
+            inputs: inputs.to_vec(),
+            flags,
+            plays: self
+                .cage
+                .plays
+                .iter()
+                .map(|play| play.fragment.clone())
+                .collect(),
+        });
+    }
+
+    /// The noted keys ([`Self::note_keys`]), oldest first.
+    pub(super) fn recent_keys(&self) -> impl Iterator<Item = &KeysNote> {
+        self.recent_keys.iter()
+    }
+
     /// The player's settings mask (message 2515; [`UNCHANGED_CLIENT_SETTINGS`] before one came).
     pub(super) const fn settings(&self) -> u32 {
         self.cage.settings
@@ -601,6 +654,21 @@ impl SlayerTrack {
             );
         }
         let mut plays = runner.step(&mut self.cage.state, frame);
+        if let Some(input) = proposal {
+            // Local addition: what the client says it plays, against what the runner plays.
+            tracing::debug!(
+                counter,
+                sequence = input.sequence,
+                state = input.state,
+                second_state = input.second_state,
+                second_sequence = input.second_sequence,
+                server = ?plays
+                    .iter()
+                    .map(|play| (play.layer, play.state, play.fragment.as_str()))
+                    .collect::<Vec<_>>(),
+                "client starts"
+            );
+        }
         let proposed = proposal
             .into_iter()
             .flat_map(|input| [input.sequence, input.second_sequence])
@@ -628,6 +696,30 @@ impl SlayerTrack {
             });
             if fresh {
                 self.cage.started[layer] = counter;
+            }
+            if let Some(now) = now {
+                // The user's report of 2026-12-24: the bow's draw starts again while it is held.
+                let before = layer_play(&self.cage.plays, layer);
+                // 2026-12-25: the blunderbuss's reload starts again or loops.
+                let bow = |play: &LayerPlay| {
+                    BOW_FRAGMENTS
+                        .iter()
+                        .any(|start| play.fragment.starts_with(start))
+                };
+                if (fresh || before.is_some_and(|before| before.fragment != now.fragment))
+                    && (bow(now) || before.is_some_and(bow))
+                {
+                    tracing::info!(
+                        counter,
+                        layer,
+                        restarts = fresh,
+                        state = now.state,
+                        sequence = now.sequence,
+                        fragment = now.fragment.as_str(),
+                        before = before.map(|before| before.fragment.as_str()),
+                        "bow movement"
+                    );
+                }
             }
             if layer == BODY_LAYER {
                 body_restarts_rest = fresh
@@ -734,9 +826,8 @@ impl SlayerTrack {
         &self.cage.body_starts
     }
 
-    /// The layers the script runner played after the newest record, for the tests that read
-    /// their sequences.
-    #[cfg(test)]
+    /// The layers the script runner played after the newest record, for the harvest log and the
+    /// tests that read their sequences.
     pub(super) fn cage_plays(&self) -> &[LayerPlay] {
         &self.cage.plays
     }

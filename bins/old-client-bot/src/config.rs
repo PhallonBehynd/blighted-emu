@@ -132,6 +132,9 @@ pub struct HuntConfig {
     pub reach_m: f32,
     /// Time between two attacks of a bot, in milliseconds.
     pub attack_interval_ms: u64,
+    /// Every second attack is one of the three skills on the ability keys, in turn.
+    #[serde(default)]
+    pub skills: bool,
     /// Time from a 4299 to the bot's 1938, in milliseconds.
     pub respawn_wait_ms: u64,
     /// Seconds in the world per bot.
@@ -307,6 +310,7 @@ impl BotConfig {
             starts: hunt.starts_m.clone(),
             reach_m: hunt.reach_m,
             attack_interval: Duration::from_millis(hunt.attack_interval_ms),
+            skills: hunt.skills,
             respawn_wait: Duration::from_millis(hunt.respawn_wait_ms),
             max_bundle_gap: Duration::from_millis(hunt.max_bundle_gap_ms),
         })

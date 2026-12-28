@@ -30,6 +30,11 @@
 //!   `OutpostRush_T2`/`_T4` (`OPR---Tower` 325.357 s, `OPR_TEST3` 1851.5 s), 0 for
 //!   `OutpostRush_T1` and `_LOSS_T1` (6 ledgers). An event whose modifier gives none takes its own
 //!   `SeasonsXp` cell (`Arena3v3_Win_3_Round` 5: `arena` 159.741 s, `3v3` 638.083 s).
+//! - An event whose modifier row names no PvP experience takes its own `PvpXp` cell (the arena's
+//!   rows: 1,500 for three round wins, 750 for a loss), and one without an `AzothSaltModifier`
+//!   its own `AzothSalt` cell (Inferred: as the season experience's rule above).
+//! - The event's `LootTags` hold for the roll of its item (`ArenaLimit`: every
+//!   `DailyArenaCacheL*` of the bucket `DailyArenaCacheGrant` asks for it).
 //!
 //! The same rule fits the Outpost Rush end events (Observed, 9 ledgers: `OutpostRush_T1` 18,000
 //! coins, azoth 125, umbral 25; `_LOSS_T1` 27,000, 175, 50; `_T2` 27,000, 175, 200; `_T4`
@@ -65,12 +70,16 @@ pub struct ModeReward {
     pub faction_tokens: f64,
     /// Azoth (`WarAzoth` x `Azoth`).
     pub azoth: f64,
+    /// Azoth salt (`WarAzothSalt` x `AzothSaltModifier`, else the event's `AzothSalt`).
+    pub azoth_salt: f64,
     /// Umbral shards (the event's `UmbralCurrency`).
     pub umbral: f64,
     /// Season experience (`SeasonsXp` x `SeasonsXpModifier`, else the event's `SeasonsXp`).
     pub seasons_xp: f64,
     /// The event's `ItemReward` and `ItemRewardQty` (a `[LTID]` loot table or an item).
     pub item: Option<(String, u32)>,
+    /// The event's `LootTags`, for the roll of its item.
+    pub loot_tags: Vec<String>,
 }
 
 /// The `War*` columns of one `RewardData` row.
@@ -88,6 +97,8 @@ pub struct WarAmounts {
     pub faction_tokens: f64,
     /// `WarAzoth`.
     pub azoth: f64,
+    /// `WarAzothSalt`.
+    pub azoth_salt: f64,
     /// `SeasonsXp`.
     pub seasons_xp: f64,
 }
@@ -107,6 +118,8 @@ pub struct ModeModifiers {
     pub faction_tokens: f64,
     /// `Azoth`.
     pub azoth: f64,
+    /// `AzothSaltModifier`.
+    pub azoth_salt: f64,
     /// `SeasonsXpModifier`.
     pub seasons_xp: f64,
 }
@@ -140,6 +153,7 @@ impl WarAmounts {
             faction_reputation: amount(row.war_faction_reputation),
             faction_tokens: amount(row.war_faction_tokens),
             azoth: amount(row.war_azoth),
+            azoth_salt: amount(row.war_azoth_salt),
             seasons_xp: amount(row.seasons_xp),
         }
     }
@@ -155,6 +169,7 @@ impl ModeModifiers {
             faction_reputation: factor(row.faction_reputation_modifier),
             faction_tokens: factor(row.faction_token_modifier),
             azoth: factor(row.azoth),
+            azoth_salt: factor(row.azoth_salt_modifier),
             seasons_xp: amount(row.seasons_xp_modifier),
         }
     }
@@ -175,9 +190,11 @@ impl ModeReward {
             faction_reputation: war.faction_reputation * modifiers.faction_reputation,
             faction_tokens: war.faction_tokens * modifiers.faction_tokens,
             azoth: war.azoth * modifiers.azoth,
+            azoth_salt: war.azoth_salt * modifiers.azoth_salt,
             umbral,
             seasons_xp: war.seasons_xp * modifiers.seasons_xp,
             item,
+            loot_tags: Vec::new(),
         }
     }
 }
@@ -236,6 +253,13 @@ impl ModeRewards {
                     if reward.seasons_xp <= 0.0 {
                         reward.seasons_xp = row.seasons_xp.map_or(NO_FACTOR, amount);
                     }
+                    if reward.pvp_xp <= 0.0 {
+                        reward.pvp_xp = row.pvp_xp.map_or(NO_FACTOR, amount);
+                    }
+                    if reward.azoth_salt <= 0.0 {
+                        reward.azoth_salt = row.azoth_salt.map_or(NO_FACTOR, amount);
+                    }
+                    reward.loot_tags = crate::status_effects::names(row.loot_tags.as_deref());
                     (row.event_id.clone(), reward)
                 }),
         )
@@ -269,6 +293,7 @@ mod tests {
         faction_reputation: 800.0,
         faction_tokens: 800.0,
         azoth: 250.0,
+        azoth_salt: 1.0,
         seasons_xp: 1.0,
     };
     /// Retail `RewardModifierData` `CaptureTheFlag_T4`, `_T2` and `_T3`.
@@ -279,6 +304,7 @@ mod tests {
         faction_reputation: 1.375,
         faction_tokens: 1.6875,
         azoth: 0.5,
+        azoth_salt: 0.0,
         seasons_xp: 15.0,
     };
     const LOSS: ModeModifiers = ModeModifiers {
@@ -288,6 +314,7 @@ mod tests {
         faction_reputation: 0.6875,
         faction_tokens: 1.0,
         azoth: 0.3,
+        azoth_salt: 0.0,
         seasons_xp: 15.0,
     };
     const TIE: ModeModifiers = ModeModifiers {
@@ -297,6 +324,7 @@ mod tests {
         faction_reputation: 1.0,
         faction_tokens: 1.375,
         azoth: 0.4,
+        azoth_salt: 0.0,
         seasons_xp: 15.0,
     };
 
@@ -375,6 +403,20 @@ mod tests {
                 (reward.seasons_xp - seasons_xp).abs() < f64::EPSILON,
                 "{event}"
             );
+        }
+        for (event, pvp_xp, azoth_salt) in [
+            ("Arena3v3_Win_3_Round", 1_500.0, 500.0),
+            ("Arena3v3_Win_2_Round", 1_350.0, 400.0),
+            ("Arena3v3_Win_1_Round", 1_100.0, 250.0),
+            ("Arena3v3_Loss", 750.0, 250.0),
+        ] {
+            let reward = rewards.get(event).expect(event);
+            assert!((reward.pvp_xp - pvp_xp).abs() < f64::EPSILON, "{event}");
+            assert!(
+                (reward.azoth_salt - azoth_salt).abs() < f64::EPSILON,
+                "{event}"
+            );
+            assert_eq!(reward.loot_tags, ["arenalimit"], "{event}");
         }
         // An event without a modifier row: only its own cells (`CATACOMBS5` 1674.582 s).
         let boss = rewards.get("CatacombsKillEvent_Boss_01").expect("boss 1");

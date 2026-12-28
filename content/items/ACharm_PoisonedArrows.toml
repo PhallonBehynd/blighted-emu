@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_PoisonedArrows"
+base = "PerkCharm_DmgCrit"
+notes = "@place-of:DoubloonAntique02"
+name = "@AC_PoisonedArrows"
+description = "@AD_PoisonedArrows"
+icon_path = "lyshineui/images/icons/items/weapon/1hshielddt5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/1hshielddt5.png"
+weight = 0.0

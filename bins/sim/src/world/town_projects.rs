@@ -26,7 +26,10 @@
 //!
 //! - A start comes from the planning board the player has open, for a project of the Fortress or
 //!   Settlement type whose category's tier is one below its level, or for a lifestyle project,
-//!   in a free slot; it runs `CompletionTimeMinutes`. A cancel needs the board open and names the
+//!   in a slot without a Blocking project; another Active one is replaced (Observed: the client's
+//!   planning screen asks `@ui_replace_project_desc`, sends the start alone and shows it as
+//!   started; live 2026-12-27: 13 such starts were refused and the board kept the old project).
+//!   It runs `CompletionTimeMinutes`. A cancel needs the board open and names the
 //!   running project.
 //! - A mission adds points only to a running project of its own category (one runs per type); a
 //!   lifestyle mission's points go to the running lifestyle project, whatever its category (the
@@ -200,11 +203,13 @@ impl ProjectSlots {
         self.slots.get(&(territory, kind))
     }
 
-    /// Whether `territory`'s slot of type `kind` runs a project (Active or Blocking) at Unix ms
-    /// `now_ms`.
-    fn busy(&self, territory: u16, kind: u8, now_ms: u64) -> bool {
-        self.slot(territory, kind).is_some_and(|project| {
-            matches!(project.state, PROJECT_ACTIVE | PROJECT_BLOCKING) && project.ends_ms > now_ms
+    /// Whether `territory`'s slot of type `kind` takes no start of `project` at Unix ms `now_ms`:
+    /// it holds a Blocking project, or runs `project` itself. Another Active one is replaced.
+    fn busy(&self, territory: u16, kind: u8, project: u32, now_ms: u64) -> bool {
+        self.slot(territory, kind).is_some_and(|running| {
+            running.ends_ms > now_ms
+                && (running.state == PROJECT_BLOCKING
+                    || (running.state == PROJECT_ACTIVE && running.project == project))
         })
     }
 
@@ -323,7 +328,7 @@ fn checked_start(
     if owner.is_none() || owner != company {
         return Err(Refusal::NotOwner);
     }
-    if slots.busy(territory, project.kind, now_ms) {
+    if slots.busy(territory, project.kind, project.crc, now_ms) {
         return Err(Refusal::SlotBusy);
     }
     if upgrade.is_some_and(|upgrade| u16::from(tier(upgrade)) + 1 != u16::from(project.level)) {
@@ -632,6 +637,32 @@ mod tests {
         assert_eq!(
             start("CookingProjectId2", Some(TERRITORY), &busy, 1),
             Err(Refusal::SlotBusy)
+        );
+        let active = |project| {
+            ProjectSlots::of(
+                vec![running(project, SETTLEMENT, PROJECT_ACTIVE, NOW_MS + 1)],
+                Vec::new(),
+            )
+        };
+        assert!(
+            start(
+                "CookingProjectId2",
+                Some(TERRITORY),
+                &active("CookingProjectId"),
+                1
+            )
+            .is_ok(),
+            "another active project is replaced"
+        );
+        assert_eq!(
+            start(
+                "CookingProjectId2",
+                Some(TERRITORY),
+                &active("CookingProjectId2"),
+                1
+            ),
+            Err(Refusal::SlotBusy),
+            "it runs already"
         );
         let ended = ProjectSlots::of(
             vec![running(

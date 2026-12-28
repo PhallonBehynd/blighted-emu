@@ -51,6 +51,34 @@ pub trait AccountStore: Clone + Send + Sync + 'static {
         username: &str,
     ) -> impl Future<Output = Result<Option<(Account, String)>, StoreError>> + Send;
 
+    /// The username of a password account and whether it has a recovery code.
+    fn recovery_state(
+        &self,
+        account_id: Uuid,
+    ) -> impl Future<Output = Result<Option<(String, bool)>, StoreError>> + Send;
+
+    /// Stores the keyed hash of a new recovery code in place of the old one.
+    fn set_recovery_code(
+        &self,
+        account_id: Uuid,
+        code_key: &[u8],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The account whose recovery code has the keyed hash `code_key`.
+    fn recovery_account(
+        &self,
+        code_key: &[u8],
+    ) -> impl Future<Output = Result<Option<Uuid>, StoreError>> + Send;
+
+    /// Uses a recovery code: new password hash, new code, all launcher sessions end. The
+    /// username, or `None` when the code is not known ([`nw_db::use_password_recovery`]).
+    fn use_password_recovery(
+        &self,
+        old_key: &[u8],
+        new_key: &[u8],
+        password_hash: &str,
+    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
+
     /// Finds or creates the account of a Discord user and stores the user's newest Discord
     /// username and `email`, the sealed form of the profile's email.
     fn discord_account(
@@ -210,6 +238,20 @@ pub trait CharacterStore: Clone + Send + Sync + 'static {
         world_id: Uuid,
         new: &NewCharacter,
     ) -> impl Future<Output = Result<Character, StoreError>> + Send;
+
+    /// Those of `characters` that have a name change to use ([`nw_db::renames_ordered`]).
+    fn renames_ordered(
+        &self,
+        characters: &[Uuid],
+    ) -> impl Future<Output = Result<Vec<Uuid>, StoreError>> + Send;
+
+    /// Uses the name change of a character of a world ([`nw_db::rename_character`]).
+    fn rename(
+        &self,
+        world_id: Uuid,
+        character_id: Uuid,
+        name: &str,
+    ) -> impl Future<Output = Result<nw_db::RenameOutcome, StoreError>> + Send;
 
     /// Deletes the character `character_id` of `account_id` from its world and frees its name.
     /// Returns whether the account had that character there.

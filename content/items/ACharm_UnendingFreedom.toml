@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_UnendingFreedom"
+base = "PerkCharm_DoTPotencyRed_Haste"
+notes = "@place-of:CompassT5"
+name = "@AC_UnendingFreedom"
+description = "@AD_UnendingFreedom"
+icon_path = "lyshineui/images/icons/items/consumable/foodconfoct2.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodconfoct2.png"
+weight = 0.0

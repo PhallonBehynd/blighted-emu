@@ -157,6 +157,7 @@ pub trait QueueStore: Clone + Send + Sync + 'static {
 pub fn queue_reply(
     status: &QueueStatus,
     world: &WorldConfig,
+    rep_address: String,
     key: &SigningKey,
     now: i64,
 ) -> LoginQueueReply {
@@ -188,7 +189,7 @@ pub fn queue_reply(
                 ticket_id: Some(record.ticket_id.clone()),
                 token: Some(LoginQueueToken {
                     signature: Some(sign_entry(key, &record.claims())),
-                    rep_address: Some(world.rep_address.clone()),
+                    rep_address: Some(rep_address),
                     ticket_id: Some(record.ticket_id.clone()),
                     world_id: Some(record.world_id.to_string()),
                     character_id: Some(record.character_id.to_string()),
@@ -252,7 +253,13 @@ mod tests {
             ticket_id: "ticket-1".to_owned(),
             position: POSITION,
         };
-        let reply = queue_reply(&status, &config.worlds[0], &key, NOW);
+        let reply = queue_reply(
+            &status,
+            &config.worlds[0],
+            config.worlds[0].rep_address.clone(),
+            &key,
+            NOW,
+        );
         let response = reply.login_queue_response;
         let refresh = i64::try_from(config.worlds[0].refresh_interval_seconds).expect("small");
         assert_eq!(
@@ -269,7 +276,13 @@ mod tests {
         let config = valid();
         let key = SigningKey::from_hex(KEY_HEX).expect("key");
         let status = QueueStatus::Admitted(record());
-        let reply = queue_reply(&status, &config.worlds[0], &key, NOW);
+        let reply = queue_reply(
+            &status,
+            &config.worlds[0],
+            config.worlds[0].rep_address.clone(),
+            &key,
+            NOW,
+        );
         let token = reply.login_queue_response.token.expect("token");
         assert_eq!(token.rep_address.as_deref(), Some("127.0.0.1:33435"));
         assert_eq!(token.persona_id, Some(Uuid::from_u128(1).to_string()));

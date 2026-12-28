@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Unmovable"
+base = "PerkCharm_RangeDefense_Physical"
+notes = "@place-of:RawhideT0"
+name = "@AC_Unmovable"
+description = "@AD_Unmovable"
+icon_path = "lyshineui/images/icons/items/consumable/foodconfoct3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/foodconfoct3.png"
+weight = 0.0

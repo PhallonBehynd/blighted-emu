@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_Expeditious"
+base = "PerkCharm_RangeDefense_Elemental"
+socket_type = "Defense"
+perk_bucket = "ACB_Expeditious"

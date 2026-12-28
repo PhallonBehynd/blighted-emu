@@ -48,6 +48,8 @@ struct Accounts {
     totp: HashMap<Uuid, AccountTotp>,
     /// The keyed hashes of each account's recovery codes, with whether each was used.
     recovery_codes: HashMap<Uuid, Vec<(Vec<u8>, bool)>>,
+    /// The keyed hash of each account's password recovery code.
+    password_recovery: HashMap<Uuid, Vec<u8>>,
 }
 
 impl Accounts {
@@ -141,6 +143,61 @@ impl AccountStore for MemoryAccounts {
                 .get(id)
                 .map(|account| (account.clone(), hash.clone()))
         }))
+    }
+
+    async fn recovery_state(&self, account_id: Uuid) -> Result<Option<(String, bool)>, StoreError> {
+        let accounts = lock(&self.0);
+        let name = accounts
+            .passwords
+            .iter()
+            .find(|(_, (id, _))| *id == account_id)
+            .map(|(name, _)| name.clone());
+        Ok(name.map(|name| (name, accounts.password_recovery.contains_key(&account_id))))
+    }
+
+    async fn set_recovery_code(&self, account_id: Uuid, code_key: &[u8]) -> Result<(), StoreError> {
+        lock(&self.0)
+            .password_recovery
+            .insert(account_id, code_key.to_vec());
+        Ok(())
+    }
+
+    async fn recovery_account(&self, code_key: &[u8]) -> Result<Option<Uuid>, StoreError> {
+        Ok(lock(&self.0)
+            .password_recovery
+            .iter()
+            .find(|(_, key)| *key == code_key)
+            .map(|(id, _)| *id))
+    }
+
+    async fn use_password_recovery(
+        &self,
+        old_key: &[u8],
+        new_key: &[u8],
+        password_hash: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let mut accounts = lock(&self.0);
+        let Some(account) = accounts
+            .password_recovery
+            .iter()
+            .find(|(_, key)| *key == old_key)
+            .map(|(id, _)| *id)
+        else {
+            return Ok(None);
+        };
+        let name = accounts
+            .passwords
+            .iter_mut()
+            .find(|(_, (id, _))| *id == account)
+            .map(|(name, (_, hash))| {
+                *hash = password_hash.to_owned();
+                name.clone()
+            });
+        if name.is_some() {
+            accounts.password_recovery.insert(account, new_key.to_vec());
+            accounts.sessions.retain(|_, (id, _)| *id != account);
+        }
+        Ok(name)
     }
 
     async fn discord_account(
@@ -388,6 +445,7 @@ impl GameSessionStore for MemoryGameSessions {
 struct Characters {
     worlds: HashMap<Uuid, Vec<Character>>,
     names: HashMap<String, Uuid>,
+    renames: HashSet<Uuid>,
     banned: HashSet<Uuid>,
     banned_addresses: HashSet<BanKey>,
 }
@@ -404,6 +462,11 @@ impl MemoryCharacters {
             worlds,
             ..Characters::default()
         })))
+    }
+
+    /// Gives `character` a name change.
+    pub(crate) fn order_rename(&self, character: Uuid) {
+        lock(&self.0).renames.insert(character);
     }
 
     /// Bans `account`.
@@ -486,6 +549,51 @@ impl CharacterStore for MemoryCharacters {
             .or_default()
             .push(character.clone());
         Ok(character)
+    }
+
+    async fn renames_ordered(&self, characters: &[Uuid]) -> Result<Vec<Uuid>, StoreError> {
+        let store = lock(&self.0);
+        let ordered = |character: &Uuid| store.renames.contains(character);
+        Ok(characters.iter().copied().filter(ordered).collect())
+    }
+
+    async fn rename(
+        &self,
+        world_id: Uuid,
+        character_id: Uuid,
+        name: &str,
+    ) -> Result<nw_db::RenameOutcome, StoreError> {
+        use nw_db::RenameOutcome;
+        let mut store = lock(&self.0);
+        if !store.renames.contains(&character_id) {
+            return Ok(RenameOutcome::NotOrdered);
+        }
+        let key = name.to_lowercase();
+        if store
+            .names
+            .get(&key)
+            .is_some_and(|holder| *holder != character_id)
+        {
+            return Ok(RenameOutcome::Taken);
+        }
+        store.renames.remove(&character_id);
+        store.names.retain(|_, holder| *holder != character_id);
+        store.names.insert(key, character_id);
+        let world = store
+            .worlds
+            .get_mut(&world_id)
+            .ok_or(StoreError::UnknownWorld)?;
+        let kept = world
+            .iter_mut()
+            .find(|character| character.id == character_id)
+            .is_some_and(|character| {
+                std::mem::replace(&mut character.name, name.to_owned()) == name
+            });
+        Ok(if kept {
+            RenameOutcome::Kept
+        } else {
+            RenameOutcome::Renamed
+        })
     }
 
     async fn delete(
@@ -1052,6 +1160,48 @@ pub(crate) mod contract {
         format!("{prefix}{}", Uuid::new_v4().simple())
     }
 
+    /// Checks the password recovery code of an [`AccountStore`].
+    async fn password_recovery<S: AccountStore>(store: &S) {
+        let name = unique("recover");
+        let account = store
+            .create_password_account(&name, HASH)
+            .await
+            .expect("account");
+        let mut session = [7_u8; 32];
+        session[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        store
+            .create_launcher_session(session, account.id, FAR_FUTURE)
+            .await
+            .expect("session");
+        let (first, old, new) = (unique("k"), unique("k"), unique("k"));
+        let (first, old, new) = (first.as_bytes(), old.as_bytes(), new.as_bytes());
+        let state = store.recovery_state(account.id).await.expect("state");
+        assert_eq!(state, Some((name.clone(), false)));
+        let nobody = store.recovery_state(Uuid::new_v4()).await.expect("nobody");
+        assert_eq!(nobody, None);
+        for key in [first, old] {
+            store
+                .set_recovery_code(account.id, key)
+                .await
+                .expect("code");
+        }
+        let state = store.recovery_state(account.id).await.expect("state");
+        assert_eq!(state, Some((name.clone(), true)));
+        for (key, owner) in [(first, None), (old, Some(account.id))] {
+            assert_eq!(store.recovery_account(key).await.expect("owner"), owner);
+        }
+        for (hash, wanted) in [("new hash", Some(name.clone())), ("again", None)] {
+            let used = store.use_password_recovery(old, new, hash).await;
+            assert_eq!(used.expect("used"), wanted, "a code works once");
+        }
+        let login = store.password_login(&name).await.expect("login");
+        assert_eq!(login.expect("stays").1, "new hash");
+        let owner = store.recovery_account(new).await.expect("next code");
+        assert_eq!(owner, Some(account.id));
+        let ended = store.launcher_session_account(session).await;
+        assert_eq!(ended.expect("session"), None, "old sessions end");
+    }
+
     /// Checks the login bans and the stored address of an [`AccountStore`]: `account` logged in
     /// with Discord `profile` and the sealed `email`. Each ban is added through `nw_db` for
     /// PostgreSQL and through [`MemoryAccounts::ban_login`] in memory, by [`BanLogin`].
@@ -1163,6 +1313,7 @@ pub(crate) mod contract {
 
     /// Checks an [`AccountStore`].
     pub(crate) async fn accounts(store: impl AccountStore + BanLogin) {
+        password_recovery(&store).await;
         let username = unique("u");
         let account = store
             .create_password_account(&username, HASH)

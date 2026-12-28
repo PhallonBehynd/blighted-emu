@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Royal"
+base = "PerkCharm_DmgHeadshot"
+notes = "@place-of:AzothCrystalT1"
+name = "@AC_Royal"
+description = "@AD_Royal"
+icon_path = "lyshineui/images/icons/items/weapon/2hbowdropt3.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hbowdropt3.png"
+weight = 0.0

@@ -25,6 +25,26 @@ pub(super) fn stations(props: &TownProps) -> Vec<Station> {
         .collect()
 }
 
+/// Where a player stands that enters the house on plot `plot` and that leaves it: the places of
+/// the plot slice's own `EnterTransform` and `ExitTransform`. `None` for a plot that is no prop
+/// of `props` or whose row names none.
+pub(super) fn house_spots(
+    props: &TownProps,
+    plot: &[u8; nw_messages::wire::RAW_ID_LEN],
+) -> Option<([f32; 3], [f32; 3])> {
+    let (_, prop) = props
+        .iter()
+        .enumerate()
+        .find(|(index, _)| dynamic_ref(PROP_NAMESPACE, *index) == *plot)?;
+    prop.enter.zip(prop.exit)
+}
+
+/// The id of prop `index` of a table.
+#[cfg(test)]
+pub(super) fn prop_id(index: usize) -> [u8; nw_messages::wire::RAW_ID_LEN] {
+    dynamic_ref(PROP_NAMESPACE, index)
+}
+
 fn station(index: usize, prop: &TownProp) -> Option<Station> {
     spawned_station(
         dynamic_ref(PROP_NAMESPACE, index),
@@ -89,6 +109,22 @@ mod tests {
          "members": ["010d01034599065345d8bbc91f74037fff"]},
         {"asset": "007cf140474555d9aa1af9a817fc5443", "members": []}
     ]}"#;
+
+    #[test]
+    fn a_house_plot_names_where_its_players_enter_and_leave() {
+        let props = TownProps::parse(
+            r#"{"props": [
+                {"asset": "007cf140474555d9aa1af9a817fc5443", "members": []},
+                {"asset": "007cf140474555d9aa1af9a817fc5443", "members": [],
+                 "enter": [1.0, 2.0, 3.5], "exit": [4.0, 5.0, 1.5]}
+            ]}"#,
+        )
+        .expect("table");
+        let spots = |index| house_spots(&props, &dynamic_ref(PROP_NAMESPACE, index));
+        assert_eq!(spots(1), Some(([1.0, 2.0, 3.5], [4.0, 5.0, 1.5])));
+        assert_eq!(spots(0), None, "a prop without the places");
+        assert_eq!(spots(2), None, "no prop");
+    }
 
     #[test]
     fn a_prop_is_a_card_of_its_slice_and_its_retail_states_at_its_place() {

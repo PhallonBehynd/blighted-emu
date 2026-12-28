@@ -1,0 +1,6 @@
+schema = 1
+kind = "item"
+action = "override"
+id = "1hDagger_Slot4_DropT5"
+bind_on_pickup = 0
+bind_on_equip = 1

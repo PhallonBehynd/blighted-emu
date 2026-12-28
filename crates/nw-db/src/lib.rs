@@ -32,11 +32,13 @@ mod items;
 mod log_out_state;
 mod login_ban;
 mod loot_tracker;
+mod market;
 mod meta_achievements;
 mod migrate;
 mod mounts;
 mod music;
 mod notifications;
+mod password_recovery;
 mod player_raids;
 mod position;
 mod privacy;
@@ -83,8 +85,9 @@ pub use admin::{
 pub use analytics::{AnalyticsRecord, delete_old_analytics_events, insert_analytics_events};
 pub use arena::{DUNGEON_ID_LEN, SavedArena, SavedStay};
 pub use character::{
-    CHANGED_LOOK_KEY, character_by_id, character_name_taken, characters_for_account,
-    delete_character, insert_character, release_character_name, reserve_character_name,
+    CHANGED_LOOK_KEY, RenameOrder, RenameOutcome, character_by_id, character_name_taken,
+    characters_for_account, delete_character, insert_character, order_rename,
+    release_character_name, rename_character, renames_ordered, reserve_character_name,
     save_changed_look, save_published_look,
 };
 pub use character_save::CharacterSave;
@@ -124,7 +127,7 @@ pub use invasions::{
     territory_upgrades,
 };
 pub use items::{
-    AccountSkins, SavedInventory, SavedItem, SavedItemRolls, SavedLoadout, SavedPlace,
+    AccountSkins, SavedInventory, SkinDye, SavedItem, SavedItemRolls, SavedLoadout, SavedPlace,
     SavedStoredItem, character_inventory, character_items, collect_account_skins,
     save_character_items,
 };
@@ -136,11 +139,17 @@ pub use login_ban::{
     remove_login_ban,
 };
 pub use loot_tracker::SavedTrackedLoot;
+pub use market::{
+    MARKET_CHARACTER, MarketFill, MarketLine, fill_market, note_crafted, prepare_market,
+};
 pub use meta_achievements::SavedSlot;
 pub use migrate::{GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 pub use mounts::{DYE_LEN, SavedMount, SavedMounts};
 pub use music::SavedMusic;
 pub use notifications::SavedNotifications;
+pub use password_recovery::{
+    recovery_account, recovery_state, set_recovery_code, use_password_recovery,
+};
 pub use player_raids::{PlayerRaidRecord, delete_player_raid, load_player_raids, save_player_raid};
 pub use position::{
     SaveOutcome, SavedCharacter, SavedPosition, character_position, save_character_position,
@@ -149,8 +158,8 @@ pub use position::{
 pub use privacy::{
     AccountPrivacySetting, PRIVACY_EVERYONE, PRIVACY_FRIEND_REQUESTS, PRIVACY_FRIENDS,
     PRIVACY_NO_ONE, PRIVACY_ONLINE_STATUS, PRIVACY_ONLY_ME, PRIVACY_PRIVATE_CHAT,
-    PRIVACY_PUBLIC_CHAT, PRIVACY_VOICE, PrivacySetting, privacy_changes_since, privacy_settings,
-    set_privacy_settings,
+    PRIVACY_PUBLIC_CHAT, PRIVACY_VOICE, PrivacySetting, hidden_online_statuses,
+    privacy_changes_since, privacy_settings, set_privacy_settings,
 };
 pub use progression::{
     SavedLootLimit, SavedProgression, character_progression, save_character_progression,
@@ -192,7 +201,7 @@ pub use stats::{
 pub use status_effects::SavedStatusEffect;
 pub use territory::{
     TerritoryOwner, UPKEEP_INTERVAL_MS, UPKEEP_PAYABLE_BEFORE_MS, clear_territory_owner,
-    set_territory_owner, territory_claim_counts, territory_owners,
+    give_territory, set_territory_owner, territory_claim_counts, territory_owners,
 };
 pub use town_projects::{
     LifestyleBuff, PROJECT_ACTIVE, PROJECT_BLOCKING, PROJECT_CANCELLED, PROJECT_COMPLETED,
@@ -206,8 +215,8 @@ pub use trading_post::{
     OrderEnd, OrderItem, OrderKind, OrderPage, OrderRefusal, OrderSearch, OrderStatus,
     ShopPurchase, TakenDelivery, TradeSide, cancel_order, character_orders, claim_shop_purchase,
     complete_order, expire_orders, orders_by_id, owe_deliveries, post_order, record_trade,
-    release_shop_purchase, return_deliveries, search_orders, shop_purchases_of, take_deliveries,
-    tax_of,
+    release_shop_purchase, return_deliveries, search_orders, sell_to_market, shop_purchases_of,
+    take_deliveries, tax_of,
 };
 pub use travel::{
     PLOT_ID_LEN, SavedCamp, SavedHome, SavedHomeRecord, SavedHousingItem, SavedTravel,

@@ -245,6 +245,16 @@ impl CageCondition {
         })
     }
 
+    /// Whether it tests a marker of the playing fragment.
+    pub fn tests_marker(&self) -> bool {
+        match self {
+            Self::All(parts) | Self::Any(parts) => parts.iter().any(Self::tests_marker),
+            Self::Not(part) => part.tests_marker(),
+            Self::Marker(_) => true,
+            _ => false,
+        }
+    }
+
     /// Whether it holds for the mob `mob` tells of.
     pub fn holds_with(&self, mob: &MobCage<'_>) -> bool {
         match self {

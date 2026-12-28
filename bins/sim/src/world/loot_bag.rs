@@ -62,10 +62,11 @@ use nw_sim_core::Position;
 use uuid::Uuid;
 
 use super::crafting::{NO_GUILD_ID, NO_PERMISSION_OPTIONS, NO_RAID};
-use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
+use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY, node_key};
 use super::gear::{BagEntry, ItemReason, MovedStack, unix_ns};
 use super::item_calls::moved_stacks;
 use super::slots::Slot;
+use super::soulmarks;
 use super::statics::{bag_glow, bag_taken, filled_bag, interactor_target};
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::ObjectiveRun;
@@ -419,6 +420,17 @@ impl LootBags {
         self.insert(sim, position, None, (items, values), form, now_ms)
     }
 
+    /// Makes player `player` the owner of the loot bags `ids`, which its loot tracker lists: a
+    /// character gets a new number at each login, and its bags were its old number's (player
+    /// report 2026-12-28: after a relog the bag at the player's feet was refused 14 times).
+    pub(super) fn adopt(&mut self, ids: &[[u8; RAW_ID_LEN]], player: u64) {
+        for bag in self.bags.values_mut() {
+            if bag.owner.is_some() && matches!(bag.form, BagForm::Loot) && ids.contains(&bag.id) {
+                bag.owner = Some(player);
+            }
+        }
+    }
+
     /// The id that the next bag dropped on sim `sim` gets.
     pub(super) fn next_id(&self, sim: Uuid) -> [u8; RAW_ID_LEN] {
         // A dynamic spawn: retail gives dynamic entities an even first id byte (GDE id note).
@@ -683,7 +695,7 @@ pub(super) struct PlayerLoot {
     /// The looted instanced objects whose looter is beyond their range: off the replicated
     /// list, still locked ([`Self::opened`]).
     away: Vec<TrackedLoot>,
-    limits: LootLimitCounts,
+    pub(super) limits: LootLimitCounts,
 }
 
 /// How a looted instanced object's tracker entry follows its looter.
@@ -861,6 +873,7 @@ impl PlayerLoot {
                         })
                         .collect(),
                 }),
+                scripts: None,
             }),
         }
     }
@@ -988,8 +1001,9 @@ impl PlayerLoot {
     /// Lists `entry` in place of any entry of the same bag, listed or away; the tracker member
     /// with version `version`.
     fn track_looted(&mut self, entry: TrackedLoot, version: u64) -> BundleMember {
-        self.tracked.retain(|loot| loot.bag != entry.bag);
-        self.away.retain(|loot| loot.bag != entry.bag);
+        let same = |loot: &TrackedLoot| node_key(&loot.bag) == node_key(&entry.bag);
+        self.tracked.retain(|loot| !same(loot));
+        self.away.retain(|loot| !same(loot));
         self.tracked.push(entry);
         self.tracker(version)
     }
@@ -1005,12 +1019,13 @@ impl PlayerLoot {
 
     /// Whether the tracker holds object `object` as looted (an opened chest, an instanced
     /// object gathered), listed or away: the player may not gather it until its entry's reset
-    /// ([`Self::due`]).
+    /// ([`Self::due`]). A level object is the same one under its id with a last half of 0 or 1
+    /// ([`node_key`]).
     pub(super) fn opened(&self, object: &[u8; RAW_ID_LEN]) -> bool {
         self.tracked
             .iter()
             .chain(&self.away)
-            .any(|loot| loot.bag == *object && loot.state == LOOT_TAKEN)
+            .any(|loot| node_key(&loot.bag) == node_key(object) && loot.state == LOOT_TAKEN)
     }
 
     /// The replicated list's entry of `bag`, when it names it.
@@ -1426,6 +1441,9 @@ impl SimWorld {
             player.list_version = version;
             player.extra_members.push(member);
         }
+        if sent == LimitsSent::Spawn {
+            self.send_cyclic_states(number);
+        }
     }
 
     /// Mob `mob`, killed by player `killer` at `now_ms`, drops a loot bag for each player the
@@ -1452,6 +1470,12 @@ impl SimWorld {
     /// `LootTags` of territory 12 (`Monarchs`) and 6 (`Windsward`) name them. Before, no kill
     /// roll held a territory's tag, and no Valoth dropped his boots.
     pub(super) fn territory_loot_tags(&mut self, number: u64) -> Vec<String> {
+        let ids = self.loot_territories(number);
+        self.content.fishing.territory_tags(&ids)
+    }
+
+    /// The areas and territories player `number` is in ([`Self::territory_loot_tags`]).
+    pub(super) fn loot_territories(&mut self, number: u64) -> Vec<u16> {
         let Some(player) = self
             .player_by_number(number)
             .and_then(|entity| self.world.get::<Player>(entity))
@@ -1467,7 +1491,7 @@ impl SimWorld {
         );
         ids.sort_unstable();
         ids.dedup();
-        self.content.fishing.territory_tags(&ids)
+        ids
     }
 
     /// Mob `mob` drops player `killer`'s loot bag at its corpse at `now_ms`: the roll of its
@@ -1535,13 +1559,22 @@ impl SimWorld {
                     items = ?roll.items,
                     "loot table rolled"
                 );
+                let mut roll = roll;
+                let marks = {
+                    let context = LootContext {
+                        tags: &bonuses.tags,
+                        ..self.loot_context(killer, Some((mob, &tags)), &reached)
+                    };
+                    self.soulmarks(killer, soulmarks::ENEMY_TABLE, context, &roll.items)
+                };
+                roll.items.extend(marks);
                 roll
             }
             None => LootRoll::default(),
         };
-        let hints = rolled.gear_scores.clone();
+        let mut hints = rolled.gear_scores.clone();
         let mut items = self.limit_loot(killer, rolled);
-        items.extend(self.mutation_kill_loot(killer, mob));
+        items.extend(self.mutation_kill_loot(killer, mob, &mut hints));
         items.extend(quest_items);
         let rolled = !items.is_empty();
         let (items, values) = self.roll_drops(killer, Some(mob), items, &hints);
@@ -1890,6 +1923,20 @@ mod tests {
         );
     }
 
+    /// Player report 2026-12-28: after a relog (a new player number) its own bag was refused.
+    #[test]
+    fn a_character_that_comes_back_takes_its_own_bags_and_no_other() {
+        const BACK: u64 = 8;
+        let (mut bags, own) = bags_with(pork());
+        let other = bags.drop_bag(bag_namespace(1), AT, KILLER, pork(), Vec::new(), NOW);
+        let empty = bags.drop_bag(bag_namespace(1), AT, KILLER, Vec::new(), Vec::new(), NOW);
+        bags.adopt(&[own, empty], BACK);
+        assert!(bags.takeable(&own, BACK).is_some());
+        assert!(bags.takeable(&own, KILLER).is_none());
+        assert!(bags.takeable(&other, BACK).is_none(), "not on its list");
+        assert!(bags.takeable(&empty, BACK).is_none(), "nobody's bag");
+    }
+
     #[test]
     fn a_bag_keeps_the_values_of_its_items_through_takes() {
         const SWORD: &str = "1hSwordT5";
@@ -2173,6 +2220,23 @@ mod tests {
             panic!("tracker");
         };
         assert!(state.loot.expect("map").elements.is_empty());
+    }
+
+    #[test]
+    fn an_opened_chest_stays_locked_under_the_other_id_of_the_same_object() {
+        const RESET_MS: u64 = NOW + 3_600_000;
+        let mut loot = PlayerLoot::default();
+        let id = |last: u8| {
+            let mut id = [7; RAW_ID_LEN];
+            id[RAW_ID_LEN / 2..].fill(0);
+            id[RAW_ID_LEN / 2] = last;
+            id
+        };
+        loot.track_opened(id(1), AT, NOW, RESET_MS, 1);
+        assert!(loot.opened(&id(1)) && loot.opened(&id(0)));
+        assert!(!loot.opened(&id(2)), "another object");
+        loot.track_opened(id(0), AT, NOW, RESET_MS, 2);
+        assert_eq!(loot.tracked.len(), 1, "one entry for one chest");
     }
 
     #[test]

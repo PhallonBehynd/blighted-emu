@@ -218,7 +218,8 @@ impl SimWorld {
     }
 
     /// The height a GM teleport to `to` drops from: the floor at most
-    /// [`TELEPORT_FLOOR_ABOVE_M`] above the asked point when one is there, else the floor at
+    /// [`TELEPORT_FLOOR_ABOVE_M`] above the asked point when one is there and no floor under
+    /// the point is nearer (a room under a low roof), else the floor at
     /// most [`TELEPORT_FLOOR_BELOW_M`] under it, else, when the asked point is under the
     /// terrain, the place an arriving player stands there (`onto_ground`: the floor from the
     /// terrain, or the swim height), else the asked height. A point taken from the data can sit
@@ -232,6 +233,11 @@ impl SimWorld {
         self.ground
             .floor_at(to.x, to.y, to.z + TELEPORT_FLOOR_ABOVE_M)
             .filter(|floor| *floor > to.z && *floor <= to.z + TELEPORT_FLOOR_ABOVE_M)
+            .filter(|floor| {
+                self.ground
+                    .floor_at(to.x, to.y, to.z)
+                    .is_none_or(|under| to.z - under >= *floor - to.z)
+            })
             .or_else(|| {
                 self.ground
                     .floor_at(to.x, to.y, to.z)

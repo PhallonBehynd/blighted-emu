@@ -51,6 +51,8 @@ const LORE_REFUSED: u8 = 2;
 const LORE_REACH_M: f32 = 15.0;
 /// The game events one way into a detection sphere sets off.
 const ONE_DETECTION: u32 = 1;
+/// How far from its quest object's point the start object of a fight may stand, metres.
+const FIGHT_START_REACH_M: f32 = 3.0;
 /// The body a hit meets on a quest object that takes hits ([`SimWorld::quest_object_places`]).
 /// Our choice from the level data: the level solids of each corruption growth of
 /// `12_survivors` that stand on its point (bodies of its capital's entity in the level
@@ -712,6 +714,48 @@ impl SimWorld {
         lock.map(|lock| lock.reset_ms.saturating_sub(server_ms))
     }
 
+    /// Player `number` stands in the detection spheres of the quest objects `inside`: each start
+    /// object of a fight that stands on one of them is used, while a quest of the player owes
+    /// that fight. Such an object has no prompt (`Gatherable_Quest_Proximity`): coming near is
+    /// its use. player report, 2026-12-26: `99B_MSQ_05_findingfort` waited for
+    /// `99B_MSQ_05_YonasRetreat_WaveComplete`, and `WorldEvent_Enc_99B_MSQ_YonasRetreat` for a
+    /// use of its object that no client can send.
+    fn start_fights_at(&mut self, number: u64, inside: &[usize], now_ms: u64) {
+        let mut used = Vec::new();
+        for index in inside {
+            let Some(object) = self.content.quest_objects.get(*index) else {
+                continue;
+            };
+            for (start, stands) in self
+                .encounter_objects
+                .fresh_within(object.position, FIGHT_START_REACH_M)
+            {
+                let Some(slice) = self.encounter_objects.slice_of(start) else {
+                    continue;
+                };
+                if !self
+                    .start_object_gatherable(slice, stands)
+                    .is_some_and(|own| own.id.eq_ignore_ascii_case(&object.gatherable))
+                {
+                    continue;
+                }
+                let success = self.content.dungeon_scripts.success_event_of_start(slice);
+                let starts = [object.event.as_str(), object.own_id()];
+                let owes = self
+                    .quests_of_player(number)
+                    .iter()
+                    .any(|quest| quest.run.owes_fight(&starts, success.unwrap_or_default()));
+                if owes {
+                    used.push((start, slice.to_owned()));
+                }
+            }
+        }
+        for (start, slice) in used {
+            tracing::info!(player = number, %slice, "a player came to the start of a fight");
+            self.encounter_objects.gathered(start, now_ms);
+        }
+    }
+
     /// Sets off the game event of each quest object whose detection sphere a player with quests
     /// came into, at `now_ms`: once per way in, and only while one of its quests counts that
     /// event, so a player already inside when its task starts sets it off then (Observed: retail
@@ -746,6 +790,7 @@ impl SimWorld {
                 continue;
             };
             let inside = self.content.quest_objects.detected_at(position);
+            self.start_fights_at(number, &inside, now_ms);
             let entered: Vec<(usize, String)> = {
                 let Some(mut player) = self.world.get_mut::<Player>(entity) else {
                     continue;
@@ -762,14 +807,22 @@ impl SimWorld {
                                 .loot
                                 .opened(&phased_gde_ref(id, level_phase(&player)))
                         });
-                        let event = (!locked).then_some(&object.event)?;
-                        quests
-                            .is_some_and(|quests| {
+                        // A quest may wait for the object by its gatherable's id instead of its
+                        // event (`Quest_28002` waits for `17_IQ_CorruptionTrail_01`, whose
+                        // gatherable fires `IO_17_IQ_CorruptionTrail_01`), and for the ones after
+                        // it by their variants.
+                        let waited = |event: &str| {
+                            quests.is_some_and(|quests| {
                                 quests
                                     .iter()
                                     .any(|quest| quest.run.counts_game_event(event))
                             })
-                            .then(|| (*index, event.clone()))
+                        };
+                        (!locked)
+                            .then_some([object.event.as_str(), object.own_id()])?
+                            .into_iter()
+                            .find(|event| waited(event))
+                            .map(|event| (*index, event.to_owned()))
                     })
                     .collect()
             };

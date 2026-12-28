@@ -117,6 +117,10 @@ impl CageWorld for CageEngine<'_> {
         self.run.cooldown_test(test, self.now_ms)
     }
 
+    fn fishing_state(&self) -> Option<u32> {
+        Some(self.body.fishing.state.value())
+    }
+
     fn move_speed(&self, centi_mps: i32, compare: ValueCompare, _output: bool) -> bool {
         self.body.moves(centi_mps, compare)
     }
@@ -146,7 +150,7 @@ impl CageWorld for CageEngine<'_> {
     }
 
     fn slot_holds_item(&self, slot: &str) -> bool {
-        self.world.slot_holds_item(slot)
+        self.world.slot_holds_item(slot) || self.body.mount.food_in(slot)
     }
 
     fn tag_in_slot(&self, tag: &str, slot: &str) -> bool {
@@ -248,6 +252,18 @@ fn gather_hand_tags(
     weapon_tags(data, gear.worn_item(tool_slot?)?)
 }
 
+/// The Mannequin tags of the pole in the hand of `player` (`1H_Melee`, `FishingPole`, `Tool`),
+/// from the step on that the client has it out. Observed live 2026-12-26 17:01 UTC: with the pole
+/// out the client stood in `Idle_1H_Melee_Tool` (4063); ours sent the plain `Idle` (1081), so each
+/// own state took the client over: its cast bar began again several times a second and its reel
+/// swung the weapon.
+fn fishing_hand_tags(data: &CombatData, player: &Player) -> Option<Vec<String>> {
+    if !player.fishing.client_has_pole() {
+        return None;
+    }
+    weapon_tags(data, player.gear.as_ref()?.worn_item(FISHING_SLOT)?)
+}
+
 /// The tags the server's state gives the tag state of `record`: the hand's `hand_tags`, and
 /// [`AUTO_RUN_TAG`] while the record's autorun is on ([`InputRecord::autorun_on`]). Retail
 /// autorun capture `brim_runtoggle_spam`: with the autorun on the client ran forward at the
@@ -292,6 +308,12 @@ pub(super) fn runner_facing_yaw(player: &Player, record: &InputRecord) -> Option
     }
 }
 
+/// The input of the client's give-up key (E while downed).
+const GIVE_UP_KEY: &str = "give_up";
+/// The input of the inventory key, and the action it starts.
+const INVENTORY_KEY: &str = "toggleInventoryWindow";
+const INVENTORY_ACTION: &str = "Inventory_UI";
+
 /// Notes the capsule sizes `fits` that fit where a player's body stands in `noted`: whether they
 /// changed. The inventory and storage (`Inventory_UI`, `ResizeType` `Default`) and a gather
 /// (`Gather`, `Crouch`) start only where their capsule fits; where it does not, the client takes
@@ -323,6 +345,11 @@ pub(super) fn step(
     (now_ms, server_ms): (u64, u64),
 ) -> (Vec<LayerPlay>, HandMove) {
     let mut parts = PartClock::new();
+    let music_key = data
+        .ability_inputs_on(|number| record.input_on(number))
+        .iter()
+        .any(|input| input == super::music::ACTIVATE_KEY);
+    player.note_music_key(music_key, now_ms, server_ms);
     let item = player
         .gear
         .as_ref()
@@ -350,7 +377,8 @@ pub(super) fn step(
     };
     parts.input(InputPart::ActionFacts);
     let height_to_ground_m = height_to_ground(player, ground);
-    let controller_fits = ControllerFits::at(ground, player.tracked.position());
+    let controller_fits = ControllerFits::at(ground, player.tracked.position())
+        .with_body(player.tracked.capsule_shape());
     if note_capsule_fits(&mut player.capsule_fits, controller_fits) {
         tracing::debug!(
             player = player.number,
@@ -398,22 +426,23 @@ pub(super) fn step(
         road_share: health.road_share,
         loadout_open: player.looking_through_loadout,
         grit: GritLevel {
-            active: player
-                .attack_playing
-                .as_ref()
-                .is_some_and(|playing| playing.grit_on(now_ms)),
+            active: player.grit_on(now_ms),
             value: f64::from(health.grit),
             max: f64::from(GRIT_MAX),
         },
         velocity: [f64::from(right), f64::from(forward), 0.0],
         // Before its first input it faces yaw 0, as its body turn reads it.
         facing_yaw: runner_facing_yaw(player, record).unwrap_or_default(),
-        mount: health.mount,
+        mount: MountFacts {
+            food_ready: super::mount::food_ready(content, player, server_ms),
+            ..health.mount
+        },
         belong: health.belong,
         trading: health.trading,
         in_house: player.travel.inside().is_some(),
         fast_travel: player.travel.fast_travel_channels(),
-        unstuck: player.travel.unstuck_due(),
+        // A dead player plays its death, not the kneel.
+        unstuck: player.travel.unstuck_due() && !health.dead,
         auto_traverse: player.slayer.auto_traverse(),
         spell_spawn: if player.abilities.spell_placed() {
             SpellSpawnState::Passed
@@ -424,16 +453,18 @@ pub(super) fn step(
         traversal,
         interaction_request: player.interaction,
         fishing: FishingFacts {
-            state: player.fishing.state(),
+            state: player.fishing.client_state(),
             pole: player
                 .gear
                 .as_ref()
                 .is_some_and(|gear| gear.worn_item(FISHING_SLOT).is_some()),
         },
+        music: player.music.facts_at(now_ms),
     };
     let gather = health.gather.unwrap_or_default();
     let tags = frame_tags(
         gather_hand_tags(data, player.gear.as_ref(), gather.tool_slot)
+            .or_else(|| fishing_hand_tags(data, player))
             .unwrap_or_else(|| holder.hand_tags(drawn)),
         record,
     );
@@ -442,7 +473,12 @@ pub(super) fn step(
         (gather.action, gather.fragment),
         player.station.as_deref(),
         animation_fragment(content, record),
-    );
+    )
+    .using_item(super::mount::food_tag(
+        content,
+        player,
+        record.quick_slot_key(),
+    ));
     let active_slot = player.gear.as_ref().map_or(0, |gear| {
         let slot_id = gear.drawn().unwrap_or_else(|| gear.active());
         slot_id.saturating_sub(slot::MAIN_HAND_OPTION_1).min(2) as u8
@@ -474,7 +510,29 @@ pub(super) fn step(
                 .collect(),
             engine: &engine,
         };
+        // The `DeathsDoor` action's `GiveUpGhost` (`playeractions_death.actionlist`): the key ends
+        // the door. Player report 2026-12-28: a player downed as its last foe died too could not
+        // release, and lay there until it left the game.
+        if body.deaths_door && frame.inputs.iter().any(|on| on == GIVE_UP_KEY) {
+            player.gave_up = true;
+        }
+        // Player report 2026-12-24: the inventory does not open on the horse. What holds it back
+        // here, with the actions that run, for each record of the key.
+        if body.mounted && frame.inputs.iter().any(|on| on == INVENTORY_KEY) {
+            let state = player.slayer.cage_state();
+            tracing::info!(
+                player = player.number,
+                counter,
+                looking = player.looking_through_loadout,
+                runs = ?runner.running_names(state),
+                held_back_by = ?runner.explain(state, &frame, INVENTORY_ACTION),
+                "a rider pressed the inventory key"
+            );
+        }
         parts.input(InputPart::ActionFacts);
+        player
+            .slayer
+            .note_keys(counter, &frame.inputs, frame.record_flags);
         let plays =
             player
                 .slayer
@@ -503,9 +561,31 @@ pub(super) fn step(
                 unix_ns(server_ms),
             )
         });
+    // 2026-12-25: a weapon came into the hand as a talk ended.
+    if hand_move != HandMove::Kept {
+        tracing::info!(
+            player = player.number,
+            counter,
+            ?hand_move,
+            weapon_key = ?record.weapon_key_pressed(),
+            interaction = ?player.interaction,
+            runs = ?runner.running_names(player.slayer.cage_state()),
+            "hands changed"
+        );
+    }
     for load in player.slayer.take_cage_ammo_loads() {
         if let Some(gear) = player.gear.as_mut() {
+            let before = gear.held_loaded();
             gear.load_held(load, now_ms);
+            // 2026-12-25: the blunderbuss's reload starts again or loops.
+            tracing::info!(
+                player = player.number,
+                counter,
+                ?load,
+                ?before,
+                after = ?gear.held_loaded(),
+                "weapon loaded"
+            );
         }
     }
     let effects = player.slayer.take_cage_ability_effects();
@@ -892,37 +972,16 @@ mod tests {
         }
     }
 
-    /// A tester's report (live VM 2026-12-11, 15:11 UTC): with the fishing pole out, the attack
-    /// key swung the flail in the hand at each cast and reel. The server's runner never started
-    /// `Fishing_SubState`: it answered no to `HasTool` and read only `FishingUnequipped` from
-    /// `IfFishingIsInState`, so the attack key started `Attack_Start_Charge` (its log shows the
-    /// flail's `AttackAction` tags in the cast's records). With a pole worn the fishing key starts
-    /// the fishing action, whose `FishingPole` tag keeps the attack lists off, and the attack key,
-    /// held and let go, casts with no attack action.
-    #[test]
-    fn the_attack_key_with_the_pole_out_casts_and_starts_no_attack() {
+    /// A world of the script runner whose player 1 wears a fishing pole, and the player.
+    fn angler_world() -> (super::super::SimWorld, bevy_ecs::entity::Entity) {
         use nw_content::fishing::FishingRules;
         use nw_content::generated::{FishingPolesData, MasterItemDefinitions, Tables};
         use nw_content::table::Table;
-        use nw_messages::fishing::FishingState;
 
         use super::super::fishing::FISHING_SLOT;
         use super::super::gear::ItemReason;
         const POLE: &str = "2hFishingPoleT1";
-        const FISHING_ACTION: &str = "Fishing_SubState";
-        const ATTACK_START_ACTION: &str = "Attack_Start_Charge";
-        const FISHING_POLE_TAG: &str = "FishingPole";
         const JOIN_X: f32 = 5.0;
-        /// The record of the fishing key; the pole is out 534 ms (16 records) later.
-        const FISHING_PRESS: u16 = 2;
-        /// The attack key is held from this record to the one before its release.
-        const ATTACK_PRESS: u16 = 30;
-        const ATTACK_RELEASE: u16 = 45;
-        const RECORDS: u16 = 50;
-        const VIEW: LookDir = LookDir {
-            yaw: 0.0,
-            pitch: 0.0,
-        };
         fn table<T>(rows: Vec<T>) -> Table<T> {
             Table {
                 source_path: String::new(),
@@ -950,6 +1009,16 @@ mod tests {
             ..Tables::default()
         });
         world.content = std::sync::Arc::new(content);
+        // The pole's stance, as its item row gives it.
+        let mut source = crate::combat::test_support::test_source();
+        let mut pole_weapon = source.weapons[0].1;
+        pole_weapon.stance = nw_content::player_attacks::stance_key("1H_Melee,FishingPole,Tool");
+        source.weapons.push((POLE.to_owned(), pole_weapon));
+        source.item_stats.push((POLE.to_owned(), POLE.to_owned()));
+        super::super::tests::replace_combat_data(
+            &mut world,
+            std::sync::Arc::new(crate::combat::test_support::test_data_of(source)),
+        );
         join(&mut world, 1, JOIN_X);
         let entity = world.by_connection[&connection(1)];
         let pole = world.content.kits.item(POLE).cloned().expect("pole");
@@ -962,6 +1031,268 @@ mod tests {
             player.gear = worn;
         }
         tick(&mut world, NOW);
+        (world, entity)
+    }
+
+    /// The fragments of the fishing list, in their order, that player 1 plays from the pole's
+    /// key to the pole put away: one cast, whose fish it hooks and reels in, or (`hooks` false)
+    /// lets go. No record starts an attack.
+    fn fishing_steps(hooks: bool) -> Vec<String> {
+        fishing_play(hooks, false, 0)
+    }
+
+    /// [`fishing_steps`]; with `takes_in` three casts, each taken in again before a bite.
+    /// The client has each step `lag` records after the server took it.
+    fn fishing_play(hooks: bool, takes_in: bool, lag: u16) -> Vec<String> {
+        use nw_messages::fishing::FishingState;
+
+        use nw_content::fishing::WaterType;
+
+        use super::super::fishing::tests::{cast, fight};
+        use super::super::fishing::{FishingAction, FishingKeys};
+        const ATTACK_START_ACTION: &str = "Attack_Start_Charge";
+        const LAST: u16 = 1_400;
+        let (mut world, entity) = angler_world();
+        let body = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let rest = ClientControls::new(InputDevice::Keys);
+        let mut before = rest.clone();
+        let mut played: Vec<String> = Vec::new();
+        let mut reel_from = u16::MAX;
+        let mut away = u16::MAX;
+        let mut cast_out = false;
+        let mut on_the_way = std::collections::VecDeque::new();
+        for counter in 1..=LAST {
+            let fishing = world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .fishing
+                .state();
+            if fishing == FishingState::ReelingRecover && reel_from == u16::MAX {
+                reel_from = counter + 30;
+            }
+            cast_out |= fishing == FishingState::FishBiteWindowOpen;
+            if fishing == FishingState::FishingEquipped && cast_out && away == u16::MAX {
+                away = counter + 60;
+            }
+            let press = |key| rest.clone().with_keys(&[key]);
+            let controls = match counter {
+                2 => press(ClientKey::Fishing),
+                1_100 if takes_in => press(ClientKey::Fishing),
+                60..105 | 450..495 | 750..795 | 250..253 | 600..603 | 900..903 if takes_in => {
+                    press(ClientKey::Attack)
+                }
+                _ if takes_in => rest.clone(),
+                60..105 => press(ClientKey::Attack),
+                _ if counter == away => press(ClientKey::Fishing),
+                _ if hooks && fishing == FishingState::FishBiteWindowOpen => {
+                    press(ClientKey::Attack)
+                }
+                _ if counter >= reel_from && away == u16::MAX && counter % 40 < 30 => {
+                    press(ClientKey::Attack)
+                }
+                _ => rest.clone(),
+            };
+            let record = camera_record(
+                counter,
+                body,
+                LookDir {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                [0.0; 2],
+                &controls,
+                &before,
+            );
+            before = controls;
+            let at = NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
+            // What the record's poses are chosen by: the step the client had before it.
+            let had_pole = world
+                .world
+                .get::<Player>(entity)
+                .is_some_and(|player| player.fishing.client_has_pole());
+            let _ = world.move_from_input(&connection(1), std::slice::from_ref(&record), at);
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            for action in player
+                .fishing
+                .keys(counter, FishingKeys::of(&record), true, at)
+            {
+                match action {
+                    FishingAction::Cast { .. } => {
+                        player
+                            .fishing
+                            .cast(Some(cast(Some(WaterType::FreshShallow))), None, at);
+                    }
+                    FishingAction::Hook { .. } => {
+                        let _ = player.fishing.hook(Some(fight(0)), at);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = player.fishing.tick(at);
+            on_the_way.push_back((counter.saturating_add(lag), player.fishing.next_step()));
+            while let Some((_, next)) = on_the_way.pop_front_if(|(due, _)| *due <= counter) {
+                player.fishing.acknowledge(next);
+            }
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert!(
+                !world
+                    .cage_runner
+                    .runs(player.slayer.cage_state(), ATTACK_START_ACTION),
+                "record {counter}: no attack starts with the pole out"
+            );
+            // The client's stand with the pole in the hands: `Idle_1H_Melee_Tool`, 4063 from 1.
+            if had_pole {
+                assert_eq!(
+                    player
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == 0)
+                        .and_then(|play| play.sequence),
+                    Some(4_062),
+                    "record {counter}: the body stands as the client's"
+                );
+            }
+            for play in player.slayer.cage_plays() {
+                if play.fragment.starts_with("Fishing_") && played.last() != Some(&play.fragment) {
+                    played.push(play.fragment.clone());
+                }
+            }
+        }
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(
+            !world
+                .cage_runner
+                .runs(player.slayer.cage_state(), "Fishing_SubState"),
+            "the pole is away and the hands are free"
+        );
+        played
+    }
+
+    /// Player reports 2026-12-26 (weapons come out while reeling): with the steps 200 ms on
+    /// their way, the runner still plays the list in the client's order.
+    #[test]
+    fn a_catch_over_a_slow_line_plays_the_same_steps() {
+        const LAG: u16 = 6;
+        let reels = |mut steps: Vec<String>| {
+            steps.retain(|step| !step.starts_with("Fishing_Reel_"));
+            steps
+        };
+        assert_eq!(
+            reels(fishing_play(true, false, LAG)),
+            reels(fishing_play(true, false, 0))
+        );
+    }
+
+    /// Live 2026-12-24 18:44:31 to 18:44:58 UTC: the runner played `Fishing_Cast_Release` from
+    /// the cast to after the catch, so the client was taken off its fishing action and its reel
+    /// clicks swung a sword. A whole catch plays the list's fragments in their order, and the
+    /// key puts the pole away.
+    #[test]
+    fn a_whole_catch_plays_each_step_of_the_fishing_list() {
+        let played = fishing_steps(true);
+        let mut steps: Vec<&str> = played.iter().map(String::as_str).collect();
+        // The reel goes back and forth between its two fragments as the key is held and let go.
+        let first = steps
+            .iter()
+            .position(|step| *step == "Fishing_Reel_Active")
+            .expect("reels");
+        let caught = steps
+            .iter()
+            .position(|step| *step == "Fishing_Catch_Success")
+            .expect("caught");
+        assert!(
+            steps[first..caught]
+                .iter()
+                .all(|step| step.starts_with("Fishing_Reel_"))
+        );
+        steps.drain(first + 1..caught);
+        assert_eq!(
+            steps,
+            [
+                "Fishing_Ready_Draw",
+                "Fishing_Ready_Idle",
+                "Fishing_Cast_Charge",
+                "Fishing_Cast_Release",
+                "Fishing_Cast_Idle",
+                "Fishing_Reel_Start",
+                "Fishing_Reel_Recover",
+                "Fishing_Reel_Active",
+                "Fishing_Catch_Success",
+                "Fishing_Ready_Idle",
+                "Fishing_Exit",
+            ]
+        );
+    }
+
+    /// Live 2026-12-24 22:45:36 to 22:46:23 UTC: a player took eight casts in before a bite. The
+    /// first played its end, the server stayed in `Fishing_Cast_Idle` through all the others.
+    #[test]
+    fn each_cast_taken_in_plays_its_end_and_the_next_cast_starts() {
+        let mut steps = vec!["Fishing_Ready_Draw", "Fishing_Ready_Idle"];
+        for _ in 0..3 {
+            steps.extend([
+                "Fishing_Cast_Charge",
+                "Fishing_Cast_Release",
+                "Fishing_Cast_Idle",
+                "Fishing_Catch_Fail",
+                "Fishing_Ready_Idle",
+            ]);
+        }
+        steps.push("Fishing_Exit");
+        assert_eq!(fishing_play(false, true, 0), steps);
+    }
+
+    /// No key in the bite window: the fish is gone, the miss plays once and the pole is ready
+    /// for the next cast.
+    #[test]
+    fn a_missed_fish_plays_the_miss_and_the_pole_is_ready_again() {
+        assert_eq!(
+            fishing_steps(false),
+            [
+                "Fishing_Ready_Draw",
+                "Fishing_Ready_Idle",
+                "Fishing_Cast_Charge",
+                "Fishing_Cast_Release",
+                "Fishing_Cast_Idle",
+                "Fishing_Catch_Fail",
+                "Fishing_Ready_Idle",
+                "Fishing_Exit",
+            ]
+        );
+    }
+
+    /// A tester's report (live VM 2026-12-11, 15:11 UTC): with the fishing pole out, the attack
+    /// key swung the flail in the hand at each cast and reel. The server's runner never started
+    /// `Fishing_SubState`: it answered no to `HasTool` and read only `FishingUnequipped` from
+    /// `IfFishingIsInState`, so the attack key started `Attack_Start_Charge` (its log shows the
+    /// flail's `AttackAction` tags in the cast's records). With a pole worn the fishing key starts
+    /// the fishing action, whose `FishingPole` tag keeps the attack lists off, and the attack key,
+    /// held and let go, casts with no attack action.
+    #[test]
+    fn the_attack_key_with_the_pole_out_casts_and_starts_no_attack() {
+        use nw_messages::fishing::FishingState;
+
+        const FISHING_ACTION: &str = "Fishing_SubState";
+        const ATTACK_START_ACTION: &str = "Attack_Start_Charge";
+        const FISHING_POLE_TAG: &str = "FishingPole";
+        /// The record of the fishing key; the pole is out 534 ms (16 records) later.
+        const FISHING_PRESS: u16 = 2;
+        /// The attack key is held from this record to the one before its release.
+        const ATTACK_PRESS: u16 = 30;
+        const ATTACK_RELEASE: u16 = 45;
+        const RECORDS: u16 = 50;
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let (mut world, entity) = angler_world();
         let body = world
             .world
             .get::<Body>(entity)

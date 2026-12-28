@@ -15,6 +15,7 @@ const NO_SERVER = "No server";
 
 let view = null;
 let serversOpen = false;
+let recovering = false;
 
 /** The state word with a capital first letter. */
 function capitalized(word) {
@@ -78,14 +79,37 @@ function renderAccount() {
   const connected = view.authMode !== null;
   element("no-server").hidden = connected;
   element("logged-in").hidden = !connected || !view.loggedIn;
-  element("password-login").hidden = !connected || view.loggedIn || view.authMode !== "password";
+  if (view.loggedIn) {
+    recovering = false;
+    element("recover-code").value = "";
+  }
+  const asksPassword = connected && !view.loggedIn && view.authMode === "password";
+  element("password-login").hidden = !asksPassword || recovering;
+  element("recover-form").hidden = !asksPassword || !recovering;
+  renderRecovery();
   element("discord-login").hidden = !connected || view.loggedIn || view.authMode !== "discord";
   element("make-account").hidden = !view.allowRegistration;
   element("discord-code-form").hidden = !view.codeNeeded;
-  for (const id of ["log-in", "make-account", "discord-log-in", "discord-code-send", "log-out"]) {
+  for (const id of ["log-in", "make-account", "discord-log-in", "discord-code-send", "log-out", "recover-send", "recovery-make", "recovery-again"]) {
     element(id).disabled = view.busy;
   }
+  element("try-again").disabled = view.busy;
   element("play").disabled = view.busy || view.gameRunning || view.updating;
+}
+
+/** The username and the recovery code of the logged-in account. */
+function renderRecovery() {
+  const recovery = view.recovery;
+  const code = recovery?.newCode ?? null;
+  element("recovery-new").hidden = code === null;
+  element("recovery-code").textContent = code ?? "";
+  element("recovery-none").hidden = !recovery || recovery.hasCode;
+  element("recovery-again").hidden = !recovery?.hasCode || code !== null;
+  // The code box needs the room.
+  element("logged-in-as").hidden = !recovery || code !== null;
+  element("logged-in-as").textContent = recovery ? `Username: ${recovery.username}` : "";
+  // The username stands ready in the login form after a logout.
+  if (recovery) element("username").value = recovery.username;
 }
 
 function renderSide() {
@@ -95,9 +119,12 @@ function renderSide() {
   renderServers();
   const status = element("status");
   status.dataset.tone = view.status.tone;
-  element("status-word").textContent = capitalized(view.status.word);
+  const word = capitalized(view.status.word);
+  // "Connected" next to "Connected to ..." would say it twice.
+  element("status-word").textContent = view.status.detail.startsWith(word) ? "" : word;
   element("status-detail").textContent = view.status.detail;
-  element("facts").hidden = view.facts === null;
+  // Every PhallonWorld account logs in the same way, so the server's facts stay out of the way.
+  element("facts").hidden = true;
   if (view.facts) {
     element("fact-login").textContent = view.facts.login;
     element("fact-sign-up").textContent = view.facts.signUp ?? "";
@@ -106,6 +133,7 @@ function renderSide() {
   }
   renderAccount();
   element("version").textContent = `Launcher ${view.version}`;
+  element("report-problem").hidden = !view.reportsPage;
 }
 
 function pathRow(path) {
@@ -250,6 +278,16 @@ element("change-server").addEventListener("click", () => {
   renderSide();
 });
 element("connect").addEventListener("click", () => call("connect", { server: element("server-input").value }));
+element("try-again").addEventListener("click", () => call("connect", { server: view.serverInput }));
+element("report-problem").addEventListener("click", () => call("open_link", { url: view.reportsPage }));
+document.querySelectorAll("[data-link]").forEach((link) => {
+  link.addEventListener("click", (event) => {
+    event.preventDefault();
+    call("open_link", { url: link.href });
+  });
+  // A middle or other button must not open the link inside the launcher window.
+  link.addEventListener("auxclick", (event) => event.preventDefault());
+});
 element("server-input").addEventListener("keydown", (event) => {
   if (event.key === "Enter") call("connect", { server: event.target.value });
 });
@@ -269,6 +307,35 @@ element("password-login").addEventListener("submit", (event) => {
   logIn(false);
 });
 element("make-account").addEventListener("click", () => logIn(true));
+function showRecovering(on) {
+  recovering = on;
+  renderAccount();
+}
+element("forgot").addEventListener("click", () => showRecovering(true));
+element("recover-back").addEventListener("click", () => showRecovering(false));
+element("recover-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const password = element("recover-password");
+  // The code stays in its field: a refused password must not cost typing it again.
+  call("recover", { code: element("recover-code").value, password: password.value });
+  password.value = "";
+});
+element("recovery-make").addEventListener("click", () => call("new_recovery_code"));
+element("recovery-again").addEventListener("click", () => call("new_recovery_code"));
+element("recovery-saved").addEventListener("click", () => call("recovery_code_saved"));
+element("recovery-copy").addEventListener("click", async () => {
+  const code = element("recovery-code");
+  const button = element("recovery-copy");
+  try {
+    await navigator.clipboard.writeText(code.textContent);
+    button.textContent = "Copied";
+  } catch {
+    // No clipboard here: mark the code, so Ctrl+C copies it.
+    getSelection().selectAllChildren(code);
+    button.textContent = "Press Ctrl+C";
+  }
+  setTimeout(() => { button.textContent = "Copy"; }, 3000);
+});
 element("discord-log-in").addEventListener("click", () => call("discord_log_in"));
 element("discord-code-form").addEventListener("submit", (event) => {
   event.preventDefault();

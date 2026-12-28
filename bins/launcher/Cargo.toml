@@ -1,21 +1,23 @@
 [package]
 name = "launcher"
 version = "0.1.1"
-description = "Player launcher: logs in to a community server and starts BlightedNewWorld.exe directly."
+description = "Player launcher: logs in to a community server and starts PhallonWorld.exe directly."
 edition.workspace = true
 rust-version.workspace = true
 license = "GPL-3.0-or-later"
 publish.workspace = true
 
-# the file name players get: BlightedLauncher (.exe on Windows)
+# the file name players get: PhallonWorldLauncher (.exe on Windows)
 [[bin]]
-name = "BlightedLauncher"
+name = "PhallonWorldLauncher"
 path = "src/main.rs"
 
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
 crc32fast.workspace = true
+# The server's own game pack is built in as gzip (src/charm_pack.rs).
+flate2.workspace = true
 hex.workspace = true
 image.workspace = true
 # The Lua pop-up patch (src/patch_lua.rs) reads the client pak and its Oodle entries.

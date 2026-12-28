@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Speedy"
+base = "PerkCharm_PvP_ArmorPenetration_OnBackstab"
+notes = "@place-of:SealGuardianT1"
+name = "@AC_Speedy"
+description = "@AD_Speedy"
+icon_path = "lyshineui/images/icons/items/weapon/2hbowdropt5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/2hbowdropt5.png"
+weight = 0.0

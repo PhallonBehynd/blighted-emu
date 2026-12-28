@@ -67,6 +67,10 @@ fn gate_of(index: usize, prop: &SecretProp) -> Gate {
         gatherable_component: Some(prop.gate.gatherable_component),
         timelines: prop.gate.timelines.clone(),
         interact_component: prop.gate.interact_component,
+        container: None,
+        parts: Vec::new(),
+        locked_component: None,
+        entry_state: None,
     }
 }
 
@@ -96,6 +100,7 @@ pub(super) fn secret_gates(props: &[SecretProp]) -> (GateLevel, LevelRules) {
         };
         let switch = gates[lever].name.clone();
         rule_sets[lever].rules.push(GateRule {
+            and: Vec::new(),
             when: Trigger::SwitchUsed {
                 switch: switch.clone(),
             },
@@ -112,6 +117,7 @@ pub(super) fn secret_gates(props: &[SecretProp]) -> (GateLevel, LevelRules) {
         });
         if let Some(door) = door {
             rule_sets[door].rules.push(GateRule {
+                and: Vec::new(),
                 when: Trigger::SwitchStarted { switch },
                 then: GateAction::Set {
                     state: DEPLETED_GATHERABLE,
@@ -184,6 +190,7 @@ mod tests {
             name: name.to_owned(),
             component,
             length_s: GATE_S,
+            plays_in: None,
         };
         prop(
             room,
@@ -203,6 +210,7 @@ mod tests {
                 name: "Handle".to_owned(),
                 component: LEVER_TIMELINE,
                 length_s: LEVER_S,
+                plays_in: None,
             }],
         )
     }

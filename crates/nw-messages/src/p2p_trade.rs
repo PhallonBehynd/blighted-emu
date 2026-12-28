@@ -23,6 +23,7 @@
 use crate::facet::FacetHeader;
 use crate::items::{FullList, ItemRecord};
 use crate::slots::{SLOT_0, children_mask, read_slot_0, write_children};
+use crate::social::SOCIAL_CHILD;
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
 
 /// `P2PTradeComponentServerFacet_UpdateOfferedItems`.
@@ -55,9 +56,17 @@ pub const CONFIRM_RESPONSE_TYPE_INDEX: u64 = 4254;
 pub const OTHER_CONFIRMED_TYPE_INDEX: u64 = 3506;
 /// Type index of `Javelin::P2PTradeReplicatedState`.
 pub const P2P_TRADE_STATE_TYPE_INDEX: u64 = 4251;
-/// The target-id constant of the player's `P2PTradeComponent` (Observed: the target less the
-/// entity of every 1437, 122, 4202, 495 and 4252 header of the trade captures).
-pub const P2P_TRADE_COMPONENT: u64 = 0x3d36_7958_16f1_b0e8;
+/// The target-id constant of the player's `P2PTradeComponent`, on the child [`SOCIAL_CHILD`].
+/// Observed: of the 1346 components of `slices/player.dynamicslice` only this one, on the entity
+/// `Social`, gives the target of the retail trade headers. The constant added to the main entity
+/// alone fits one retail character only; the client dropped 2652 and 2179 with it (live
+/// 2026-12-27: no trade window, both players held).
+pub const P2P_TRADE_COMPONENT: u64 = 0x4afc_9594_09d4_a512;
+
+/// The header of a trade message to the player of entity number `entity_number`.
+pub fn trade_header(entity_number: u64) -> FacetHeader {
+    FacetHeader::of_child(P2P_TRADE_COMPONENT, SOCIAL_CHILD, entity_number)
+}
 /// The player component that holds the trade state (Observed: member key 59 of the 52 retail
 /// own bundles with a trade state).
 pub const P2P_TRADE_STATE_KEY: u64 = 59;
@@ -498,6 +507,24 @@ mod tests {
     const OTHER_LOCKED: &str = "012001";
     const RESET: &str = "012f0001a641000000000000000000000001a6410000";
     const ITEMS: &str = "01010001a95301002e38a9ced2dcad00c6c2a600000000000000000000dcee93748d4045f98f1c96f892676978000000000000000000";
+
+    /// The retail header: its target is the trade component on the social child of its entity.
+    #[test]
+    fn the_trade_component_gives_the_retail_target() {
+        let Some(Ok(call)) = TradeCall::decode(CANCEL_TRADE_TYPE_INDEX, &hex_bytes(CANCEL)) else {
+            panic!("a cancel");
+        };
+        let header = call.header();
+        assert_eq!(
+            header.target,
+            (header.entity ^ SOCIAL_CHILD).wrapping_add(P2P_TRADE_COMPONENT)
+        );
+        let ours = trade_header(7);
+        assert_eq!(
+            ours.target,
+            (ours.entity ^ SOCIAL_CHILD).wrapping_add(P2P_TRADE_COMPONENT)
+        );
+    }
 
     #[test]
     fn retail_calls_read_and_write_back() {

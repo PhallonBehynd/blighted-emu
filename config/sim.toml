@@ -124,7 +124,7 @@ heartbeat_misses = 3
 metrics_listen = "127.0.0.1:9102"
 # How much the sim logs: "error", "warn", "info", "debug" or "trace", or a filter per module,
 # for example "info,sim::world=debug".
-log_filter = "info"
+log_filter = "info,sim::world::slayer=debug,sim::world::crafting=debug,sim::world::town_stations=debug,sim::world::missions=debug,sim::world::travel=debug,sim::world::loot_bag=debug,sim::world::gathering=debug,sim::world::music=debug"
 # The play log: what players do (logins, quest steps, interactions, attacks, deaths, corrections
 # and a place now and then) also goes to one small file a day in this folder, named by the sim's
 # id, whatever log_filter says. The stack's log keeper keeps these files 30 days. Unset is off.
@@ -197,7 +197,10 @@ min_respawn_ms = 2000
 asset_sub_id = 2
 # Multiplies the chance that a killed mob drops loot. 1.0 is the game data (retail). 2.0 gives
 # loot from twice as many kills. The chance never goes above a sure drop.
-loot_drop_multiplier = 1.0
+loot_drop_multiplier = 10.0
+# Whether entering an expedition or a trial (solo or group) starts a wait for the next one (true: the
+# game data's wait, false: none; local add-on).
+expedition_wait = false
 # The share of dropped gear items that keep the rarity their gear score gives them, one key per
 # rarity. 1.0 is the game data (retail). 0.5 keeps half of them; the rest drop one rarity lower,
 # where that rarity's share applies again. Each value is from 0.0 to 1.0: a share never raises a
@@ -253,3 +256,23 @@ delivery_poll_ms = 2000
 # [[start_tools]]
 # item = "LoggingAxeT1"
 # slot = 33
+
+# Expeditions for a small party (local add-on).
+[combat.party_scaling]
+enabled = true
+player_damage_power = 1.0
+enemy_damage_power = 1.5
+
+# World bosses (local add-on): one boss a week, one site at a time. The site moves after each win
+# and opens after reopen_minutes. Only players of scaling_level or above count for the scaling.
+# first_week_unix_s: Tuesday 2026-12-22 11:00 UTC, the start of the first week (Mammoth).
+[combat.world_bosses]
+enabled = true
+first_week_unix_s = 1797937200
+reopen_minutes = 30
+near_m = 100.0
+full_group = 10
+scaling_level = 65
+major_share = 0.25
+player_damage_power = 1.0
+enemy_damage_power = 1.0

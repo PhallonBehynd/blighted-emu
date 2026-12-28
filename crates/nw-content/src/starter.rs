@@ -22,6 +22,12 @@ use crate::perks::{PERK_SLOTS, PerkTable, parts};
 
 /// The item type whose rows the client leaves out of its item index.
 pub const HOUSING_ITEM_TYPE: &str = "HousingItem";
+/// The id of the sheet that holds the items our own design files add: the game has no such sheet,
+/// so its items take no index of their own (`nw_design::rows`).
+const DESIGN_SHEET: &str = "design";
+/// Starts the `Notes` cell of an item of ours whose game pack puts it in the place of an unused
+/// item: the rest of the cell is that item's id. The game counts places, so ours has its index.
+const TAKES_PLACE_OF: &str = "@place-of:";
 /// Separates the pairs of a backstory's `InventoryItem` cell.
 const KIT_PAIR_SEPARATOR: char = ',';
 /// Separates an item id from its quantity in one pair.
@@ -102,6 +108,8 @@ pub struct ItemRow {
     pub max_stack: Option<u32>,
     /// Its fixed perks (`Perk1..5`, swapped and in slot order).
     pub perks: Vec<String>,
+    /// The unused item of the game in whose place the game pack holds it ([`TAKES_PLACE_OF`]).
+    pub place_of: Option<String>,
 }
 
 /// The plain content of the kit datasheets.
@@ -152,6 +160,11 @@ impl StarterSource {
                                     row.perk5.as_deref(),
                                 ],
                             ),
+                            place_of: row
+                                .notes
+                                .as_deref()
+                                .and_then(|notes| notes.trim().strip_prefix(TAKES_PLACE_OF))
+                                .map(str::to_owned),
                         })
                         .collect();
                     (table.unique_id.clone(), rows)
@@ -173,7 +186,10 @@ impl StarterSource {
 
 /// The housing item rows of `tables` in client order: the rows with a `HouseItemID` of the
 /// housing item sheets, the sheets in byte order of their unique id and each one's rows in file
-/// order.
+/// order. The client's list leaves out the rows the game excludes (`ExcludeFromGame`: `DEFAULTS`
+/// and `ShelfBottles01`). Observed live 2026-12-26: the reward 45885, counted with them the
+/// puppy, was the Siren Queen's Spear in the game, two rows on; and the game named the Pirate
+/// Counter of a storage 46231, two less than that count.
 pub fn housing_item_rows(tables: &Tables) -> impl Iterator<Item = &VariationData> {
     let mut sheets: Vec<_> = tables
         .variation_data
@@ -184,7 +200,7 @@ pub fn housing_item_rows(tables: &Tables) -> impl Iterator<Item = &VariationData
     sheets
         .into_iter()
         .flat_map(|table| &table.rows)
-        .filter(|row| row.house_item_id.is_some())
+        .filter(|row| row.house_item_id.is_some() && row.exclude_from_game.unwrap_or_default() == 0)
 }
 
 /// The housing items of `tables` in client order ([`housing_item_rows`]), each with its
@@ -269,8 +285,7 @@ impl StarterKits {
 
     /// These kits with the housing items `rows` (item id and `MaxStackSize`, in client order)
     /// numbered after the other items: the client numbers them after its master item index
-    /// (travel2 furniture note: retail 3277 item 45982 is `House_HousingItem_Bed_Settler_Bed02_C`,
-    /// the 444th housing row; every placed item of the two furniture captures falls in the
+    /// (travel2 furniture note: every placed item of the two furniture captures falls in the
     /// range). An id the kits have already keeps its index.
     pub fn with_housing(mut self, rows: impl IntoIterator<Item = (String, Option<u32>)>) -> Self {
         let first = self
@@ -309,34 +324,44 @@ impl StarterKits {
         source
             .item_sheets
             .sort_by(|(left, _), (right, _)| left.as_bytes().cmp(right.as_bytes()));
-        let indexed = source
+        let (ours, sheets): (Vec<_>, Vec<_>) = source
             .item_sheets
             .iter()
+            .partition(|(sheet, _)| sheet == DESIGN_SHEET);
+        let item_of = |item_index: u32, row: &ItemRow| KitItem {
+            item_id: row.item_id.clone(),
+            item_index,
+            slot: row.item_class.as_deref().and_then(EquipSlot::of_item_class),
+            gear_score: row.gear_score.unwrap_or_default(),
+            durability: row.durability.unwrap_or_default(),
+            bound: row.bind_on_pickup,
+            bind_on_equip: row.bind_on_equip,
+            max_stack: row.max_stack,
+            perk_ids: row.perks.clone(),
+            perks: perk_slots(&source.perk_indexes, &row.perks),
+            draws_shield: row.item_class.as_deref().is_some_and(draws_shield),
+            artifact: row
+                .item_class
+                .as_deref()
+                .and_then(ArtifactKind::of_item_class),
+        };
+        let indexed = sheets
+            .into_iter()
             .flat_map(|(_, rows)| rows)
             .filter(|row| row.item_type.as_deref() != Some(HOUSING_ITEM_TYPE));
-        let items: HashMap<String, KitItem> = (1_u32..)
+        let mut items: HashMap<String, KitItem> = (1_u32..)
             .zip(indexed)
-            .map(|(item_index, row)| {
-                let item = KitItem {
-                    item_id: row.item_id.clone(),
-                    item_index,
-                    slot: row.item_class.as_deref().and_then(EquipSlot::of_item_class),
-                    gear_score: row.gear_score.unwrap_or_default(),
-                    durability: row.durability.unwrap_or_default(),
-                    bound: row.bind_on_pickup,
-                    bind_on_equip: row.bind_on_equip,
-                    max_stack: row.max_stack,
-                    perk_ids: row.perks.clone(),
-                    perks: perk_slots(&source.perk_indexes, &row.perks),
-                    draws_shield: row.item_class.as_deref().is_some_and(draws_shield),
-                    artifact: row
-                        .item_class
-                        .as_deref()
-                        .and_then(ArtifactKind::of_item_class),
-                };
-                (row.item_id.to_lowercase(), item)
-            })
+            .map(|(item_index, row)| (row.item_id.to_lowercase(), item_of(item_index, row)))
             .collect();
+        for row in ours.into_iter().flat_map(|(_, rows)| rows) {
+            // The game does not know an item of ours without a place: 0 is no item there.
+            let place = row
+                .place_of
+                .as_ref()
+                .and_then(|unused| items.remove(&unused.to_lowercase()));
+            let item_index = place.map_or(0, |unused| unused.item_index);
+            items.insert(row.item_id.to_lowercase(), item_of(item_index, row));
+        }
         let kits = source
             .backstories
             .iter()
@@ -422,6 +447,7 @@ mod tests {
             bind_on_equip: false,
             max_stack: Some(1),
             perks: Vec::new(),
+            place_of: None,
         }
     }
 
@@ -542,6 +568,52 @@ mod tests {
             Some(EquipSlot::OffHand)
         );
         assert_eq!(EquipSlot::of_item_class("Consumable+Potion"), None);
+    }
+
+    #[test]
+    fn items_of_ours_take_the_place_of_an_unused_item_and_move_no_other() {
+        const CHARM: &str = "ACharm_Test";
+        const PLACELESS: &str = "ACharm_Placeless";
+        const BED: &str = "House_HousingItem_Bed_Settler_Bed02_C";
+        let of = |kits: &StarterKits, id: &str| kits.item(id).map(|item| item.item_index);
+        let housing = [(BED.to_owned(), Some(1))];
+        let before = StarterKits::build(source()).with_housing(housing.clone());
+        let mut changed = source();
+        changed.item_sheets.push((
+            DESIGN_SHEET.to_owned(),
+            vec![
+                ItemRow {
+                    place_of: Some("potionhealtht1".to_owned()),
+                    ..armor(CHARM, "Resource")
+                },
+                armor(PLACELESS, "Resource"),
+            ],
+        ));
+        let after = StarterKits::build(changed).with_housing(housing);
+        assert_eq!(of(&after, CHARM), of(&before, "PotionHealthT1"));
+        assert_eq!(of(&after, "PotionHealthT1"), None);
+        assert_eq!(of(&after, PLACELESS), Some(0));
+        assert_eq!(of(&after, BED), of(&before, BED));
+        assert_eq!(of(&after, "1hSwordT2_FTUE"), of(&before, "1hSwordT2_FTUE"));
+    }
+
+    /// The numbers a real game sent for its furniture (live 2026-12-26 18:58 to 19:00 UTC): a bed,
+    /// a table, a counter and a plant, each in the player's storage. The server read an arena
+    /// trophy, a rug, an armoire and a basket, for it counted rows the game leaves out.
+    #[test]
+    fn furniture_has_the_numbers_that_the_game_sends() {
+        let layout = crate::layout::repo_layout();
+        let tables = crate::ContentBundle::load(&layout).expect("bundle").tables;
+        let kits = StarterKits::from_tables(&tables);
+        for (sent, item) in [
+            (45_978, "House_HousingItem_Bed_Settler_Bed02_A"),
+            (46_098, "House_HousingItem_Table_Settler_Table01_A"),
+            (46_231, "House_HousingItem_Table_Pirate_Counter01"),
+            (45_771, "House_HousingItem_WindswardQst_WyrdwoodPlant01_C"),
+        ] {
+            let found = kits.item_at(sent).map(|item| item.item_id.as_str());
+            assert_eq!(found, Some(item), "{sent}");
+        }
     }
 
     #[test]

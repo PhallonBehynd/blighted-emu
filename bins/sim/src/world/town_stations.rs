@@ -47,6 +47,8 @@ const NO_TURN: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 const UNIT_SCALE: f32 = 1.0;
 /// The axes of a place.
 const AXES: usize = 3;
+/// Names the ids this server makes for the visible pieces of settlement stations.
+const TOWN_BUILDING_NAMESPACE: u64 = 0x746f_776e_6275_696c;
 /// The ids of one slot: one per station type it can show.
 const IDS_PER_SLOT: usize = 8;
 
@@ -55,9 +57,12 @@ const IDS_PER_SLOT: usize = 8;
 #[derive(Debug, Clone, Default)]
 pub(super) struct TownStationsShown {
     shown: Vec<Option<(u64, u8)>>,
+    /// The slot keys of each slot's shown visible pieces.
+    buildings: Vec<Vec<u64>>,
     /// The solids of each slot's shown slice.
     bodies: Vec<Vec<Body>>,
-    /// The solids of the trading post buildings and of the town props, which always stand;
+    /// The solids of the trading post buildings, of the town props and of the forts' gates
+    /// ([`super::fort_gates`]), which always stand;
     /// `None` before the first sync.
     standing: Option<Vec<Body>>,
     /// The solids of all shown slices, of the trading post buildings and of the town props, as
@@ -89,10 +94,12 @@ impl TownStationsShown {
         let slots = table.slots();
         self.shown.resize(slots.len(), None);
         self.bodies.resize(slots.len(), Vec::new());
+        self.buildings.resize(slots.len(), Vec::new());
         let mut changed = self.standing.is_none();
         let standing = self.standing.get_or_insert_with(|| {
             let mut bodies = super::trading_post_cards::solids(solids);
             bodies.extend(props_solids(props, solids));
+            bodies.extend(super::fort_gates::solids(solids));
             bodies
         });
         for (index, slot) in slots.iter().enumerate() {
@@ -105,6 +112,9 @@ impl TownStationsShown {
             if let Some((number, _)) = shown {
                 stations.remove_camp(number);
             }
+            for number in self.buildings[index].drain(..) {
+                stations.remove_camp(number);
+            }
             let station = town_station(table, index, slot, tier);
             self.bodies[index] = station
                 .as_ref()
@@ -112,6 +122,25 @@ impl TownStationsShown {
                 .zip(place_state(std::iter::once(slot.place.as_slice())))
                 .map(|((_, slice), place)| card_solids(solids, slice.asset, &place))
                 .unwrap_or_default();
+            // The pieces come with their station only: a slot without one shows nothing. Their solids
+            // are already the station slice's own (the collision builder follows its spawners).
+            if station.is_some() {
+                let pieces = table.buildings().iter().enumerate();
+                for (id, piece) in
+                    pieces.filter(|(_, piece)| piece.slot == index && piece.tier == station_type)
+                {
+                    let Some(shown) = spawned_station(
+                        dynamic_ref(TOWN_BUILDING_NAMESPACE, id),
+                        piece.asset,
+                        std::iter::once(piece.place.as_slice()),
+                        String::new(),
+                        Vec::new(),
+                    ) else {
+                        continue;
+                    };
+                    self.buildings[index].push(stations.place_camp(|_| shown));
+                }
+            }
             self.shown[index] =
                 station.map(|station| (stations.place_camp(|_| station), station_type));
             changed = true;
@@ -129,6 +158,7 @@ impl SimWorld {
         if self.is_tutorial() || self.settings.instance_role {
             return;
         }
+        self.show_fort_gates();
         let dominion = self.territories.dominion();
         self.town_stations.sync(
             &self.content.town_stations,
@@ -298,6 +328,39 @@ mod tests {
             world.town_stations.shown[0].map(|(shown, _)| shown),
             Some(number),
             "an unchanged tier keeps the station"
+        );
+    }
+
+    /// The visible building comes with its station, follows its tier and offers no use itself.
+    #[test]
+    fn a_station_s_building_comes_with_it_and_changes_with_its_tier() {
+        const BUILDINGS: &str = r#""buildings": [
+            {"slot": 0, "tier": 3, "asset": "11111111111111111111111111111111",
+             "place": "010d01034611c11f45284f5b164443f4ee"},
+            {"slot": 0, "tier": 4, "asset": "22222222222222222222222222222222",
+             "place": "010d01034611c11f45284f5b164443f4ee"}], "slots"#;
+        let table = TownStations::parse(&TABLE.replacen("\"slots", BUILDINGS, 1)).expect("table");
+        let mut shown = TownStationsShown::default();
+        let mut stations = Stations::default();
+        let (props, solids) = (TownProps::default(), SliceSolids::default());
+        shown.sync(&table, &props, &mut stations, &solids, |_, _| 0);
+        let first = shown.buildings[0].clone();
+        assert_eq!(first.len(), 1, "one building at a time");
+        let card = |stations: &Stations, number| {
+            hex::encode(
+                stations.members(number).expect("members")[0]
+                    .encode()
+                    .expect("card"),
+            )
+        };
+        assert!(card(&stations, first[0]).starts_with("000a010311111111"));
+        shown.sync(&table, &props, &mut stations, &solids, |_, _| 1);
+        let second = shown.buildings[0].clone();
+        assert_eq!(second.len(), 1);
+        assert!(card(&stations, second[0]).starts_with("000a010322222222"));
+        assert!(
+            stations.members(first[0]).is_none(),
+            "the old building left"
         );
     }
 

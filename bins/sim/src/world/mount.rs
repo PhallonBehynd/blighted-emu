@@ -27,6 +27,7 @@ use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::mount::{
     LOGIN_STAMINA, LOGIN_STAMINA_RATE, NEUTRAL_MULTIPLIER, name_fits, riding_active_map,
 };
+use nw_messages::paperdoll::slot;
 use nw_messages::{
     BundleMember, DismountReason, FacetHeader, InputRecord, InteractionRequest, MOUNT_FACET,
     MemberState, MountClientMsg, MountCustomization, MountServerMsg, MountState, PaperdollPublic,
@@ -201,7 +202,7 @@ impl MountDash {
     /// else the key holds it; a jump press of a rider (`riding`) sets the jump's regen delay
     /// (into `change`).
     pub fn read_keys(&mut self, record: &InputRecord, riding: bool, change: &mut MountState) {
-        let held = record.dodging();
+        let held = record.mount_dash_held();
         if self.dash_toggle && held && !self.dash_held {
             self.auto_dash = !self.auto_dash;
         }
@@ -366,7 +367,14 @@ impl PlayerMount {
             changing_mount: self.changing_mount,
             stamina: f64::from(self.dash.stamina),
             type_crc,
+            // The runner's step fills it from the player's gear ([`food_ready`]).
+            food_ready: [false; 4],
         }
+    }
+
+    /// Whether the ridden mount dashes now.
+    pub(super) const fn is_dashing(&self) -> bool {
+        self.dash.dashing
     }
 
     /// The mount phase in one word: `foot`, `summoning` or `riding`.
@@ -667,6 +675,72 @@ impl PlayerMount {
     }
 }
 
+/// Which quick slots of the rider `player` hold a mount food it may use at `server_ms`: under
+/// the food's daily limit, with its cooldown over (`Mount_Use_QuickSlot_1` to 4, which play the
+/// feeding). None on foot.
+pub(super) fn food_ready(
+    content: &crate::player_content::PlayerContent,
+    player: &Player,
+    server_ms: u64,
+) -> [bool; 4] {
+    if !player.tracked.is_mounted() {
+        return [false; 4];
+    }
+    let now_us = server_ms.saturating_mul(1_000);
+    slot::QUICK_SLOTS.map(|quick_slot| {
+        let Some(food) = player
+            .gear
+            .as_ref()
+            .and_then(|gear| gear.worn_item(quick_slot))
+            .and_then(|item| content.item_rules.consumable(item))
+            .filter(|food| food.mount_only)
+        else {
+            return false;
+        };
+        let cooling = food.cooldown.as_ref().is_some_and(|(cooldown_id, _)| {
+            let group = lowercase_crc32(cooldown_id);
+            player
+                .cooldowns
+                .iter()
+                .any(|cooldown| cooldown.group == group && cooldown.end_us > now_us)
+        });
+        let limited = food.required_inactive_limit.as_ref().is_some_and(|limit| {
+            content.loot_limits.as_ref().is_some_and(|rules| {
+                player
+                    .loot
+                    .limits
+                    .reached(rules, unix_ns(server_ms))
+                    .contains(&limit.to_lowercase())
+            })
+        });
+        !cooling && !limited
+    })
+}
+
+/// The `MannequinTag` of the mount food the rider `player` uses: that of the quick slot whose key
+/// `pressed` is down, else of its first mount food. None on foot or with no mount food.
+pub(super) fn food_tag<'a>(
+    content: &'a crate::player_content::PlayerContent,
+    player: &Player,
+    pressed: Option<usize>,
+) -> Option<&'a str> {
+    if !player.tracked.is_mounted() {
+        return None;
+    }
+    let gear = player.gear.as_ref()?;
+    let tag = |quick_slot: u32| {
+        content
+            .item_rules
+            .consumable(gear.worn_item(quick_slot)?)
+            .filter(|food| food.mount_only)?
+            .use_tag
+            .as_deref()
+    };
+    pressed
+        .and_then(|key| tag(*slot::QUICK_SLOTS.get(key)?))
+        .or_else(|| slot::QUICK_SLOTS.into_iter().find_map(tag))
+}
+
 /// Puts the change of `player`'s active map at a mount-up or a dismount into its next own
 /// bundle: the map with the mount's slots while it is `riding` ([`riding_active_map`]).
 fn riding_paperdoll(player: &mut Player, riding: bool) {
@@ -831,7 +905,16 @@ impl SimWorld {
             let [vx, vy] = player.tracked.velocity();
             let grounded = player.tracked.is_grounded();
             if player.mount.tick(dt_s, vx.hypot(vy) > 0.0, grounded) {
-                player.tracked.set_mount_dash(player.mount.dash.dashing);
+                let dashing = player.mount.dash.dashing;
+                player.tracked.set_mount_dash(dashing);
+                tracing::info!(
+                    player = player.number,
+                    dashing,
+                    toggle = player.mount.dash.dash_toggle,
+                    stamina = player.mount.dash.stamina,
+                    speed_mps = vx.hypot(vy),
+                    "mount dash changed"
+                );
             }
             let swimming = player.tracked.is_swimming();
             match player.mount.phase {
@@ -1348,7 +1431,7 @@ impl SimWorld {
         let slow_walk = player.mount.slow_walk;
         player.tracked.set_mount_slow_walk(slow_walk);
         riding_paperdoll(&mut player, true);
-        tracing::debug!(mount_id, "mounted");
+        tracing::info!(player = player.number, mount_id, "mounted");
         true
     }
 
@@ -1473,9 +1556,14 @@ impl SimWorld {
             tracing::debug!(mount_id, ?dye, "dye refused");
             return;
         }
+        let mut old = [0; MOUNT_DYE_LEN];
         self.with_mount(entity, |mount| {
-            mount.customize(mount_id, |customized| customized.dye = dye);
+            mount.customize(mount_id, |customized| {
+                old = customized.dye;
+                customized.dye = dye;
+            });
         });
+        self.pay_mount_dyes(entity, &old, &dye);
     }
 }
 
@@ -1790,6 +1878,19 @@ mod tests {
         let mut walker = PlayerMount::of(&PlayerMounts::default(), 0, 0);
         walker.read_keys(&record(1, JUMP, UP));
         assert_eq!(walker.dash.regen_delay_s, 0.0, "only a rider");
+    }
+
+    #[test]
+    fn the_mount_s_own_dash_key_dashes_and_a_dodge_key_bound_elsewhere_does_not() {
+        let mut mount = rider();
+        let mut own = record(1, UP, UP);
+        own.slots.values[504 / 64] |= 1 << (504 % 64);
+        mount.read_keys(&own);
+        assert!(mount.dash.wants_dash(), "mount_dash_depressed alone dashes");
+        let mut dodge = record(2, UP, UP);
+        dodge.slots.values[1] |= 1 << 3;
+        mount.read_keys(&dodge);
+        assert!(!mount.dash.wants_dash(), "dodge_depressed alone does not");
     }
 
     #[test]
@@ -2411,6 +2512,7 @@ mod tests {
                 mounts,
                 achievements: indexes,
                 store: StoreTable {
+                    emotes: Vec::new(),
                     mounts: vec![
                         StoreMount {
                             unlock: StoreEntitlement {
@@ -3294,6 +3396,368 @@ mod tests {
                         "{what} record {record}: runs at {moved}, the horse's turn {yaw}"
                     );
                 }
+            }
+        }
+
+        /// Player report 2026-12-24: the server dashed, the rider's own game did not. While the
+        /// dash key is down the runner runs the game's `MountDash`, which the client takes over
+        /// from the own state, and it ends with the key.
+        #[test]
+        fn a_held_dash_key_runs_the_game_s_mount_dash() {
+            const MOUNT_DASH_ACTION: &str = "MountDash";
+            const DASH_RECORDS: usize = 30;
+            let table = nw_content::player_abilities::PlayerAbilities::load(
+                &nw_content::layout::repo_layout(),
+            )
+            .expect("abilities");
+            let number = |name: &str| table.input_number(name).expect("the input");
+            let press = [number("mount_dash"), number("mount_dash_depressed")];
+            let runs = |rider: &Rider| {
+                let player = rider
+                    .world
+                    .world
+                    .get::<Player>(rider.entity)
+                    .expect("player");
+                rider
+                    .world
+                    .cage_runner
+                    .runs(player.slayer.cage_state(), MOUNT_DASH_ACTION)
+            };
+            for device in [InputDevice::Keys, InputDevice::Pad] {
+                let what = format!("{device:?}");
+                let mut rider = Rider::new(device, None);
+                rider.rest(STAND_RECORDS);
+                rider.summon(&what);
+                rider.rest(RIDE_RECORDS);
+                for _ in 0..RUN_RECORDS {
+                    rider.record(ahead(device));
+                }
+                assert!(!runs(&rider), "{what}: no dash without the key");
+                let mut ran = 0;
+                let mut dashed = 0;
+                for record in 0..DASH_RECORDS {
+                    let inputs = if record == 0 { &press[..] } else { &press[1..] };
+                    rider.record(ahead(device).with_recorded(inputs));
+                    ran += usize::from(runs(&rider));
+                    dashed += usize::from(rider.mount().is_dashing());
+                }
+                eprintln!("{what}: MountDash ran {ran}, dashed {dashed} of {DASH_RECORDS}");
+                assert!(dashed + 1 >= DASH_RECORDS, "{what}: dashed {dashed}");
+                assert!(ran + 1 >= DASH_RECORDS, "{what}: MountDash ran {ran}");
+                rider.record(ahead(device));
+                rider.record(ahead(device));
+                assert!(!runs(&rider), "{what}: the dash ends with the key");
+            }
+        }
+
+        /// Player report 2026-12-26 (the flute of `04A_Side05_02_PlayForTown`): no song and no
+        /// instrument could be picked. While the player performs, the game's `MusicalPerformance`
+        /// action runs; it ends as the performance does.
+        #[test]
+        fn a_performance_keeps_the_music_action_running() {
+            use nw_sim_core::cage_body::MusicFacts;
+
+            const MUSIC: &str = "MusicalPerformance";
+            let mut rider = Rider::new(InputDevice::Keys, None);
+            let perform = |rider: &mut Rider, facts: MusicFacts| {
+                rider
+                    .world
+                    .world
+                    .get_mut::<Player>(rider.entity)
+                    .expect("player")
+                    .music
+                    .facts = facts;
+                rider.record(ClientControls::new(InputDevice::Keys));
+                let player = rider
+                    .world
+                    .world
+                    .get::<Player>(rider.entity)
+                    .expect("player");
+                rider
+                    .world
+                    .cage_runner
+                    .runs(player.slayer.cage_state(), MUSIC)
+            };
+            rider.rest(STAND_RECORDS);
+            assert!(
+                !perform(&mut rider, MusicFacts::default()),
+                "no performance"
+            );
+            let states = [
+                ("PreShow", "NUM_SLOTS"),
+                ("PreShow", "instrument-flute-slot"),
+                ("PreLoad", "instrument-flute-slot"),
+                ("Playing", "instrument-flute-slot"),
+                ("Results", "instrument-flute-slot"),
+            ];
+            for (state, instrument) in states {
+                let facts = MusicFacts {
+                    state,
+                    instrument,
+                    rank: "Great",
+                };
+                let ran = (0..STAND_RECORDS)
+                    .filter(|_| perform(&mut rider, facts))
+                    .count();
+                assert!(ran + 1 >= STAND_RECORDS, "{state} {instrument}: ran {ran}");
+            }
+            perform(&mut rider, MusicFacts::default());
+            assert!(!perform(&mut rider, MusicFacts::default()), "it ends");
+        }
+
+        /// The music key starts the game's `MusicalPerformance` action, which stays on until the
+        /// performance is there (live 2026-12-26 17:10 UTC: it ended a record after the key, and
+        /// the client left the performance it had just made).
+        #[test]
+        fn the_music_key_keeps_its_action_on_until_the_performance_is_there() {
+            use nw_sim_core::cage_body::MusicFacts;
+
+            use crate::world::gear::tests as gear_tests;
+
+            const MUSIC: &str = "MusicalPerformance";
+            const FLUTE: &str = "2hInstrumentFluteT2";
+            const FLUTE_SLOT: u32 = 39;
+            const LATE_RECORDS: usize = 6;
+            let table = nw_content::player_abilities::PlayerAbilities::load(
+                &nw_content::layout::repo_layout(),
+            )
+            .expect("abilities");
+            let key = [table
+                .input_number(crate::world::music::ACTIVATE_KEY)
+                .expect("the input")];
+            let runs = |rider: &Rider| {
+                let player = rider
+                    .world
+                    .world
+                    .get::<Player>(rider.entity)
+                    .expect("player");
+                rider
+                    .world
+                    .cage_runner
+                    .runs(player.slayer.cage_state(), MUSIC)
+            };
+            let still = || ClientControls::new(InputDevice::Keys);
+            for flute in [false, true] {
+                let mut rider = Rider::new(InputDevice::Keys, None);
+                if flute {
+                    let kits = gear_tests::kits_with(&[(FLUTE, "EquippableTool+InstrumentFlute")]);
+                    let item = kits.item(FLUTE).cloned().expect("flute");
+                    let mut player = rider
+                        .world
+                        .world
+                        .get_mut::<Player>(rider.entity)
+                        .expect("player");
+                    let mut worn = gear_tests::starter_gear();
+                    worn.as_mut().expect("gear").renew(
+                        &item,
+                        (1, FLUTE_SLOT),
+                        0,
+                        crate::world::gear::ItemReason::GmGive,
+                    );
+                    player.gear = worn;
+                }
+                rider.rest(STAND_RECORDS);
+                rider.record(still().with_recorded(&key));
+                let ran = (0..LATE_RECORDS)
+                    .filter(|_| {
+                        rider.record(still());
+                        runs(&rider)
+                    })
+                    .count();
+                assert_eq!(ran, if flute { LATE_RECORDS } else { 0 }, "flute {flute}");
+                if !flute {
+                    continue;
+                }
+                for _ in 0..90 {
+                    // A tick gives the facts of the performances there are: none here.
+                    rider
+                        .world
+                        .world
+                        .get_mut::<Player>(rider.entity)
+                        .expect("player")
+                        .music
+                        .facts = MusicFacts {
+                        state: "PreShow",
+                        instrument: "NUM_SLOTS",
+                        rank: "Bad",
+                    };
+                    rider.record(still());
+                    assert!(runs(&rider), "the performance goes on");
+                }
+            }
+        }
+
+        /// Player report 2026-12-24: the horse was fed and played no feeding. The press of a mount
+        /// food's quick slot runs the game's `Mount_Use_QuickSlot_3`, whose clip goes to the
+        /// client, and it ends by itself; a second press inside the food's cooldown runs none.
+        #[test]
+        fn a_mount_food_s_press_plays_the_feeding() {
+            use nw_content::item_rules::{ConsumableRow, ItemRuleRow, ItemRuleSource, ItemRules};
+
+            use crate::world::gear::{Gear, tests as gear_tests};
+
+            const GRUEL: &str = "MountConsum_GruelT0";
+            const FEEDING: &str = "Mount_Use_QuickSlot_3";
+            const FEEDING_RECORDS: usize = 120;
+            let table = nw_content::player_abilities::PlayerAbilities::load(
+                &nw_content::layout::repo_layout(),
+            )
+            .expect("abilities");
+            let press = [table.input_number("Use_Quickslot_3").expect("the input")];
+            let runs = |rider: &Rider| {
+                let player = rider
+                    .world
+                    .world
+                    .get::<Player>(rider.entity)
+                    .expect("player");
+                rider
+                    .world
+                    .cage_runner
+                    .runs(player.slayer.cage_state(), FEEDING)
+            };
+            let mut rider = Rider::new(InputDevice::Keys, None);
+            Arc::make_mut(&mut rider.world.content).item_rules = ItemRules::build(ItemRuleSource {
+                items: vec![ItemRuleRow {
+                    item_id: GRUEL.to_owned(),
+                    stats_ref: None,
+                    consume_on_use: true,
+                    not_droppable: false,
+                    nonremovable: false,
+                }],
+                consumables: vec![ConsumableRow {
+                    id: GRUEL.to_owned(),
+                    add_status_effects: None,
+                    potency: Some(1.0),
+                    duration_override_s: None,
+                    cooldown_id: Some("MountFood".to_owned()),
+                    cooldown_s: Some(15),
+                    disabled_in_combat: false,
+                    use_tag: Some("MountItem".to_owned()),
+                    mount_only: true,
+                    required_inactive_limit: None,
+                    remove_categories: None,
+                }],
+                effects: Vec::new(),
+            });
+            let kits = gear_tests::kits_with(&[(GRUEL, "Consumable+MountConsumable")]);
+            let mut gear = Gear::starter(&kits, gear_tests::CHARACTER, Some(gear_tests::BACKSTORY))
+                .expect("gear");
+            gear.renew(
+                kits.item(GRUEL).expect("gruel"),
+                (5, slot::QUICK_SLOTS[2]),
+                0,
+                ItemReason::GmGive,
+            );
+            rider
+                .world
+                .world
+                .get_mut::<Player>(rider.entity)
+                .expect("player")
+                .gear = Some(gear);
+            let keys = || ClientControls::new(InputDevice::Keys);
+            rider.rest(STAND_RECORDS);
+            rider.record(keys().with_recorded(&press));
+            assert!(!runs(&rider), "no mount feeding on foot");
+            rider.rest(STAND_RECORDS);
+            rider.summon("feeding");
+            rider.rest(RIDE_RECORDS);
+            let sent = rider.states.len();
+            rider.record(keys().with_recorded(&press));
+            if !runs(&rider) {
+                rider.record(keys());
+            }
+            assert!(runs(&rider), "the press feeds the horse");
+            let mut lasted = 0;
+            for _ in 0..FEEDING_RECORDS {
+                rider.record(keys());
+                lasted += usize::from(runs(&rider));
+            }
+            // The feeding plays on the upper body: the second slot's sequence of the own state.
+            const SECOND_SEQUENCE_CHILD: usize = 18;
+            let clips: Vec<u64> = rider.states[sent..]
+                .iter()
+                .flatten()
+                .filter(|(child, _)| *child == SECOND_SEQUENCE_CHILD)
+                .filter_map(|(_, value)| nw_messages::wire::Reader::new(value).prefixed().ok())
+                .collect();
+            eprintln!("feeding ran {lasted} records, upper body clips {clips:?}");
+            assert!(lasted > 10, "the feeding plays its clip: {lasted} records");
+            assert!(!runs(&rider), "the feeding ends");
+            // `MountUse` has rows 971 and 3449 with the food's `MountItem` tag, and 3539 without
+            // it (player report 2026-12-26: a feeding shown as drinking a potion).
+            const FEEDING_ROWS: [u64; 2] = [971, 3449];
+            const NO_FOOD_ROW: u64 = 3539;
+            assert!(!clips.contains(&NO_FOOD_ROW), "no drinking: {clips:?}");
+            assert!(
+                clips.iter().any(|clip| FEEDING_ROWS.contains(clip)),
+                "the feeding: {clips:?}"
+            );
+            assert!(
+                clips.iter().any(|clip| *clip != 0),
+                "its clip goes to the client: {clips:?}"
+            );
+        }
+
+        /// Player report 2026-12-24: the horse stood diagonal to its way. The own state's
+        /// `rotation` is the way the horse runs, with the camera turned and with a side key held,
+        /// not the camera's.
+        #[test]
+        fn a_rider_s_own_state_faces_the_way_the_horse_runs() {
+            const ROTATION: usize = 11;
+            const RUN_RECORDS: usize = 60;
+            /// The heading follows the body's yaw by the body's velocity blend.
+            const CLOSE_RAD: f32 = 0.05;
+            for (keys, off_camera_rad) in [
+                (&[ClientKey::Forward][..], 0.0),
+                (
+                    &[ClientKey::Forward, ClientKey::Right][..],
+                    -std::f32::consts::FRAC_PI_4,
+                ),
+            ] {
+                let what = format!("{keys:?}");
+                let run = ClientControls::new(InputDevice::Keys).with_keys(keys);
+                let mut rider = Rider::new(InputDevice::Keys, None);
+                rider.rest(STAND_RECORDS);
+                rider.summon(&what);
+                rider.rest(RIDE_RECORDS);
+                let mut told = 0;
+                for record in 0..RUN_RECORDS * 2 {
+                    if record == RUN_RECORDS {
+                        rider.view.yaw += std::f32::consts::FRAC_PI_2;
+                    }
+                    rider.record(run.clone());
+                    let player = rider
+                        .world
+                        .world
+                        .get::<Player>(rider.entity)
+                        .expect("player");
+                    let yaw = player.tracked.body_yaw().expect("a yaw");
+                    assert_eq!(player.facing.yaw, Some(yaw), "{what}: the others' facing");
+                    let state = rider.states.last().expect("a state");
+                    if let Some((_, sent)) = state.iter().find(|(child, _)| *child == ROTATION) {
+                        told += 1;
+                        assert_eq!(
+                            *sent,
+                            nw_messages::alc::rotation_bytes(yaw),
+                            "{what} {record}"
+                        );
+                    }
+                }
+                assert!(told > 0, "{what}: the rotation goes out");
+                let player = rider
+                    .world
+                    .world
+                    .get::<Player>(rider.entity)
+                    .expect("player");
+                let [x, y] = player.tracked.velocity();
+                let gap =
+                    nw_sim_core::yaw_gap(player.tracked.body_yaw().expect("a yaw"), (-x).atan2(y));
+                assert!(gap.abs() < CLOSE_RAD, "{what}: faces {gap} rad off its way");
+                let off = nw_sim_core::yaw_gap(rider.view.yaw, (-x).atan2(y));
+                assert!(
+                    (off.abs() - f32::abs(off_camera_rad)).abs() < CLOSE_RAD * 2.0,
+                    "{what}: runs {off} rad off the camera"
+                );
             }
         }
 

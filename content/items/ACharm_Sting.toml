@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_Sting"
+base = "PerkCharm_Musket_ShootersStance"
+notes = "@place-of:RewardPostCapRidingT3_B"
+name = "@AC_Sting"
+description = "@AD_Sting"
+icon_path = "lyshineui/images/icons/items/consumable/fooddexfoct4.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/fooddexfoct4.png"
+weight = 0.0

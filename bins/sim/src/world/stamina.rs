@@ -102,6 +102,8 @@ pub(super) struct Stamina {
     exhausted: bool,
     /// The regen multiple the client has (`multRegen`).
     regen_scale: f32,
+    /// The share added to the max (`MaxStaminaMod` of worn perks; the client's `multMax` is 1 more).
+    more: f32,
     /// What is left of the exhaustion's `winded` countdown.
     winded_ms: u64,
     /// The children that changed since the last [`Stamina::take_change`].
@@ -120,6 +122,7 @@ impl Default for Stamina {
             regen_held_until_ms: None,
             exhausted: false,
             regen_scale: PLAIN_REGEN_SCALE,
+            more: 0.0,
             winded_ms: 0,
             change: StaminaState::default(),
         }
@@ -141,6 +144,29 @@ impl Stamina {
         }
     }
 
+    /// The most it holds now.
+    fn max(&self) -> f32 {
+        MAX_STAMINA * (1.0 + self.more)
+    }
+
+    /// Sets the share added to the max; the client gets a changed one.
+    pub(super) fn set_more(&mut self, more: f32) {
+        let more = more.max(0.0);
+        if (more - self.more).abs() > f32::EPSILON {
+            self.more = more;
+            self.change.mult_max = Some(1.0 + more);
+            if self.cur > self.max() {
+                self.cur = self.max();
+                self.change.cur = Some(self.cur);
+            }
+        }
+    }
+
+    /// Whether the player is exhausted.
+    pub(super) const fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
     /// The stamina now.
     pub(super) const fn current(&self) -> f32 {
         self.cur
@@ -149,12 +175,12 @@ impl Stamina {
     /// The stamina now in whole segments, as the players who see this one get it (slot-0 child
     /// 44, [`nw_messages::stamina_segments`]).
     pub(super) fn segments(&self) -> u8 {
-        nw_messages::stamina_segments(self.cur, MAX_STAMINA)
+        nw_messages::stamina_segments(self.cur, self.max())
     }
 
     /// The stamina now as a share of the max.
     pub(super) fn share(&self) -> f64 {
-        f64::from(self.cur / MAX_STAMINA)
+        f64::from(self.cur / self.max())
     }
 
     /// A dodge press at `now_ms`: while the stamina is above [`DODGE_MIN_STAMINA`] and the player
@@ -201,7 +227,7 @@ impl Stamina {
 
     /// A used consumable gives `amount` (its status effect's `Stamina`), at most to the max.
     pub(super) fn gain(&mut self, amount: f32) {
-        let gained = (self.cur + amount).min(MAX_STAMINA);
+        let gained = (self.cur + amount).min(self.max());
         if gained > self.cur {
             self.cur = gained;
             self.change.cur = Some(self.cur);
@@ -211,7 +237,7 @@ impl Stamina {
 
     /// A full stamina ends the exhaustion.
     fn note_full(&mut self) {
-        if self.cur >= MAX_STAMINA {
+        if self.cur >= self.max() {
             self.exhausted = false;
         }
     }
@@ -279,10 +305,10 @@ impl Stamina {
             return;
         }
         self.regen_held_until_ms = None;
-        if self.cur < MAX_STAMINA && !self.block_held {
+        if self.cur < self.max() && !self.block_held {
             #[allow(clippy::cast_precision_loss, reason = "a tick is a few ms")]
             let step = REGEN_PER_SECOND * regen_scale * elapsed_ms as f32 / MS_PER_SECOND;
-            self.cur = (self.cur + step).min(MAX_STAMINA);
+            self.cur = (self.cur + step).min(self.max());
             self.change.cur = Some(self.cur);
             self.note_full();
             // Retail sends `regen` 0 once more with the first step.

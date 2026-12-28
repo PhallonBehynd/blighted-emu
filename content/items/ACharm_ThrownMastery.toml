@@ -1,0 +1,11 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "ACharm_ThrownMastery"
+base = "PerkCharm_Musket_StoppingPower"
+notes = "@place-of:ArcaneReactorT3"
+name = "@AC_ThrownMastery"
+description = "@AD_ThrownMastery"
+icon_path = "lyshineui/images/icons/items/consumable/fooddexfoct5.png"
+hi_res_icon_path = "lyshineui/images/icons/items_hires/fooddexfoct5.png"
+weight = 0.0

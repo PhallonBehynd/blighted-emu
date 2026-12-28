@@ -30,7 +30,7 @@ pub use instance::{
     InstanceOpened, InstanceRefusal, InstanceReply, InstanceRequest, InstanceStay, PlayerArena,
     RunningInstance, WAR_GAME_MODE, WarInstance, WarInstanceNews,
 };
-pub use matchmaking::{MatchPlace, QueueCall, QueueJoin, QueueNews, QueueNewsKind};
+pub use matchmaking::{DuelCall, MatchPlace, QueueCall, QueueJoin, QueueNews, QueueNewsKind};
 pub use message::{
     AccountBalances, Admit, AdmitReply, CarriedCommunityGoal, CarriedItem, CarriedLoot,
     CarriedLootRange, CarriedMount, CellTable, ConnectionRef, DYE_CHANNELS, EffectRepeat,

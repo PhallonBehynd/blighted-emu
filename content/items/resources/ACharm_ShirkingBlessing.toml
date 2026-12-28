@@ -1,0 +1,7 @@
+schema = 1
+kind = "resource"
+action = "add"
+id = "ACharm_ShirkingBlessing"
+base = "PerkCharm_ExhaustPotencyRed"
+socket_type = "Defense"
+perk_bucket = "ACB_ShirkingBlessing"

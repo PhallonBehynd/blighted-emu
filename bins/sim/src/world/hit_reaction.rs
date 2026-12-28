@@ -338,10 +338,7 @@ impl SimWorld {
             has(category::UNINTERRUPTIBLE),
             has(category::FROZEN),
         );
-        let grit_on = player
-            .attack_playing
-            .as_ref()
-            .is_some_and(|playing| playing.grit_on(now_ms));
+        let grit_on = player.grit_on(now_ms);
         let facing = player.view.map(|view| view.yaw);
         // The stance of the drawn weapon; a sheathed one plays the reactions of no weapon.
         let drawn = player.gear.as_ref().and_then(Gear::drawn).is_some();
@@ -442,9 +439,15 @@ impl SimWorld {
         let Some(action) = action else {
             // `UpperBodyReaction`: its end goes out a record before the fragment is over.
             let (end_after_ms, _) = reaction_times(entry.length_ms);
-            tracing::debug!(
+            tracing::info!(
                 player = number,
+                attacker,
                 fragment = row.fragment,
+                power_level = blow.power_level,
+                ranged = blow.ranged,
+                blocked = guard.is_some(),
+                attacker_at = ?(from.x, from.y, from.z),
+                body = ?at.map(|at| (at.x, at.y, at.z)),
                 end_after_ms,
                 "upper-body hit reaction"
             );
@@ -463,9 +466,17 @@ impl SimWorld {
         vitals.reaction_count.add(blow.breakout);
         // `ClearInput`: the attack key's charge and buffered step, a waiting dodge.
         vitals.drop_attack_keys();
-        tracing::debug!(
+        // Who staggers or knocks down a player, from where, and for how long (player report
+        // 2026-12-25: enemy hits push the player about).
+        tracing::info!(
             player = number,
+            attacker,
             fragment = row.fragment,
+            power_level = blow.power_level,
+            ranged = blow.ranged,
+            blocked = guard.is_some(),
+            attacker_at = ?(from.x, from.y, from.z),
+            body = ?at.map(|at| (at.x, at.y, at.z)),
             free_after_ms,
             end_after_ms,
             "hit reaction"
@@ -476,6 +487,7 @@ impl SimWorld {
         };
         let player = &mut *player;
         player.attack_playing = None;
+        player.ability_playing = None;
         // A fragment's time is a few seconds of milliseconds.
         #[allow(clippy::cast_precision_loss)]
         player.tracked.start_reaction(motion, free_after_ms as f32);

@@ -1,0 +1,5 @@
+schema = 1
+kind = "item"
+action = "override"
+id = "PerkCharm_Shield_ShieldBash"
+weight = 0.0
