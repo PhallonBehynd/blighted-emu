@@ -3324,6 +3324,7 @@ impl Mobs {
         for player in players {
             player_grid.insert((player.entity, player.facing), player.position);
         }
+        self.live.place_touched();
         let mut clock = PartClock::new();
         self.respawn_due(players, &player_grid, now_ms);
         self.age_summoned(now_ms);
@@ -4470,7 +4471,7 @@ impl Mobs {
     /// The dead world and GM mobs whose corpse is still shown, with when they died. what hangs on a
     /// mob goes with the body of that.
     pub fn corpses(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.live.iter().filter_map(|(index, mob)| {
+        self.live.dead().filter_map(|(index, mob)| {
             let died_ms = mob.dead_since_ms.filter(|_| !mob.buried)?;
             let is_free =
                 !self.personal.contains_key(index) && self.owner_of_hung(*index).is_none();

@@ -5165,10 +5165,9 @@ impl SimWorld {
             ..ScriptView::default()
         };
         self.see_players(&mut view);
-        let owned = self.runs_here(&run, self.unix_now_ms());
-        run.world_boss = self
-            .open_world_boss(&run.script, self.unix_now_ms())
-            .flatten();
+        let unix_ms = self.unix_now_ms();
+        run.world_boss = self.open_world_boss(&run.script, unix_ms).flatten();
+        let owned = self.runs_here(&run, unix_ms);
         self.note_event_players(&mut run, now_ms);
         let host = &mut SimHost {
             world: self,
@@ -5225,7 +5224,7 @@ impl SimWorld {
     /// schedule resets as one of another sim's cell does; one that runs keeps running.
     fn runs_here(&self, run: &DungeonRun, unix_ms: u64) -> Vec<bool> {
         let phase = self.day_phase();
-        let boss = self.open_world_boss(&run.script, unix_ms);
+        let boss = run.world_boss;
         run.script
             .encounters
             .iter()
@@ -5241,7 +5240,7 @@ impl SimWorld {
                         .slice_holds(&encounter.slice, phase, running)
                     && holds(encounter.time_of_day.as_ref(), phase, running)
                     && (running
-                        || boss == Some(usize::try_from(index).ok())
+                        || (boss.is_some() && boss == usize::try_from(index).ok())
                         || (self.schedule_allows(encounter.schedule.as_ref(), unix_ms)
                             && encounter
                                 .luck

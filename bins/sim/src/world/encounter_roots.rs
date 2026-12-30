@@ -63,6 +63,7 @@ use nw_world::capitals::capital_of_facet;
 use nw_world::cocoons::{LARGE_COCOON, SCORPION_NEST, SMALL_COCOON};
 use nw_world::door_frames::DoorFrame;
 use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
+use rustc_hash::FxHashMap;
 
 use crate::mobs::{Capsule, SpawnMark, UPRIGHT, turned_off};
 use crate::player_content::{MobLook, lore_title_key};
@@ -670,7 +671,7 @@ pub(super) fn recorded(component: u64, class: u64, body: Vec<u8>) -> BundleMembe
 pub(super) struct EncounterRoots {
     roots: Vec<Root>,
     /// The root of each encounter index.
-    by_encounter: HashMap<usize, usize>,
+    by_encounter: FxHashMap<usize, usize>,
     /// Changes that go out later: (due time, root, change).
     due: Vec<(u64, usize, DueChange)>,
 }

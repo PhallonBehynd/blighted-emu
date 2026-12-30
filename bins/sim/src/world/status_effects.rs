@@ -466,6 +466,8 @@ pub(super) struct StatusEffects {
     debuffs_removed: Vec<(u64, Option<CastOf>)>,
     /// What the affixes of the worn perks add by themselves.
     pub(super) worn: WornStats,
+    /// The worn perks [`Self::worn`] was made of, and what else they give.
+    read_perks: ReadPerks,
     /// The holder's max health without its items (`HealthModifierBasePercent` is a share of it).
     pub(super) base_health: f64,
     /// When the holder was last exhausted, server ms.
@@ -494,6 +496,52 @@ impl WornStats {
             body: effects.body_of(perks.iter().copied()),
             stamina: effects.stamina_of(perks.iter().map(|(perk, _)| *perk)),
         }
+    }
+}
+
+/// The perks a player wears and what the tables give for them: read once for each change of the
+/// worn perks, and not each tick.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ReadPerks {
+    /// The perks (perk id, its item's gear score); `None` before the first read.
+    worn: Option<Vec<(String, u32)>>,
+    /// The effects they hold ([`perk_effects`]).
+    effects: Vec<(u32, f64)>,
+    own: OwnPerks,
+}
+
+/// Which of the perks that [`StatusEffects::hold_own_perks`] runs are worn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct OwnPerks {
+    potionless_lifesteal: bool,
+    sure_footed: bool,
+}
+
+impl ReadPerks {
+    fn of(effects: &PerkEffects, rules: &StatusEffectRules, worn: &[(&str, u32)]) -> Self {
+        let turned_on =
+            |ability: &str| worn.iter().any(|(perk, _)| effects.turns_on(perk, ability));
+        Self {
+            worn: Some(
+                worn.iter()
+                    .map(|(perk, score)| ((*perk).to_owned(), *score))
+                    .collect(),
+            ),
+            effects: perk_effects(effects, rules, worn),
+            own: OwnPerks {
+                potionless_lifesteal: turned_on(POTIONLESS_LIFESTEAL),
+                sure_footed: turned_on(SURE_FOOTED),
+            },
+        }
+    }
+
+    /// Whether it is what `worn` gives.
+    fn is_of(&self, worn: &[(&str, u32)]) -> bool {
+        self.worn.as_ref().is_some_and(|read| {
+            read.iter()
+                .map(|(perk, score)| (perk.as_str(), *score))
+                .eq(worn.iter().copied())
+        })
     }
 }
 
@@ -1716,12 +1764,12 @@ impl StatusEffects {
     fn hold_own_perks(
         &mut self,
         rules: &StatusEffectRules,
-        turned_on: impl Fn(&str) -> bool,
+        own: OwnPerks,
         (exhausted, dead): (bool, bool),
         holder: u64,
         now_ms: u64,
     ) {
-        let steals = turned_on(POTIONLESS_LIFESTEAL) && !dead;
+        let steals = own.potionless_lifesteal && !dead;
         self.hold_potionless_lifesteal(rules, steals, holder, now_ms);
         if exhausted {
             self.exhausted_ms = Some(now_ms);
@@ -1729,7 +1777,7 @@ impl StatusEffects {
         let rested = self
             .exhausted_ms
             .is_none_or(|at| now_ms.saturating_sub(at) >= SURE_FOOTED_REST_MS);
-        let steady = turned_on(SURE_FOOTED) && rested && !dead;
+        let steady = own.sure_footed && rested && !dead;
         self.hold_while(rules, SURE_FOOTED_EFFECT, steady, holder, now_ms);
     }
 
@@ -2761,17 +2809,18 @@ impl SimWorld {
                 .gear
                 .as_ref()
                 .map_or_else(Vec::new, super::gear::Gear::worn_perks);
-            let perks = perk_effects(&content.perk_effects, rules, &worn);
-            player.status_effects.worn = WornStats::of(&content.perk_effects, &worn);
+            if !player.status_effects.read_perks.is_of(&worn) {
+                player.status_effects.worn = WornStats::of(&content.perk_effects, &worn);
+                player.status_effects.read_perks =
+                    ReadPerks::of(&content.perk_effects, rules, &worn);
+            }
+            let perks = player.status_effects.read_perks.effects.clone();
+            let own = player.status_effects.read_perks.own;
             let number = player.number;
             let state = (player.stamina.is_exhausted(), vitals.is_dead());
-            let turned_on = |ability: &str| {
-                worn.iter()
-                    .any(|(perk, _)| content.perk_effects.turns_on(perk, ability))
-            };
             player
                 .status_effects
-                .hold_own_perks(rules, turned_on, state, number, server_ms);
+                .hold_own_perks(rules, own, state, number, server_ms);
             player.status_effects.base_health = f64::from(nw_sim_core::player_max_health(
                 base_health,
                 content.progression.level_of(player.experience),

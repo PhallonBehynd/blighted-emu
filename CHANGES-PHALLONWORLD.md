@@ -156,3 +156,6 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
 - The table of a game event's item reward is rolled with the event's loot tags; the Hive of Gorgons pays at its last boss.
 - The launcher has a button for the community's item database (`NW_LAUNCHER_BUILT_IN_DATABASE`).
 - The launcher's changed copy of the game has a minimap beside the compass, with rows in the settings and a place in the HUD editor.
+- The last rank of each faction armory sells the arcana cards The Hermit and Echo in place of two gypsum orbs; the third orb offer gives three.
+- Every tick: dead bodies, encounter roots, object solids, timed slices, the boss rotation and worn perks are read only where
+  something changed. The live program is built for x86-64-v3 with whole-program optimisation and a measured profile.

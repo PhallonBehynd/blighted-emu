@@ -23,6 +23,8 @@ pub(super) struct LiveMobs {
     placed: FxHashMap<u32, Position>,
     /// Mobs that may have changed since the grid last took their places.
     touched: FxHashSet<u32>,
+    /// The mobs that were dead when the grid last took their places.
+    dead: FxHashSet<u32>,
 }
 
 impl LiveMobs {
@@ -32,6 +34,7 @@ impl LiveMobs {
             grid: SpatialGrid::new(NEAR_REACH_M).expect("the bucket width is above 0"),
             placed: FxHashMap::default(),
             touched: FxHashSet::default(),
+            dead: FxHashSet::default(),
         }
     }
 
@@ -66,6 +69,17 @@ impl LiveMobs {
         self.mobs.iter()
     }
 
+    /// The mobs that are dead ([`Mob::dead_since_ms`]). It reads the marked mobs and those dead
+    /// before, not every mob: a mob dies and rises only through a change that marks it.
+    pub(super) fn dead(&self) -> impl Iterator<Item = (&u32, &Mob)> {
+        self.dead
+            .iter()
+            .filter(|index| !self.touched.contains(index))
+            .chain(&self.touched)
+            .filter_map(|index| Some((index, self.mobs.get(index)?)))
+            .filter(|(_, mob)| mob.dead_since_ms.is_some())
+    }
+
     pub(super) fn insert(&mut self, index: u32, mob: Mob) -> Option<Mob> {
         self.touched.insert(index);
         self.mobs.insert(index, mob)
@@ -96,10 +110,17 @@ impl LiveMobs {
         self.grid.near(at).map(|(index, _)| index)
     }
 
-    /// Puts the marked mobs at their places in the grid; a mob that left leaves it.
-    fn place_touched(&mut self) {
+    /// Puts the marked mobs at their places in the grid; a mob that left leaves it. Each tick does it
+    /// once, so that the marks do not pile up while no player looks for mobs.
+    pub(super) fn place_touched(&mut self) {
         for index in self.touched.drain() {
-            let now = self.mobs.get(&index).map(|mob| mob.position);
+            let mob = self.mobs.get(&index);
+            if mob.is_some_and(|mob| mob.dead_since_ms.is_some()) {
+                self.dead.insert(index);
+            } else {
+                self.dead.remove(&index);
+            }
+            let now = mob.map(|mob| mob.position);
             let before = self.placed.get(&index).copied();
             if now == before {
                 continue;

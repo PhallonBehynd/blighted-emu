@@ -55,6 +55,7 @@ use nw_bus::ConnectionRef;
 use nw_messages::{DAY_PHASE, DayCycle, FacetHeader, ServerMessage};
 use nw_world::records::{VitalsSpawn, WorldFile};
 use nw_world::time_of_day::TimeOfDay;
+use rustc_hash::FxHashMap;
 use sqlx::PgPool;
 
 use super::{Player, SimWorld};
@@ -85,7 +86,7 @@ pub struct TimedPlaces {
     /// The gatherable points' times, by index in the level's list.
     gather_points: HashMap<usize, TimeOfDay>,
     /// The slices' times, by pak path (lower case, as the dungeon scripts name them).
-    slices: HashMap<String, TimeOfDay>,
+    slices: FxHashMap<String, TimeOfDay>,
 }
 
 /// A spawn's vitals row and the bits of its position: a sim's spawn is a copy of its level

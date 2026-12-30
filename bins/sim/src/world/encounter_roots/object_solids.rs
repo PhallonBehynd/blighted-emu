@@ -23,7 +23,6 @@
 //!
 //! The mobs' ground does not have them: no mob stops at one (Unknown for retail).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use nw_messages::MemberState;
@@ -31,6 +30,7 @@ use nw_messages::timeline_state::TIMELINE_TYPE_INDEX;
 use nw_sim_core::Position;
 use nw_world::collision::{Body, SliceState};
 use nw_world::collision_index::CollisionIndex;
+use rustc_hash::FxHashMap;
 
 use super::super::town_stations::card_solids_in;
 use super::super::{Player, SimWorld};
@@ -46,7 +46,7 @@ const FREE_WITHIN_M: f32 = 10.0;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ObjectSolids {
     /// Each solid object's state and bodies, by entity number; no bodies for a slice without.
-    standing: HashMap<u64, (SliceState, Vec<Body>)>,
+    standing: FxHashMap<u64, (SliceState, Vec<Body>)>,
     shown: ShownSolids,
 }
 
