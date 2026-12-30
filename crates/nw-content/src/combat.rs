@@ -7,7 +7,7 @@
 //! row names the base type it varies. A type's mods are its own times the category mods of its
 //! creature type (`VitalsModifierData`, for example `Solo+`: health 2, damage 1.2).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
@@ -15,38 +15,67 @@ use thiserror::Error;
 
 use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
-use crate::fragment_states::FragmentStates;
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
-use crate::generated::{SpellData, VitalsBaseData};
-use crate::player_abilities::{PlayerAbilities, SpellRow};
+use crate::generated::{AffixStatData, DamageData, SpellData, VitalsBaseData};
+use crate::mutations::CHAIN_CASTING;
+use crate::passive_abilities::RANGED_CELL;
+use crate::perk_effects::GearScoreScale;
+use crate::player_abilities::{PlayerAbilities, SpellRow, hits_in_own_volume};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
-use crate::player_cage::PlayerCage;
-use crate::player_sequences::PlayerSequences;
+use crate::player_items::{ComboRule, PlayerItems};
+use crate::player_slayer::PlayerSlayer;
+use crate::script_hits::ScriptHits;
 use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
+use crate::tree_things::tree_thing_rows;
 
 /// Separates the status effects of an `AddStatusEffects` cell.
 const EFFECT_SEPARATOR: char = '+';
 /// Health and damage mod of a type without them.
 const PLAIN_MOD: f64 = 1.0;
+/// What an empty `StunBreakoutIncrement` cell adds. Observed (retail, class 1927): 93 of 93 hits of
+/// such rows (`Attack_Rampage`, `Vomit_Ball`) raised the count by 1.
+const EMPTY_BREAKOUT: f64 = 1.0;
+
+/// the rows of a thing a creature's spell or shot leaves in the world, which hits without the
+/// parts of the effects the creature holds. Observed (retail 3601): each hit of them by a
+/// creature that shows a damage buff is whole (13 of falling rocks, 4 of the acolyte's mine, 6
+/// of the summoner's swords, 7 of the shard's explosion, 2 of a commander's grenades), while the
+/// shards and claws of the same creatures are split. the first two spells are the `Meteor` ones
+/// (`CastingTypes`)
+const PLAIN_OBJECT_ROWS: [&str; 7] = [
+    "Rock_Fall_Player",
+    "Rock_Fall_Phase3",
+    "Acolyte_Mine_AOE",
+    "Dynasty_Summoner_Execution_Sword",
+    "Dynasty_Summoner_Phantom_Blade",
+    "ShardSpikeExplosion",
+    "grenade_explosion",
+];
 
 /// Every `SpellData` row of `tables` as a spell cast by id (a creature's clip, a passive's or
 /// a status effect's `CastSpell`), with its secondary and tertiary spells (`SecondarySpellID`,
 /// `TertiarySpellID`; theirs left out). Client data: `VoidGauntlet_SiphonAura_AoE` casts
-/// `VoidGauntlet_SiphonAura_DoT` and `VoidGauntlet_SiphonAura_Heal` in its area.
+/// `VoidGauntlet_SiphonAura_DoT` and `VoidGauntlet_SiphonAura_Heal` in its area. The things that
+/// trees make are among them ([`tree_thing_rows`]).
 fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
-    let rows: HashMap<String, &SpellData> = tables
-        .spell_data
-        .iter()
-        .flat_map(|table| &table.rows)
+    let sheet = || {
+        let sheets = tables.spell_data.iter().flat_map(|table| &table.rows);
+        sheets.chain(tree_thing_rows())
+    };
+    let rows: HashMap<String, &SpellData> = sheet()
         .map(|row| (row.spell_id.to_lowercase(), row))
         .collect();
-    let plain =
-        |row: &SpellData| SpellRow::of_data(row, None, None, [None, None], (None, Vec::new()));
+    let plain = |row: &SpellData| {
+        SpellRow::of_data(
+            row,
+            None,
+            None,
+            [None, None],
+            (None, Vec::new(), Vec::new()),
+        )
+    };
     let inner = |id: Option<&str>| rows.get(&id?.trim().to_lowercase()).map(|row| plain(row));
-    tables
-        .spell_data
-        .iter()
-        .flat_map(|table| &table.rows)
+    sheet()
         .map(|row| MobSpell {
             row: SpellRow::of_data(
                 row,
@@ -56,11 +85,40 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
                     inner(row.secondary_spell_id.as_deref()),
                     inner(row.tertiary_spell_id.as_deref()),
                 ],
-                (None, Vec::new()),
+                (None, Vec::new(), Vec::new()),
             ),
-            flies: row.ranged_attack_profile.is_some(),
+            ranged: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
+            // A time of some seconds.
+            channel_s: row.channel_time.map(|seconds| seconds as f32),
+            place: SpellPlace::of(row),
         })
+        .collect()
+}
+
+/// the item sheet of the AI
+const AI_ITEMS: &str = "MasterItemDefinitions_AI";
+/// the `AmmoType` of a weapon that throws itself
+const THROWN_AMMO: &str = "Thrown";
+
+/// the weapons of the AI in `tables` that throw themselves, each with its row
+fn thrown_weapons(tables: &Tables) -> Vec<(String, u32)> {
+    let thrown: BTreeSet<String> = tables
+        .weapon_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter(|row| row.ammo_type.as_deref() == Some(THROWN_AMMO))
+        .map(|row| row.weapon_id.to_lowercase())
+        .collect();
+    let sheets = tables.master_item_definitions.iter();
+    sheets
+        .filter(|table| table.unique_id == AI_ITEMS)
+        .flat_map(|table| (1..).zip(&table.rows))
+        .filter(|(_, row)| {
+            let stats = row.item_stats_ref.as_ref();
+            stats.is_some_and(|stats| thrown.contains(&stats.to_lowercase()))
+        })
+        .map(|(number, row)| (row.item_id.clone(), number))
         .collect()
 }
 
@@ -123,6 +181,57 @@ pub struct CategoryMods {
     pub stamina: f64,
 }
 
+/// The vitals row cells that the first vitals state of a mob carries (Observed on the first
+/// states of 3,792 retail prefabs of build 25810808).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CardVitals {
+    /// `HealthBaseTickRate`: the state's `HealthTickRate` is its binary16 (0, or 500 as
+    /// `0x5fd0`).
+    pub health_tick_rate: f32,
+    /// Its stamina; `None` for a row of `StaminaBaseMax` 0, whose mobs send none.
+    pub stamina: Option<CardStamina>,
+}
+
+/// The stamina of a [`CardVitals`]: the row's cells without the category mod (Observed, all
+/// 1,194 distinct ledgers, 2026-11-13: the cards of `Evil_Knight_Heavy_Named_DG_GreatCleave_00`,
+/// 250 x `Dungeon+` 6, send 250 of 250 while their child 44 shows a guard of 1,500;
+/// `FL_DG_FirstLight_01_Chameleon`, 500 x `Dungeon-` 2, sends 500 with 200 segments of 5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardStamina {
+    /// `StaminaInitial`.
+    pub initial: f32,
+    /// `StaminaBaseMax`.
+    pub max: f32,
+    /// `StaminaBaseTickRate` (Observed: `0x4000`, 2, on the damned pistoleer's card, vitals id
+    /// `0501e946`, beside a stamina of 50 of 50; the player's 40 is `0x5100`).
+    pub tick_rate: f32,
+}
+
+impl CardVitals {
+    /// The cells of `row`.
+    fn of(row: &VitalsBaseData) -> Self {
+        // Cells of a few thousand at most.
+        let cell = |value: Option<i64>| value.unwrap_or_default() as f32;
+        let max = cell(row.stamina_base_max);
+        Self {
+            health_tick_rate: cell(row.health_base_tick_rate),
+            stamina: (max > 0.0).then(|| CardStamina {
+                initial: cell(row.stamina_initial),
+                max,
+                tick_rate: cell(row.stamina_base_tick_rate),
+            }),
+        }
+    }
+}
+
+/// ms in a second of a `DeathsDoorTime`.
+const DOOR_MS_PER_S: f64 = 1_000.0;
+/// the longest death's door that a mob goes to, s. the longest that ends by its time is 30
+const LONGEST_DOOR_S: f64 = 60.0;
+/// the rows with a door of hours whose end comes: a player pulls the azoth out of Isabella as she
+/// lies there, and her last move kills her 18.25 s after its start (`Death_Interact_End`)
+const ENDED_DOORS: [&str; 1] = ["Isabella_DG_ShatterMtn_Phase2_00"];
+
 /// A mob type.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MobType {
@@ -140,6 +249,8 @@ pub struct MobType {
     pub creature_type: Option<String>,
     /// Its guard, for a type that can block.
     pub guard: Option<MobGuard>,
+    /// What its first vitals state carries of its row.
+    pub card_vitals: CardVitals,
     /// Its `CharacterScale`: the size of its model against the slice's own ([`PLAIN_SCALE`]
     /// without one). 5,620 of the 7,408 rows of build 25810808 set another size (0.15 to 1.9).
     pub scale: f32,
@@ -152,6 +263,20 @@ pub struct MobType {
     /// retail: a thrust hit on a row with `WKNThrust` 0.2 has 1.2 times the scale of a slash hit
     /// of the same weapon on the same mob (own captures of 2026-09-18 and 2026-11-30).
     pub taken_by_type: Vec<(u8, f64)>,
+    /// Its `DeathsDoorTime`: the longest it stays at death's door; 0 without one.
+    pub door_ms: u64,
+}
+
+/// a `DeathsDoorTime` of `seconds` of the row `vitals_id` in ms.
+///
+/// only a signal of the fight ends a door of hours (9,999 and 99,999 s), and the sim does not send
+/// those of the two tigers of Ebonscale, the arms of a leviathan and Yonas. these die at health 0, or
+/// nobody could end the fight
+fn door_ms_of(vitals_id: &str, seconds: Option<f64>) -> u64 {
+    let ends = ENDED_DOORS.contains(&vitals_id);
+    let seconds = seconds.filter(|seconds| ends || *seconds <= LONGEST_DOOR_S);
+    // whole seconds or parts of one: a u64 holds it
+    seconds.map_or(0, |seconds| (seconds * DOOR_MS_PER_S) as u64)
 }
 
 impl MobType {
@@ -163,9 +288,14 @@ impl MobType {
         category_damage_mod: PLAIN_MOD,
         creature_type: None,
         guard: None,
+        card_vitals: CardVitals {
+            health_tick_rate: 0.0,
+            stamina: None,
+        },
         scale: PLAIN_SCALE,
         difficulty_tier: None,
         taken_by_type: Vec::new(),
+        door_ms: 0,
     };
 
     /// The share of a hit of damage type `tag` (`DamageTypeData` `IntID`) the type takes: one
@@ -242,19 +372,6 @@ pub struct MobGuard {
     pub stamina_max: f32,
     /// `StaminaInitial` times the same mod (the same cards started at 40 segments).
     pub stamina_initial: f32,
-    /// `StaminaBaseMax` without the category mod: the `StaminaMax` of the mob's first vitals
-    /// state (Observed, all 1,194 distinct ledgers, 2026-11-13: the cards of
-    /// `Evil_Knight_Heavy_Named_DG_GreatCleave_00`, 250 x `Dungeon+` 6, send 250 of 250 while
-    /// their child 44 shows a guard of 1,500; `FL_DG_FirstLight_01_Chameleon`, 500 x `Dungeon-` 2,
-    /// sends 500 with 200 segments of 5; `Trial_Quest_Seraphim_Boss_Mute_Seraph`, 1,500 x
-    /// `SoloBoss` 1, sends 1,500).
-    pub row_stamina_max: f32,
-    /// `StaminaInitial` without the category mod: the `StaminaAmount` of the same first state.
-    pub row_stamina_initial: f32,
-    /// `StaminaBaseTickRate`: the first vitals state of the mob carries it as `StaminaTickRate`
-    /// (Observed: a binary16 of it; retail `0x4000` (2) on the damned pistoleer's card, vitals id
-    /// `0501e946`, beside `StaminaAmount` and `StaminaMax` 50; the player's 40 is `0x5100`).
-    pub tick_rate: f32,
     /// Stamina back per second with no status effect: `StaminaBaseTickRate` per
     /// `StaminaTickDelay` seconds, a delay of 0 counting as 1 (Observed: the mob's ALC child 44,
     /// its stamina in segments of 5, rose one segment every 2.5 s with no hit between in the
@@ -387,9 +504,6 @@ impl MobGuard {
         (stamina_max > MIN_GUARD_STAMINA).then(|| Self {
             stamina_max,
             stamina_initial,
-            row_stamina_max: stamina_max,
-            row_stamina_initial: stamina_initial,
-            tick_rate: tick_rate as f32,
             regen_per_s: tick_rate as f32 / delay,
             // `BlockDamageMitigation` is 0 or 1 in every row.
             mitigation: (mitigation as f32).clamp(0.0, 1.0),
@@ -540,6 +654,13 @@ pub struct WeaponRow {
     /// `BaseStaggerDamage`: the grit its hits take from a target whose grit is on, before the
     /// attack's `StaggerDmgModifier` ([`AttackRow::stagger`]); 0 for an empty cell.
     pub stagger_damage: f64,
+    /// the `DamageModifier` of the ammo it shoots with none in its slot (`DefaultArrow`,
+    /// `DefaultShot`), on each of its normal shots; 1 for a weapon that shoots no ammo item.
+    /// Observed (retail captures of build 25810808; no player there holds an ammo item): the
+    /// bow's row `BowAttack1` of 1.0 hits for 1.2, and a musket's crit adds 0.3 x 1.2. A
+    /// blunderbuss pellet of 0.19 hits for 0.205 and 0.239: 0.19 x 1.2, by 0.90 (the share the
+    /// same player's greatsword hits have there) and by 1.05 (that share and the crit's 0.15)
+    pub shot_damage: f64,
 }
 
 /// How a weapon with `CanBlockRanged` blocks a projectile (build 25810808: shields 0 and 1,
@@ -552,6 +673,22 @@ pub struct RangedBlock {
     /// `RangedBlockStaminaDamageScaling`: the share of the block's stamina the hit takes
     /// (Inferred: 1 without the cell).
     pub stamina_scale: f64,
+}
+
+/// the ammo item of an `AmmoType` that needs no item in the slot: this, then the type
+const DEFAULT_AMMO: &str = "Default";
+
+/// the factor of the default ammo of `ammo_type` among `ammo_damage` (each ammo item's
+/// `DamageModifier`)
+fn default_ammo_damage(ammo_damage: &[(String, f64)], ammo_type: Option<&str>) -> f64 {
+    ammo_type
+        .map(|kind| format!("{DEFAULT_AMMO}{kind}"))
+        .and_then(|ammo| {
+            ammo_damage
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(&ammo))
+        })
+        .map_or(PLAIN_MOD, |(_, factor)| *factor)
 }
 
 /// The health share of a ranged block without `RangedBlockHealthDamageScaling`.
@@ -572,6 +709,9 @@ pub struct HealingConsumable {
     pub health_share: f64,
     /// Its `MannequinTag`: the item use it plays (`Potion`); empty for none.
     pub use_tag: String,
+    /// The CRC-32 of the lowercase id of its healing status effect: the visual script its use
+    /// plays (608; retail `PotionHealT5` for a `PotionHealthT5`, 5,234 times).
+    pub script: u32,
 }
 
 /// One row of `ConsumableItemDefinitions` that has a cooldown.
@@ -589,14 +729,128 @@ pub struct ConsumableRow {
     pub use_tag: String,
 }
 
-/// The extra damage of an attack's affix (`AffixStatData`): its share of the hit and the
-/// `DamageTypeData` `IntID` of its type.
+/// The extra damage of an affix (`AffixStatData`) of an attack or of an effect its attacker
+/// holds: its share of the hit and its type.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AffixDamage {
     /// `DamagePercentage`, 0 to 1.
     pub share: f64,
-    /// The `IntID` of its `DamageType`.
+    /// The `IntID` of its `DamageType` in `DamageTypeData`.
     pub damage_type: u8,
+    /// The category of its `DamageType`.
+    pub category: DamageCategory,
+    /// `IsAdditiveDamage`: it comes on top of the hit, else it takes its share from it.
+    pub additive: bool,
+}
+
+/// The affix rows with damage (`AffixStatData`) by lower-case `StatusID`: a damage row names one
+/// in another case (`AI_LIghtningDMG_75`), and retail applies it.
+fn affix_damages(
+    tables: &Tables,
+    damage_types: &HashMap<&str, u8>,
+    categories: &HashMap<&str, DamageCategory>,
+) -> HashMap<String, AffixDamage> {
+    tables
+        .affix_stat_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let damage_type = row.damage_type.as_deref()?;
+            Some((
+                row.status_id.to_lowercase(),
+                AffixDamage {
+                    share: row.damage_percentage?,
+                    damage_type: *damage_types.get(damage_type)?,
+                    category: categories.get(damage_type).copied().unwrap_or_default(),
+                    additive: row.is_additive_damage == Some(true),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// what a perk takes off the hits on its wearer (`ABS*` of its affix: the ward gems)
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerkWard {
+    /// `PerkID`
+    pub perk: String,
+    /// `ScalingPerGearScore`
+    pub scale: GearScoreScale,
+    /// (damage type `IntID`, share taken off)
+    pub absorbed: Vec<(u8, f64)>,
+    /// `OnlyInOpenWorld`: it gives nothing in an instance
+    pub only_in_open_world: bool,
+}
+
+/// the perks of `tables` whose affix has `ABS*` cells
+fn perk_wards(tables: &Tables, damage_types: &HashMap<&str, u8>) -> Vec<PerkWard> {
+    let absorbed: HashMap<String, Vec<(u8, f64)>> = tables
+        .affix_stat_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .map(|row| {
+            (
+                row.status_id.to_lowercase(),
+                absorbed_by_type(row, damage_types),
+            )
+        })
+        .filter(|(_, absorbed)| !absorbed.is_empty())
+        .collect();
+    tables
+        .perk_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            // A cell may name two (`PhysicalWard4,Affix_Runeglass_LightningDamage`).
+            let own: Vec<(u8, f64)> = row
+                .affix
+                .as_deref()?
+                .split(AFFIX_SEPARATOR)
+                .filter_map(|affix| absorbed.get(&affix.trim().to_lowercase()))
+                .flatten()
+                .copied()
+                .collect();
+            if own.is_empty() {
+                return None;
+            }
+            Some(PerkWard {
+                perk: row.perk_id.clone(),
+                scale: GearScoreScale::of_cell(row.scaling_per_gear_score.as_deref()),
+                absorbed: own,
+                only_in_open_world: row.only_in_open_world.unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// the (damage type `IntID`, `ABS*`) of the filled cells of `row`
+fn absorbed_by_type(row: &AffixStatData, damage_types: &HashMap<&str, u8>) -> Vec<(u8, f64)> {
+    let cells = [
+        row.abs_acid,
+        row.abs_arcane,
+        row.abs_corruption,
+        row.abs_fire,
+        row.abs_ice,
+        row.abs_lightning,
+        row.abs_nature,
+        row.abs_siege,
+        row.abs_slash,
+        row.abs_standard,
+        row.abs_strike,
+        row.abs_thrust,
+    ];
+    DAMAGE_TYPE_COLUMNS
+        .iter()
+        .zip(cells)
+        .filter_map(|(name, cell)| Some((*damage_types.get(name)?, cell.filter(|it| *it != 0.0)?)))
+        .collect()
+}
+
+/// The first affix with damage that the list cell `cell` names.
+fn affix_of(affixes: &HashMap<String, AffixDamage>, cell: Option<&str>) -> Option<AffixDamage> {
+    cell?
+        .split(AFFIX_SEPARATOR)
+        .find_map(|affix| affixes.get(&affix.trim().to_lowercase()).copied())
 }
 
 /// The `Category` of a `DamageTypeData` row: which armor takes a hit of the type off.
@@ -612,8 +866,18 @@ pub enum DamageCategory {
 }
 
 impl DamageCategory {
+    /// The category of each damage type of `tables`, by its `TypeID`.
+    pub(crate) fn by_type(tables: &Tables) -> HashMap<&str, Self> {
+        tables
+            .damage_type_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| (row.type_id.as_str(), Self::of(&row.category)))
+            .collect()
+    }
+
     /// The category of a `Category` cell.
-    fn of(cell: &str) -> Self {
+    pub(crate) fn of(cell: &str) -> Self {
         match cell {
             "True" => Self::True,
             "Elemental" => Self::Elemental,
@@ -629,6 +893,9 @@ pub struct AttackRow {
     pub damage_id: String,
     /// Damage coefficient.
     pub coefficient: f64,
+    /// `AddDmg`, the points it adds to a hit; 0 for an empty cell. only a mob's hit on itself takes
+    /// them: retail Isabella lost her last 1,557,129 health to one `Kill_Self`
+    pub added_damage: f64,
     /// Whether it can crit (an empty cell allows it).
     pub can_crit: bool,
     /// Threat it adds besides its damage.
@@ -642,6 +909,8 @@ pub struct AttackRow {
     pub block_stamina_mod: f64,
     /// Whether a block stops it: not `Unblockable` and not `CanBeBlocked` false.
     pub blockable: bool,
+    /// `IsRanged`: a block takes it with the blocking weapon's [`RangedBlock`].
+    pub ranged: bool,
     /// The `Category` of its damage type (physical when the row names none).
     pub category: DamageCategory,
     /// The extra damage of its first affix with one (`Affixes`, `AffixStatData`).
@@ -674,6 +943,8 @@ pub struct AttackRow {
     /// table; the same attacker sequence (own ALC child 15) gave the same length in every
     /// ledger.
     pub creature_hit_stun: u32,
+    /// What its hit does to a creature.
+    pub creature: CreatureHit,
     /// `StaggerDmgModifier`: multiplies the attacker weapon's `BaseStaggerDamage` when it hits a
     /// target whose grit is on; 0 without a number (Observed cells: `0` to `40`, one bad
     /// `0.0.5`).
@@ -683,51 +954,260 @@ pub struct AttackRow {
     /// 0.25, 0.5 and 1); 0 for an empty cell. A creature's hit takes the base column, as the
     /// power level.
     pub stun_breakout: f64,
-    /// How far its hit pulls its target toward the attacker ([`PullRow`]).
-    pub pull: PullRow,
+    /// `ForceAttackToHit`: its hit is forced.
+    pub forced: bool,
+    /// `IgnoreInvulnerable` (727 rows): its hit lands on a target that takes no hits. retail: 14
+    /// of 58,638 direct hits came in a dodge, each of a creature with such rows
+    pub ignores_shields: bool,
+    /// How its hit moves its target ([`ImpactRow`]).
+    pub impact: ImpactRow,
+    /// `ThreatMultiplier`: multiplies the threat of its hit; 1 for an empty cell.
+    pub threat_multiplier: f64,
+    /// How its hit taunts a mob, for a taunt (`IsTaunt`: 76 rows).
+    pub taunt: Option<TauntRow>,
 }
 
-/// How far a hit of a `DamageData` row pulls its target toward the attacker, in metres, by the
-/// hit's outcome: the minus of a negative `ImpactDistanceY`, `BlockImpactDistanceY` and
-/// `CritImpactDistanceY` cell, else 0.
+/// How a hit of a taunt row of `DamageData` taunts a mob, for a player whose taunts are active
+/// (`EnableTaunt`; the tip: "Socket a Carnelian Gem into a weapon to unlock Taunts on some
+/// abilities").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TauntRow {
+    /// How long the mob is taunted (`TauntDuration`).
+    pub duration_ms: u64,
+    /// The threat the attacker has at least after it (`TauntMinimumThreatValue`).
+    pub least_threat: u64,
+    /// The share by which that threat is above the highest of the others
+    /// (`TauntThreatBoostPercentage`; Inferred from the name).
+    pub boost: f64,
+}
+
+impl TauntRow {
+    fn of(row: &DamageData) -> Option<Self> {
+        (row.is_taunt == Some(true)).then(|| Self {
+            // A few seconds.
+            duration_ms: (row.taunt_duration.unwrap_or_default().max(0.0) * MS_PER_SECOND).round()
+                as u64,
+            least_threat: row
+                .taunt_minimum_threat_value
+                .and_then(|threat| u64::try_from(threat).ok())
+                .unwrap_or_default(),
+            boost: row.taunt_threat_boost_percentage.unwrap_or_default(),
+        })
+    }
+}
+
+/// How a damage row's attack counts for a creature's reaction (`AttackType`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HitKind {
+    /// `Light`.
+    Light,
+    /// `Heavy`.
+    Heavy,
+    /// `Ability`.
+    Ability,
+    /// Every other cell (`Magic`, `Heartgem`) and an empty one.
+    #[default]
+    Other,
+}
+
+impl HitKind {
+    /// The kind of the `AttackType` cell `cell`.
+    fn of(cell: Option<&str>) -> Self {
+        match cell {
+            Some("Light") => Self::Light,
+            Some("Heavy") => Self::Heavy,
+            Some("Ability") => Self::Ability,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// What a damage row does to a creature: each cell is the `_AI` one, else the base one (the pair
+/// rule of [`AttackRow::power_level`]).
 ///
-/// Observed (the damage tables of build 25810808): the cells are metres toward the attacker.
-/// The great axe's Reap pull rows hold -2, -4 and -6 (`GreatAxe_JudgementsReach_Pull`,
-/// `_upgrade`, `_upgrade2`) for pull capsules of its fragment 2.7 to 3.0 m, 4.2 to 4.5 m and 5.8
-/// to 6.1 m ahead: each pull ends about a metre or less in front of the attacker. The brute's
-/// `Attack_Pull_1` to `Attack_Pull_8` step -1, -3 ... -17, one row for each 2 m of distance,
-/// and their block cells are 0: a blocked hit of them does not pull. A positive cell (a push) is
-/// not read: its unit is Unknown (Wind Chill's 15 on a hit each 0.2 s cannot be metres).
+/// Observed (retail, a reeling mob's way along the hit in 0.8 s, median, single hits of one known
+/// row): cell 1.5 1.17 m (2,830 hits), 1.25 1.12 m (44), 1.0 0.82 m (108), 0.5 0.41 m (99), 0
+/// 0.00 m (92); 5,656 hits without a reaction 0.00 m.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct PullRow {
-    /// From `ImpactDistanceY`.
-    pub hit_m: f64,
-    /// From `BlockImpactDistanceY`: the hit was blocked.
-    pub blocked_m: f64,
-    /// From `CritImpactDistanceY`: the hit was a crit.
-    pub crit_m: f64,
+pub struct CreatureHit {
+    /// Its kind.
+    pub kind: HitKind,
+    /// `PowerLevel_AI` and `BlockPowerLevel_AI` ([`Self::power_level`]).
+    power_level: u32,
+    blocked_power_level: u32,
+    /// `NoReaction`: it starts no full-body reaction.
+    pub no_reaction: bool,
+    /// `StunBreakoutIncrement_AI`: what a reaction to it adds to the creature's
+    /// `Chained_Reaction_Count`. Observed (retail, chains of one weapon on solo creatures, whose
+    /// limiter starts at 3): a hatchet's light attacks (0.75) reeled a fourth time in 74 of 74
+    /// chains and a fifth in 3 of 42, a great sword's heavy ones (1.0) a fourth in 6 of 72, a
+    /// great axe's (1.5) a third in 0 of 6.
+    pub breakout: f64,
+    /// `ImpactDistanceY_AI`, `BlockImpactDistanceY_AI` and `CritImpactDistanceY_AI`: the push
+    /// along the hit's way, m.
+    push_m: f64,
+    blocked_push_m: f64,
+    crit_push_m: f64,
+    /// `ImpactDecayRate`, `BlockImpactDecayRate` and `CritImpactDecayRate` (every `_AI` decay
+    /// cell of build 25810808 is empty).
+    decay: f64,
+    blocked_decay: f64,
+    crit_decay: f64,
 }
 
-impl PullRow {
-    /// The pull of the cells `hit`, `blocked` and `crit` (`ImpactDistanceY`,
-    /// `BlockImpactDistanceY`, `CritImpactDistanceY`).
-    fn of_cells(hit: Option<f64>, blocked: Option<f64>, crit: Option<f64>) -> Self {
-        let pull = |cell: Option<f64>| cell.map_or(0.0, |metres| (-metres).max(0.0));
+impl CreatureHit {
+    /// The cells of `row`.
+    pub fn of_row(row: &DamageData) -> Self {
+        let either = |ai: Option<f64>, base: Option<f64>| ai.or(base).unwrap_or_default();
+        let level = |ai: Option<i64>, base: Option<i64>| {
+            ai.or(base)
+                .and_then(|level| u32::try_from(level).ok())
+                .unwrap_or_default()
+        };
         Self {
-            hit_m: pull(hit),
-            blocked_m: pull(blocked),
-            crit_m: pull(crit),
+            kind: HitKind::of(row.attack_type.as_deref()),
+            power_level: level(row.power_level_ai, row.power_level),
+            blocked_power_level: level(row.block_power_level_ai, row.block_power_level),
+            no_reaction: row.no_reaction == Some(true),
+            breakout: row
+                .stun_breakout_increment_ai
+                .or(row.stun_breakout_increment)
+                .unwrap_or(EMPTY_BREAKOUT),
+            push_m: either(row.impact_distance_y_ai, row.impact_distance_y),
+            blocked_push_m: either(row.block_impact_distance_y_ai, row.block_impact_distance_y),
+            crit_push_m: either(row.crit_impact_distance_y_ai, row.crit_impact_distance_y),
+            decay: row.impact_decay_rate.unwrap_or_default(),
+            blocked_decay: row.block_impact_decay_rate.unwrap_or_default(),
+            crit_decay: row.crit_impact_decay_rate.unwrap_or_default(),
         }
     }
 
-    /// The pull of a hit that was `blocked` or a `crit`.
-    pub fn of_hit(&self, blocked: bool, crit: bool) -> f64 {
+    /// The power level of a hit that was `blocked` or not (Observed: 11 of 11 blocked shield bashes
+    /// and rushes, level 3 and blocked 2, played the creature's `r_B2`).
+    pub const fn power_level(&self, blocked: bool) -> u32 {
         if blocked {
-            self.blocked_m
-        } else if crit {
-            self.crit_m
+            self.blocked_power_level
         } else {
-            self.hit_m
+            self.power_level
+        }
+    }
+
+    /// The push, m, and its decay of a hit that was `blocked` or a `crit`
+    /// ([`ImpactRow::of_hit`]).
+    pub const fn push(&self, blocked: bool, crit: bool) -> (f64, f64) {
+        if crit {
+            (self.crit_push_m, self.crit_decay)
+        } else if blocked {
+            (self.blocked_push_m, self.blocked_decay)
+        } else {
+            (self.push_m, self.decay)
+        }
+    }
+}
+
+/// How a hit of a `DamageData` row moves and stuns the player it hits, by the hit's outcome, and
+/// how far it pulls a mob.
+///
+/// Observed (the damage tables of build 25810808): the cells are metres, and a negative
+/// `ImpactDistanceY` is toward the attacker. The great axe's Reap pull rows hold -2, -4 and -6
+/// (`GreatAxe_JudgementsReach_Pull`, `_upgrade`, `_upgrade2`) for pull capsules of its fragment
+/// 2.7 to 3.0 m, 4.2 to 4.5 m and 5.8 to 6.1 m ahead: each pull ends about a metre or less in
+/// front of the attacker. The brute's `Attack_Pull_1` to `Attack_Pull_8` step -1, -3 ... -17, one
+/// row for each 2 m of distance, and their block cells are 0: a blocked hit of them does not
+/// pull. Observed (`FUN_1448a1e70`, `ReactionMotion::OnUpdate`): the client moves a player by the
+/// push over its reaction, the more of it the longer the reaction plays.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ImpactRow {
+    /// Its place in its table: how the client names the row (`damageTableRow`).
+    pub index: u16,
+    /// A plain hit's.
+    pub hit: Impact,
+    /// A blocked hit's.
+    pub blocked: Impact,
+    /// A crit's.
+    pub crit: Impact,
+    /// `NoReaction`: a player plays no reaction to it.
+    pub no_reaction: bool,
+}
+
+/// How a hit moves and stuns its target.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Impact {
+    /// The push, metres: to the right of the hit's way, along it and up (`ImpactDistanceX`, `Y`
+    /// and `Z`); 0 for an empty cell.
+    pub push_m: [f64; 3],
+    /// How the push fades (`ImpactDecayRate`); 0 for an empty cell, as the client reads it
+    /// (`FUN_14677e190`).
+    pub decay: f64,
+    /// `HitStun`, frames of 1/30 s; 0 for an empty cell.
+    pub stun: u32,
+}
+
+impl Impact {
+    /// How far it pulls its target toward the attacker, metres; 0 for a push.
+    pub fn pull_m(&self) -> f64 {
+        let [_, along_m, _] = self.push_m;
+        (-along_m).max(0.0)
+    }
+
+    /// The impact of a row's cells of one outcome.
+    fn of_cells(push_m: [Option<f64>; 3], decay: Option<f64>, stun: Option<i64>) -> Self {
+        Self {
+            push_m: push_m.map(Option::unwrap_or_default),
+            decay: decay.unwrap_or_default(),
+            stun: stun
+                .and_then(|frames| u32::try_from(frames).ok())
+                .unwrap_or(0),
+        }
+    }
+}
+
+impl ImpactRow {
+    /// The impacts of row `row`, the `index`th of its table.
+    fn of_row(index: usize, row: &DamageData) -> Self {
+        Self {
+            // The client's own row number has 16 bits.
+            index: u16::try_from(index).unwrap_or(u16::MAX),
+            hit: Impact::of_cells(
+                [
+                    row.impact_distance_x,
+                    row.impact_distance_y,
+                    row.impact_distance_z,
+                ],
+                row.impact_decay_rate,
+                row.hit_stun,
+            ),
+            blocked: Impact::of_cells(
+                [
+                    row.block_impact_distance_x,
+                    row.block_impact_distance_y,
+                    row.block_impact_distance_z,
+                ],
+                row.block_impact_decay_rate,
+                row.block_hit_stun,
+            ),
+            crit: Impact::of_cells(
+                [
+                    row.crit_impact_distance_x,
+                    row.crit_impact_distance_y,
+                    row.crit_impact_distance_z,
+                ],
+                row.crit_impact_decay_rate,
+                row.crit_hit_stun,
+            ),
+            no_reaction: row.no_reaction == Some(true),
+        }
+    }
+
+    /// The impact of a hit that was `blocked` or a `crit`: the client takes a crit's cells over
+    /// a blocked hit's (`FUN_14683ebe0`).
+    pub fn of_hit(&self, blocked: bool, crit: bool) -> Impact {
+        if crit {
+            self.crit
+        } else if blocked {
+            self.blocked
+        } else {
+            self.hit
         }
     }
 }
@@ -751,7 +1231,8 @@ fn creature_hit_stun(ai_cell: Option<i64>, base_cell: Option<i64>) -> u32 {
 /// above turn level 0 into level 1 with a stun of 20).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PowerLevelShift {
-    /// `LevelDisparity`: the attacker's level minus the target's.
+    /// `LevelDisparity`: the attacker's level minus the target's
+    /// ([`crate::progression::Progression::level_gap`]).
     pub disparity: i64,
     /// `RequiredPowerLevel`.
     pub required: u32,
@@ -789,7 +1270,13 @@ impl AttackRow {
     /// weapon is `weapon` (retail: 14.6 and 25.55 from the legionnaire's and Thorpe's stabs on a
     /// warhammer of stability 27, `100 x 0.2 x 0.73` and `125 x 0.28 x 0.73`).
     pub fn block_stamina(&self, weapon: &WeaponRow, block_stability: f64) -> f64 {
-        weapon.block_stamina_damage * self.block_stamina_mod * (1.0 - block_stability / PERCENT)
+        self.block_price(weapon.block_stamina_damage, block_stability)
+    }
+
+    /// The stamina it takes from a blocker of `block_stability` (percent) when what hits takes
+    /// `base` from an unarmored one: a weapon's or a beam's.
+    pub fn block_price(&self, base: f64, block_stability: f64) -> f64 {
+        base * self.block_stamina_mod * (1.0 - block_stability / PERCENT)
     }
 
     /// The grit its hit takes from a target whose grit is on, by an attacker with `weapon`
@@ -797,6 +1284,14 @@ impl AttackRow {
     /// client's `totalStaggerDamage` debug field, `FUN_146701570`, sums such hits).
     pub fn stagger(&self, weapon: &WeaponRow) -> f64 {
         weapon.stagger_damage * self.stagger_mod
+    }
+
+    /// whether the effects its attacker holds add their parts to its hit
+    /// (every row but [`PLAIN_OBJECT_ROWS`])
+    pub fn takes_held_affixes(&self) -> bool {
+        !PLAIN_OBJECT_ROWS
+            .iter()
+            .any(|row| row.eq_ignore_ascii_case(&self.damage_id))
     }
 }
 
@@ -807,11 +1302,138 @@ impl AttackRow {
 pub struct MobSpell {
     /// Its row, without a projectile flight (the ranged attack database is not in the tables).
     pub row: SpellRow,
-    /// It has a `RangedAttackProfile`: it flies from the creature to where it opens.
-    pub flies: bool,
+    /// it has a `RangedAttackProfile`: it opens on its target at once, however far, when the mob does
+    /// not throw it ([`SpellRow::thrown`]). Observed (retail, 3,900 casts of 63 spells): the card came
+    /// as long after the start of the action near the caster as 58 m away (a median 0.0 ms more for
+    /// each metre, where the `ProjectileSpeed` of 40 to 125 m/s of their clips would give 8 to 25)
+    pub ranged: bool,
     /// `DamageTable`: the unique id of the damage table its row is in, when it names one
     /// ([`CombatData::mob_spell_table`]).
     pub table: Option<String>,
+    /// `ChannelTime`, seconds: a cast of this long pays its mana over it.
+    pub channel_s: Option<f32>,
+    /// where it stands and what it goes with
+    pub place: SpellPlace,
+}
+
+/// where the area of a mob's spell stands and what it goes with
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SpellPlace {
+    /// it opens on its caster, whatever the cast aims at. Observed (retail, 24,495 casts of 585
+    /// spells): an area with no `RangedAttackProfile` stood a median 0.0 m from its caster and the
+    /// offset, 6,780 casts on foes; one with a profile stood on its target, past its `CastDistance`
+    /// too (`AI_Evil_Knight_Fire_Champion_Eruption`: 1 m, at up to 25 m)
+    pub on_caster: bool,
+    /// how far from there it opens, m: to the right of the caster's look, along it, up. Observed
+    /// (retail): `AI_Evil_Knight_Fire_Champion_Execution` stood 3.3 m from its caster (`Y` 3.25);
+    /// the mines of `Acolyte_Summon_Mine_R` 0.9 m from their target and the offset turned by the
+    /// caster's look, 5.8 m by the target's
+    pub offset_m: [f32; 3],
+    /// `UseDirectTargetAsAttachOwner`: an attached one hangs on its target
+    pub on_target: bool,
+    /// `EndOnCasterDeath`. Observed (retail): 200 of 201 areas with it went within 0.3 s of the
+    /// death of their caster, 36 of 742 without it
+    pub ends_with_caster: bool,
+    /// it is for the one friend it aims at, not for its caster nor for others near
+    /// ([`ONE_FRIEND_SPELLS`])
+    pub one_friend: bool,
+    /// it goes from target to target
+    pub chain: Option<SpellChain>,
+    /// `UseStatusEffectDuration` with a `Duration` of -1: it stands as long as the effect that casts
+    /// it. Observed (retail): 237 `Dungeon_BrimstoneSands00_SunTurretAlert` stood 0.05 to 1 s, 30
+    /// `AI_Broodmother_MushroomInfection_Spread` 3 to 28 s
+    pub lasts_as_effect: bool,
+}
+
+/// how a spell goes from target to target (`CastingTypes` `Chain`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpellChain {
+    /// `MaxChainNum`: how many targets it takes at most
+    pub most: usize,
+    /// `ChainDelayDuration`, ms: from one target to the next
+    pub step_ms: u64,
+    /// `IgnoreSelf`: it does not take its caster
+    pub spares_caster: bool,
+    /// it takes the target of its move and no other: a chain of one for [`ALL_TARGETS`].
+    /// Observed (retail, `Legion_Signifer_HeroOfLegion`, 8 of 8 with a known holder): a mob got
+    /// it, once 6.2 m away with a player at 1.0 m. Its move stands under `FindAllyForHol`
+    pub at_target: bool,
+}
+
+impl SpellChain {
+    fn of(row: &SpellData) -> Option<Self> {
+        (row.casting_types.as_deref() == Some(CHAIN_CASTING)).then(|| {
+            let step_ms = row.chain_delay_duration.unwrap_or_default().max(0.0) * MS_PER_SECOND;
+            let most = row
+                .max_chain_num
+                .and_then(|most| usize::try_from(most).ok())
+                .unwrap_or_default();
+            Self {
+                most,
+                // some seconds
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                step_ms: step_ms.round() as u64,
+                spares_caster: row.ignore_self == Some(true),
+                at_target: most == 1 && row.target_types.as_deref() == Some(ALL_TARGETS),
+            }
+        })
+    }
+}
+
+/// the `TargetTypes` of a spell for friends and enemies
+const ALL_TARGETS: &str = "All";
+/// the `CastingTypes` of an area that opens where it is cast
+const AREA_CASTS: [&str; 5] = ["AoE", "Aoe", "Burnout", "Meteor", PROJECTILE_CAST];
+/// the `Duration` of a spell without an end of its own
+const ENDLESS_MS: i64 = -1;
+/// the `CastingTypes` of a projectile
+const PROJECTILE_CAST: &str = "Projectile";
+/// the `CastingTypes` of a beam
+const BEAM_CAST: &str = "BeamAttack";
+/// the spells of a vampire on its meatbag (`Friend`, `IgnoreSelf`; `Direct`, or a `Chain` of one).
+/// Observed (retail): each of 37 calls (radius 5 m) called one meatbag, but one
+/// `Undead_Brute_Consume` killed two friends in the same frame: that is an area. The seeds of
+/// `elephant_h` (radius 1 m) had one creature in reach each time, so one or all is Unknown: areas
+const ONE_FRIEND_SPELLS: [&str; 4] = [
+    "AI_Upyr_Call_Meatbag",
+    "AI_Upyr_Consume_Meatbag",
+    "AI_Upyr_Consume_Meatbag_Beam",
+    "AI_Upyr_Consume_Meatbag_Pushback",
+];
+
+impl SpellPlace {
+    fn of(row: &SpellData) -> Self {
+        let casts = |kind: &str| row.casting_types.as_deref() == Some(kind);
+        let on_caster = row.ranged_attack_profile.is_none() && AREA_CASTS.into_iter().any(casts);
+        let from_caster = [
+            row.char_rel_pos_offset_x,
+            row.char_rel_pos_offset_y,
+            row.char_rel_pos_offset_z,
+        ];
+        // a projectile that its own slice moves starts at its launch place, and so does a beam.
+        // Observed (retail, 962): 16 of 16 beams 5.0 m over the scarab's sun (`ProjPosOffsetZ` 5)
+        let launched = casts(BEAM_CAST) || (on_caster && casts(PROJECTILE_CAST));
+        let of_launch = [
+            row.proj_pos_offset_x,
+            row.proj_pos_offset_y,
+            row.proj_pos_offset_z,
+        ]
+        .map(|offset| offset.filter(|_| launched));
+        // offsets of metres
+        let offset_m = std::array::from_fn(|axis| {
+            (from_caster[axis].unwrap_or_default() + of_launch[axis].unwrap_or_default()) as f32
+        });
+        Self {
+            on_caster,
+            offset_m,
+            on_target: row.use_direct_target_as_attach_owner == Some(true),
+            ends_with_caster: row.end_on_caster_death == Some(true),
+            one_friend: ONE_FRIEND_SPELLS.contains(&row.spell_id.as_str()),
+            chain: SpellChain::of(row),
+            lasts_as_effect: row.use_status_effect_duration == Some(true)
+                && row.duration == Some(ENDLESS_MS),
+        }
+    }
 }
 
 /// The row ids a creature's strike row `damage_id` is read as in its own damage table, in order:
@@ -839,6 +1461,10 @@ pub struct CombatSource {
     pub plain_types: Vec<String>,
     /// `VitalsLevelVariantData`: (id, base id).
     pub variants: Vec<(String, String)>,
+    /// `VitalsLevelVariantData`: (id, `Level`).
+    pub own_levels: Vec<(String, u32)>,
+    /// the `VitalsBaseData` rows that come out below their max health: (id, `HealthInitial`)
+    pub start_shares: Vec<(String, f64)>,
     /// `VitalsLevelData` by level.
     pub levels: Vec<(u32, LevelRow)>,
     /// `WeaponItemDefinitions` by id.
@@ -848,8 +1474,26 @@ pub struct CombatSource {
     /// `WeaponItemDefinitions`: (id, `OffHandMannequinTag`) of the weapons that give the
     /// Mannequin tags in the off hand.
     pub off_hand_tags: Vec<(String, String)>,
+    /// `WeaponItemDefinitions`: (id, `MannequinTag`) of the weapons that have tags.
+    pub weapon_tags: Vec<(String, String)>,
+    /// `WeaponItemDefinitions`: (id, `GatheringTypes`) of the tools.
+    pub gathering_types: Vec<(String, String)>,
+    /// `WeaponItemDefinitions`: (id, `AmmoType`) of the weapons that shoot.
+    pub ammo_types: Vec<(String, String)>,
+    /// `AmmoItemDefinitions`: (id, `DamageModifier`) of every ammo item.
+    pub ammo_damage: Vec<(String, f64)>,
+    /// `StatusEffectData`: (`StatusID`, its `OnHitAffixes` damage) of the effects that add some
+    /// to the hits of their holder.
+    pub effect_affixes: Vec<(String, AffixDamage)>,
+    /// `PerkData`: the perks that take a share off the hits on their wearer
+    pub perk_wards: Vec<PerkWard>,
+    /// `WeaponItemDefinitions`: (id, combo points) of the weapons that have some.
+    pub combo_rules: Vec<(String, ComboRule)>,
     /// `MasterItemDefinitions`: (item id, `ItemStatsRef`) of the items that have stats.
     pub item_stats: Vec<(String, String)>,
+    /// the weapons of [`AI_ITEMS`] that throw themselves ([`THROWN_AMMO`]), each with its row there
+    /// from 1
+    pub thrown_weapons: Vec<(String, u32)>,
     /// `WeaponItemDefinitions`: (id, `EquipAbility`) of the rows that grant an ability while
     /// worn (a heart rune's `Ability_Rune_Detonate`).
     pub equip_abilities: Vec<(String, String)>,
@@ -863,8 +1507,8 @@ pub struct CombatSource {
     pub heals: Vec<(String, f64, f64)>,
     /// `DamageData` rows.
     pub attacks: Vec<AttackRow>,
-    /// `AITargetingData`: out-of-combat vision offset by creature type.
-    pub vision_offsets: Vec<(String, f32)>,
+    /// `AITargetingData`: the senses for a stealthed player by creature type.
+    pub stealth_senses: Vec<(String, StealthSenses)>,
     /// `VitalsBaseData` initial health by id (rows whose cell is a whole number).
     pub player_health: Vec<(String, u32)>,
     /// `VitalsModifierData` by category (creature type).
@@ -878,6 +1522,18 @@ pub struct CombatSource {
     pub power_level_shifts: Vec<PowerLevelShift>,
 }
 
+/// What a stealthed player takes off the senses of a mob out of a fight (`AITargetingData`,
+/// `OutOfCombatVisionDistanceOffset` and `OutOfCombatAudioRadiusOffset`: -9.5 m and -100 m for a
+/// `Solo` mob). The server's settings `ai-perception-adjust-vision-distance-for-stealth-enabled`
+/// and `ai-perception-adjust-audio-radius-for-stealth-enabled` name the use.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StealthSenses {
+    /// The change of the sight distance, m.
+    pub sight_m: f32,
+    /// The change of the hearing radii, m.
+    pub hearing_m: f32,
+}
+
 impl CombatSource {
     /// The combat content of `tables`.
     pub fn from_tables(tables: &Tables) -> Self {
@@ -888,25 +1544,13 @@ impl CombatSource {
             .flat_map(|table| &table.rows)
             .filter_map(|row| Some((row.type_id.as_str(), u8::try_from(row.int_id).ok()?)))
             .collect();
-        let categories: HashMap<&str, DamageCategory> = tables
-            .damage_type_data
+        let categories = DamageCategory::by_type(tables);
+        let affixes = affix_damages(tables, &damage_types, &categories);
+        let ammo_damage: Vec<(String, f64)> = tables
+            .ammo_item_definitions
             .iter()
             .flat_map(|table| &table.rows)
-            .map(|row| (row.type_id.as_str(), DamageCategory::of(&row.category)))
-            .collect();
-        let affixes: HashMap<&str, AffixDamage> = tables
-            .affix_stat_data
-            .iter()
-            .flat_map(|table| &table.rows)
-            .filter_map(|row| {
-                Some((
-                    row.status_id.as_str(),
-                    AffixDamage {
-                        share: row.damage_percentage?,
-                        damage_type: *damage_types.get(row.damage_type.as_deref()?)?,
-                    },
-                ))
-            })
+            .map(|row| (row.ammo_id.clone(), row.damage_modifier))
             .collect();
         Self {
             base_types: base_rows()
@@ -931,6 +1575,7 @@ impl CombatSource {
                             .map(|guard| {
                                 guard.in_vitals_categories(row.vitals_categories.as_deref())
                             }),
+                            card_vitals: CardVitals::of(row),
                             // A model size of about 1: f32 holds it.
                             scale: row
                                 .character_scale
@@ -939,6 +1584,7 @@ impl CombatSource {
                                 .difficulty_tier_override
                                 .and_then(|tier| u32::try_from(tier).ok()),
                             taken_by_type: taken_by_type(row, &damage_types),
+                            door_ms: door_ms_of(&row.vitals_id, row.deaths_door_time),
                         },
                     )
                 })
@@ -954,6 +1600,18 @@ impl CombatSource {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .map(|row| (row.vitals_id.clone(), row.base_vitals_id.clone()))
+                .collect(),
+            own_levels: tables
+                .vitals_level_variant_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| Some((row.vitals_id.clone(), u32::try_from(row.level?).ok()?)))
+                .collect(),
+            // a cell of a creature is a share of its max health, one of a player's or a siege
+            // weapon's a number
+            start_shares: base_rows()
+                .filter_map(|row| Some((row.vitals_id.clone(), row.health_initial.parse().ok()?)))
+                .filter(|(_, share): &(String, f64)| *share > 0.0 && *share < 1.0)
                 .collect(),
             levels: tables
                 .vitals_level_data
@@ -1010,6 +1668,10 @@ impl CombatSource {
                             stagger_damage: row
                                 .base_stagger_damage
                                 .map_or(0.0, |damage| damage as f64),
+                            shot_damage: default_ammo_damage(
+                                &ammo_damage,
+                                row.ammo_type.as_deref(),
+                            ),
                             ranged_block: row.can_block_ranged.unwrap_or_default().then(|| {
                                 RangedBlock {
                                     health_scale: row
@@ -1038,6 +1700,46 @@ impl CombatSource {
                     let cell = row.off_hand_mannequin_tag.as_deref()?;
                     (!stance_tags(cell).is_empty())
                         .then(|| (row.weapon_id.clone(), cell.to_owned()))
+                })
+                .collect(),
+            weapon_tags: tables
+                .weapon_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| Some((row.weapon_id.clone(), row.mannequin_tag.clone()?)))
+                .collect(),
+            gathering_types: tables
+                .weapon_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| Some((row.weapon_id.clone(), row.gathering_types.clone()?)))
+                .collect(),
+            ammo_types: tables
+                .weapon_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| Some((row.weapon_id.clone(), row.ammo_type.clone()?)))
+                .collect(),
+            ammo_damage,
+            effect_affixes: tables
+                .status_effect_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| {
+                    let affix = affix_of(&affixes, row.on_hit_affixes.as_deref())?;
+                    Some((row.status_id.clone(), affix))
+                })
+                .collect(),
+            perk_wards: perk_wards(tables, &damage_types),
+            combo_rules: tables
+                .weapon_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| {
+                    let most = u32::try_from(row.max_num_combo_points?).ok()?;
+                    let clear_s = u32::try_from(row.combo_points_clear_duration?).ok()?;
+                    let clear_ms = (f64::from(clear_s) * MS_PER_SECOND) as u64;
+                    (most > 0).then(|| (row.weapon_id.clone(), ComboRule { most, clear_ms }))
                 })
                 .collect(),
             consumables: tables
@@ -1117,13 +1819,18 @@ impl CombatSource {
                 .flat_map(|table| &table.rows)
                 .filter_map(|row| Some((row.item_id.clone(), row.item_stats_ref.clone()?)))
                 .collect(),
+            thrown_weapons: thrown_weapons(tables),
             attacks: tables
                 .damage_data
                 .iter()
-                .flat_map(|table| table.rows.iter().map(move |row| (table, row)))
-                .map(|(table, row)| AttackRow {
+                .flat_map(|table| {
+                    let rows = table.rows.iter().enumerate();
+                    rows.map(move |(index, row)| (table, index, row))
+                })
+                .map(|(table, index, row)| AttackRow {
                     damage_id: row.damage_id.clone(),
                     coefficient: row.dmg_coef.unwrap_or(PLAIN_MOD),
+                    added_damage: row.add_dmg.unwrap_or_default(),
                     can_crit: row.can_crit.unwrap_or(true),
                     threat: row
                         .add_threat
@@ -1142,15 +1849,13 @@ impl CombatSource {
                     // 145 rows are `Unblockable` (boss wipes, howls, spells) and 5 not
                     // `CanBeBlocked` (the admiral's cannon storm).
                     blockable: row.unblockable != Some(true) && row.can_be_blocked != Some(false),
+                    ranged: row.is_ranged.as_deref().map(str::trim) == Some(RANGED_CELL),
                     category: row
                         .damage_type
                         .as_deref()
                         .and_then(|name| categories.get(name).copied())
                         .unwrap_or_default(),
-                    affix: row.affixes.as_deref().and_then(|cell| {
-                        cell.split(AFFIX_SEPARATOR)
-                            .find_map(|affix| affixes.get(affix.trim()).copied())
-                    }),
+                    affix: affix_of(&affixes, row.affixes.as_deref()),
                     backstab: row.no_backstab != Some(true),
                     headshot: row.no_headshot != Some(true),
                     rune_charge: RuneChargeRow {
@@ -1168,12 +1873,13 @@ impl CombatSource {
                         .and_then(|frames| u32::try_from(frames).ok())
                         .unwrap_or(0),
                     creature_hit_stun: creature_hit_stun(row.hit_stun_ai, row.hit_stun),
+                    creature: CreatureHit::of_row(row),
                     stun_breakout: row.stun_breakout_increment.unwrap_or(0.0),
-                    pull: PullRow::of_cells(
-                        row.impact_distance_y,
-                        row.block_impact_distance_y,
-                        row.crit_impact_distance_y,
-                    ),
+                    forced: row.force_attack_to_hit.unwrap_or(false),
+                    ignores_shields: row.ignore_invulnerable == Some(true),
+                    impact: ImpactRow::of_row(index, row),
+                    threat_multiplier: row.threat_multiplier.unwrap_or(PLAIN_MOD),
+                    taunt: TauntRow::of(row),
                     stagger_mod: row
                         .stagger_dmg_modifier
                         .as_deref()
@@ -1181,16 +1887,18 @@ impl CombatSource {
                         .unwrap_or(0.0),
                 })
                 .collect(),
-            vision_offsets: tables
+            stealth_senses: tables
                 .ai_targeting_data
                 .iter()
                 .flat_map(|table| &table.rows)
-                // A vision offset is a few metres; f32 holds it exactly enough.
                 .map(|row| {
-                    (
-                        row.creature_type.clone(),
-                        row.out_of_combat_vision_distance_offset as f32,
-                    )
+                    // Offsets of a few metres; f32 holds them exactly enough.
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                    let senses = StealthSenses {
+                        sight_m: row.out_of_combat_vision_distance_offset as f32,
+                        hearing_m: row.out_of_combat_audio_radius_offset as f32,
+                    };
+                    (row.creature_type.clone(), senses)
                 })
                 .collect(),
             categories: tables
@@ -1275,6 +1983,10 @@ pub enum CombatDataError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CombatData {
     mob_types: HashMap<u32, MobType>,
+    /// the level of each vitals row that has one
+    own_levels: HashMap<u32, u32>,
+    /// the share of its max health that a mob of a vitals row comes out with, when not all
+    start_shares: HashMap<u32, f64>,
     levels: HashMap<u32, LevelRow>,
     weapon: WeaponRow,
     /// The row of the bare hands ([`UNARMED_WEAPON_ID`]); `None` when the tables lack it.
@@ -1285,8 +1997,15 @@ pub struct CombatData {
     item_armors: HashMap<String, ArmorRow>,
     /// The ranged attack profile of each weapon item that has one, by lower-case item id.
     item_ranged_profiles: HashMap<String, String>,
-    /// The `OffHandMannequinTag` tags of each weapon item that has them, by lower-case item id.
-    item_off_hand_tags: HashMap<String, Vec<String>>,
+    /// the row of each weapon that throws itself, by lower-case item id
+    thrown_weapons: HashMap<String, u32>,
+    /// The damage factor of each ammo item, by lower-case item id.
+    ammo_damage: HashMap<String, f64>,
+    /// The affix of each status effect that adds damage to its holder's hits, by the CRC-32 of
+    /// its lower-case id.
+    effect_affixes: Vec<(u32, AffixDamage)>,
+    /// the ward of each perk that has one, by lower-case perk id
+    perk_wards: HashMap<String, PerkWard>,
     /// The healing consumable of each item that is one, by lower-case item id.
     item_heals: HashMap<String, HealingConsumable>,
     /// The open-world PvP damage factor of each weapon item whose class the balance table
@@ -1299,26 +2018,34 @@ pub struct CombatData {
     table_attacks: HashMap<(String, String), AttackRow>,
     /// The heart rune charge of every attack row, by its row key (a hit names its row so).
     rune_charges: HashMap<RowKey, RuneChargeRow>,
+    /// the attack rows with [`AttackRow::ignores_shields`]
+    ignores_shields: HashSet<RowKey>,
+    /// The impact of every attack row, by its row key.
+    impacts: HashMap<RowKey, ImpactRow>,
     /// The ability each item grants while worn (its stats row's `EquipAbility`), by lower-case
     /// item id.
     item_equip_abilities: HashMap<String, String>,
     /// The spells creatures cast, by lower-case spell id.
     mob_spells: HashMap<String, MobSpell>,
+    /// The lower-case id of each spell of `mob_spells`, by its CRC-32.
+    spell_names: HashMap<u32, String>,
     /// The player's damage table (lower-case unique id).
     player_table: String,
+    /// The id of each row of the player's damage table, by the CRC-32 of its lower case.
+    player_rows: HashMap<u32, String>,
+    /// What the hits, shots and casts of the players' script are.
+    script_hits: ScriptHits,
     /// The basic attacks of each weapon stance.
     player_attacks: PlayerAttacks,
-    /// The client's input action names ([`PlayerAbilities::inputs`]).
+    /// The player's ability table.
     player_abilities: PlayerAbilities,
-    /// The player grid: the action lists the player script runner runs.
-    player_cage: Arc<PlayerCage>,
-    /// The client state of each fragment, for the player script runner.
-    fragment_states: Arc<FragmentStates>,
     /// The item classes of each weapon item (`ItemClass`, split), by lower-case item id.
     item_weapon_classes: HashMap<String, Vec<String>>,
+    /// What the players' script asks of each item.
+    player_items: PlayerItems,
     /// The slayer sequences the server starts for each weapon stance.
-    player_sequences: PlayerSequences,
-    vision_offsets: HashMap<String, f32>,
+    player_slayer: Arc<PlayerSlayer>,
+    stealth_senses: HashMap<String, StealthSenses>,
     player_base_health: u32,
     /// [`CombatSource::power_level_shifts`].
     power_level_shifts: Vec<PowerLevelShift>,
@@ -1340,6 +2067,7 @@ impl CombatData {
     ///
     /// Returns [`CombatDataError`] when a config row is missing.
     pub fn build(source: CombatSource, rows: &CombatRows) -> Result<Self, CombatDataError> {
+        let player_items = PlayerItems::of(&source);
         let player_base_health = source
             .player_health
             .iter()
@@ -1387,7 +2115,24 @@ impl CombatData {
             .iter()
             .map(|row| (RowKey::of(&row.table, &row.damage_id), row.rune_charge))
             .collect();
+        let ignores_shields = source
+            .attacks
+            .iter()
+            .filter(|row| row.ignores_shields)
+            .map(|row| RowKey::of(&row.table, &row.damage_id))
+            .collect();
+        let impacts = source
+            .attacks
+            .iter()
+            .map(|row| (RowKey::of(&row.table, &row.damage_id), row.impact))
+            .collect();
         let player_table = rows.damage_table.to_lowercase();
+        let player_rows = source
+            .attacks
+            .iter()
+            .filter(|row| row.table.eq_ignore_ascii_case(&player_table))
+            .map(|row| (lowercase_crc32(&row.damage_id), row.damage_id.clone()))
+            .collect();
         let weapons: HashMap<String, WeaponRow> = source
             .weapons
             .iter()
@@ -1458,20 +2203,20 @@ impl CombatData {
                 ))
             })
             .collect();
-        let off_hand_cells: HashMap<String, &String> = source
-            .off_hand_tags
+        let ammo_damage = source
+            .ammo_damage
             .iter()
-            .map(|(id, cell)| (id.to_lowercase(), cell))
+            .map(|(id, factor)| (id.to_lowercase(), *factor))
             .collect();
-        let item_off_hand_tags = source
-            .item_stats
+        let effect_affixes = source
+            .effect_affixes
             .iter()
-            .filter_map(|(item, stats)| {
-                Some((
-                    item.to_lowercase(),
-                    stance_tags(off_hand_cells.get(&stats.to_lowercase())?),
-                ))
-            })
+            .map(|(id, affix)| (lowercase_crc32(id), *affix))
+            .collect();
+        let perk_wards = source
+            .perk_wards
+            .into_iter()
+            .map(|ward| (ward.perk.to_lowercase(), ward))
             .collect();
         let heals: HashMap<String, (f64, f64)> = source
             .heals
@@ -1482,10 +2227,14 @@ impl CombatData {
             .consumables
             .iter()
             .filter_map(|row| {
-                let (health, health_share) = row
+                let (effect, (health, health_share)) = row
                     .status_effects
                     .split(EFFECT_SEPARATOR)
-                    .find_map(|effect| heals.get(&effect.trim().to_lowercase()))?;
+                    .find_map(|effect| {
+                    let effect = effect.trim().to_lowercase();
+                    let heal = heals.get(&effect)?;
+                    Some((effect, heal))
+                })?;
                 Some((
                     row.id.to_lowercase(),
                     HealingConsumable {
@@ -1494,6 +2243,7 @@ impl CombatData {
                         health: *health,
                         health_share: *health_share,
                         use_tag: row.use_tag.clone(),
+                        script: lowercase_crc32(&effect),
                     },
                 ))
             })
@@ -1535,66 +2285,92 @@ impl CombatData {
                 .entry(lowercase_crc32(&id))
                 .or_insert(MobType::PLAIN);
         }
+        let base_shares = source.start_shares.into_iter();
+        let mut start_shares: HashMap<u32, f64> = base_shares
+            .map(|(id, share)| (lowercase_crc32(&id), share))
+            .collect();
         for (id, base_id) in source.variants {
-            let kind = base
-                .get(&lowercase_crc32(&base_id))
-                .cloned()
-                .unwrap_or(MobType::PLAIN);
-            mob_types.entry(lowercase_crc32(&id)).or_insert(kind);
+            let (id, base_id) = (lowercase_crc32(&id), lowercase_crc32(&base_id));
+            if let Some(share) = start_shares.get(&base_id).copied() {
+                start_shares.insert(id, share);
+            }
+            match base.get(&base_id) {
+                // the base row a variant names counts before a base row of the variant's own id
+                // (retail health of Wereraven_20211 and Werewolf_20211)
+                Some(kind) if id != base_id => {
+                    mob_types.insert(id, kind.clone());
+                }
+                kind => {
+                    mob_types
+                        .entry(id)
+                        .or_insert_with(|| kind.cloned().unwrap_or(MobType::PLAIN));
+                }
+            }
         }
         Ok(Self {
             mob_types,
+            own_levels: source
+                .own_levels
+                .into_iter()
+                .map(|(id, level)| (lowercase_crc32(&id), level))
+                .collect(),
+            start_shares,
             levels: source.levels.into_iter().collect(),
             weapon,
             unarmed,
             item_weapons,
             item_armors,
             item_ranged_profiles,
-            item_off_hand_tags,
+            thrown_weapons: source
+                .thrown_weapons
+                .iter()
+                .map(|(item, row)| (item.to_lowercase(), *row))
+                .collect(),
+            ammo_damage,
+            effect_affixes,
+            perk_wards,
             item_heals,
             item_pvp_damage,
             table_attacks,
             rune_charges,
+            ignores_shields,
+            impacts,
             item_equip_abilities,
+            spell_names: source
+                .mob_spells
+                .iter()
+                .map(|spell| spell.row.id.to_lowercase())
+                .map(|id| (lowercase_crc32(&id), id))
+                .collect(),
             mob_spells: source
                 .mob_spells
                 .into_iter()
                 .map(|spell| (spell.row.id.to_lowercase(), spell))
                 .collect(),
+            player_rows,
+            script_hits: ScriptHits::default(),
             player_table,
             player_attacks: PlayerAttacks::default(),
             player_abilities: PlayerAbilities::default(),
-            player_cage: Arc::default(),
-            fragment_states: Arc::default(),
             item_weapon_classes,
-            player_sequences: PlayerSequences::default(),
-            vision_offsets: source.vision_offsets.into_iter().collect(),
+            player_items,
+            player_slayer: Arc::default(),
+            stealth_senses: source.stealth_senses.into_iter().collect(),
             player_base_health,
             power_level_shifts: source.power_level_shifts,
         })
     }
 
-    /// How a hit of `row` shakes a target `disparity` levels below its attacker
-    /// ([`PowerLevelShift`]): the shifted level and stun of the row of that disparity (the
-    /// table's last row past its end, Inferred) when it shifts the row's level, else the row's.
-    pub fn incoming_hit(&self, row: &AttackRow, disparity: i64) -> IncomingHit {
-        let own = IncomingHit {
-            power_level: row.power_level,
-            hit_stun: row.hit_stun,
-        };
-        let Some(high) = self
-            .power_level_shifts
+    /// what the level gap `gap` ([`crate::progression::Progression::level_gap`]) makes of a hit
+    /// of `power_level` ([`PowerLevelShift`]); `None` when it leaves the hit as it is. a gap past
+    /// the table's last row takes that row (Observed, client `FUN_14443c720`)
+    pub fn incoming_hit(&self, power_level: u32, gap: Option<i64>) -> Option<IncomingHit> {
+        let shifts = &self.power_level_shifts;
+        let gap = gap?.min(shifts.iter().map(|shift| shift.disparity).max()?);
+        shifts
             .iter()
-            .map(|shift| shift.disparity)
-            .max()
-        else {
-            return own;
-        };
-        let disparity = disparity.min(high);
-        self.power_level_shifts
-            .iter()
-            .find(|shift| shift.disparity == disparity && shift.required == row.power_level)
-            .map_or(own, |shift| IncomingHit {
+            .find(|shift| shift.disparity == gap && shift.required == power_level)
+            .map(|shift| IncomingHit {
                 power_level: shift.adjusted,
                 hit_stun: shift.adjusted_hit_stun,
             })
@@ -1603,6 +2379,17 @@ impl CombatData {
     /// The mob type of a vitals id crc32.
     pub fn mob_type(&self, vitals_crc: u32) -> Option<&MobType> {
         self.mob_types.get(&vitals_crc)
+    }
+
+    /// the level the row of a vitals id crc32 gives
+    pub fn own_level(&self, vitals_crc: u32) -> Option<u32> {
+        self.own_levels.get(&vitals_crc).copied()
+    }
+
+    /// the share of its max health that a mob of a vitals id crc32 comes out with
+    pub fn start_share(&self, vitals_crc: u32) -> f64 {
+        let share = self.start_shares.get(&vitals_crc).copied();
+        share.unwrap_or(1.0)
     }
 
     /// The weapon row of item `item_id` (its `ItemStatsRef`); `None` for an item that is no
@@ -1625,12 +2412,51 @@ impl CombatData {
             .map(String::as_str)
     }
 
-    /// The `OffHandMannequinTag` tags of weapon item `item_id`: the Mannequin tags the item gives
-    /// in the off hand (none for an item without them). Case does not matter.
-    pub fn off_hand_tags_of_item(&self, item_id: &str) -> &[String] {
-        self.item_off_hand_tags
-            .get(&item_id.to_lowercase())
-            .map_or(&[], Vec::as_slice)
+    /// the row of weapon item `item_id` in the item sheet of the AI, when it throws itself
+    pub fn thrown_weapon(&self, item_id: &str) -> Option<u32> {
+        self.thrown_weapons.get(&item_id.to_lowercase()).copied()
+    }
+
+    /// The damage factor (`DamageModifier`) of ammo item `ammo_id`, which multiplies each shot
+    /// fired with it; 1 for an item that is no ammo. Case does not matter. Observed (retail
+    /// captures of build 25810808): mobs with `ShotT2` (1.2) hit for 1.2 times their row, the
+    /// musket's 0.4 for 0.48 and the pistol's 0.33 and 0.17 for 0.4 and 0.2.
+    pub fn ammo_damage(&self, ammo_id: &str) -> f64 {
+        self.ammo_damage
+            .get(&ammo_id.to_lowercase())
+            .copied()
+            .unwrap_or(PLAIN_MOD)
+    }
+
+    /// The status effects that add damage to their holder's hits (`OnHitAffixes`): the CRC-32
+    /// of each lower-case `StatusID` and its affix. Observed (retail captures of build
+    /// 25810808): the hits of a musketeer with `AI_FireDamage_Buff` are half `Fire`.
+    pub fn effect_affixes(&self) -> &[(u32, AffixDamage)] {
+        &self.effect_affixes
+    }
+
+    /// the share that the worn `perks` (each with its item's gear score) take off a hit of
+    /// damage type `tag`: the sum of all copies. Observed (retail 3601, build 25810808): the
+    /// scales of two element parts of one hit are apart by the sum of the ward gems, 12 of 19
+    /// hits exactly, the other 7 nearer than without gems. outside the open world
+    /// (`in_open_world` false) the perks that work only there take nothing off
+    pub fn worn_ward(&self, perks: &[(&str, u32)], tag: u8, in_open_world: bool) -> f64 {
+        perks
+            .iter()
+            .filter_map(|(perk, gear_score)| {
+                let ward = self
+                    .perk_wards
+                    .get(&perk.to_lowercase())
+                    .filter(|ward| in_open_world || !ward.only_in_open_world)?;
+                let share: f64 = ward
+                    .absorbed
+                    .iter()
+                    .filter(|(damage_type, _)| *damage_type == tag)
+                    .map(|(_, share)| share)
+                    .sum();
+                Some(share * ward.scale.potency(*gear_score))
+            })
+            .sum()
     }
 
     /// The open-world PvP damage factor of weapon item `item_id`: 1 plus its class's
@@ -1662,6 +2488,36 @@ impl CombatData {
     /// The player weapon.
     pub const fn weapon(&self) -> &WeaponRow {
         &self.weapon
+    }
+
+    /// The id of the row of the player's damage table whose lower case has CRC-32 `row`.
+    #[must_use]
+    pub fn player_row(&self, row: u32) -> Option<&str> {
+        self.player_rows.get(&row).map(String::as_str)
+    }
+
+    /// The spell a player's script casts, by the CRC-32 of its lower-case id. `None` for an
+    /// unknown id, and for a spell that flies and has no flight in the data.
+    #[must_use]
+    pub fn script_spell(&self, id: u32) -> Option<&SpellRow> {
+        self.script_hits.spell(id)
+    }
+
+    /// The time, seconds, over which the spell `id` of a player's script (CRC-32 of its
+    /// lower-case id) takes its mana; `None` when it takes it at once. **Inferred**: the row's
+    /// field the client's cast step divides the cost by (`FUN_14460cc80`) is `ChannelTime`.
+    #[must_use]
+    pub fn script_channel_s(&self, id: u32) -> Option<f32> {
+        self.mob_spells
+            .get(self.spell_names.get(&id)?)?
+            .channel_s
+            .filter(|seconds| *seconds > 0.0)
+    }
+
+    /// What the hits, shots and casts of the players' script are.
+    #[must_use]
+    pub const fn script_hits(&self) -> &ScriptHits {
+        &self.script_hits
     }
 
     /// The player attack row `damage_id` of the player's damage table.
@@ -1730,48 +2586,79 @@ impl CombatData {
         self.rune_charges.get(&row).copied().unwrap_or_default()
     }
 
+    /// whether a hit of the attack row of key `row` lands on a target that takes no hits
+    pub fn ignores_shields(&self, row: RowKey) -> bool {
+        self.ignores_shields.contains(&row)
+    }
+
+    /// The impact of the attack row of key `row`; `None` for a row it does not know.
+    pub fn impact(&self, row: RowKey) -> Option<ImpactRow> {
+        self.impacts.get(&row).copied()
+    }
+
     /// This data with the basic attacks of the weapon stances, `attacks`.
     #[must_use]
     pub fn with_player_attacks(self, attacks: PlayerAttacks) -> Self {
+        let script_hits = ScriptHits::of(&attacks, &self.player_abilities);
         Self {
             player_attacks: attacks,
+            script_hits,
             ..self
         }
     }
 
-    /// This data with the client's input action names of `abilities`.
+    /// This data with the player's ability table `abilities`. A creature's spell of
+    /// [`crate::player_abilities::OWN_VOLUME_SPELLS`] gets the damage volumes the table has for
+    /// it, and each the damage volumes of its slice ([`SpellRow::pulses`], and the damage row that
+    /// it hits with beside them), whether it meets a fort's structures
+    /// ([`SpellRow::structures`]), its rain, its trail, its touch, the effects that its slice gives,
+    /// the spells that it casts and how it is thrown; the rest of it stays as its `SpellData` row
+    /// makes it.
     #[must_use]
     pub fn with_player_abilities(self, abilities: PlayerAbilities) -> Self {
+        let script_hits = ScriptHits::of(&self.player_attacks, &abilities);
+        let mut mob_spells = self.mob_spells;
+        for row in &abilities.spells {
+            let hits_by_slice = hits_in_own_volume(&row.id);
+            if let Some(spell) = mob_spells.get_mut(&row.id.to_lowercase()) {
+                if hits_by_slice {
+                    spell.row.blasts.clone_from(&row.blasts);
+                }
+                if !row.pulses.is_empty() {
+                    spell.row.damage_row.clone_from(&row.damage_row);
+                }
+                spell.row.pulses.clone_from(&row.pulses);
+                spell.row.gifts.clone_from(&row.gifts);
+                spell.row.areas_from_ms = row.areas_from_ms;
+                spell.row.trail.clone_from(&row.trail);
+                spell.row.casts.clone_from(&row.casts);
+                spell.row.slice_life_ms = row.slice_life_ms;
+                spell.row.structures = row.structures;
+                spell.row.rain.clone_from(&row.rain);
+                spell.row.touch.clone_from(&row.touch);
+                spell.row.thrown.clone_from(&row.thrown);
+            }
+        }
         Self {
+            mob_spells,
             player_abilities: abilities,
+            script_hits,
             ..self
         }
     }
 
-    /// The CAGE input names of the input numbers `on` holds ([`PlayerAbilities::inputs_on`]).
-    pub fn ability_inputs_on(&self, on: impl Fn(u32) -> bool) -> Vec<String> {
-        self.player_abilities.inputs_on(on)
-    }
-
-    /// This data with the player grid `cage` and the fragment state table `states`: the tables
-    /// of the player script runner, shared with every holder of them.
+    /// The player's ability table.
     #[must_use]
-    pub fn with_player_cage(self, cage: Arc<PlayerCage>, states: Arc<FragmentStates>) -> Self {
-        Self {
-            player_cage: cage,
-            fragment_states: states,
-            ..self
-        }
+    pub const fn player_abilities(&self) -> &PlayerAbilities {
+        &self.player_abilities
     }
 
-    /// The player grid ([`Self::with_player_cage`]; empty without one).
-    pub fn player_cage(&self) -> &Arc<PlayerCage> {
-        &self.player_cage
-    }
-
-    /// The fragment state table ([`Self::with_player_cage`]; empty without one).
-    pub fn fragment_states(&self) -> &Arc<FragmentStates> {
-        &self.fragment_states
+    /// The stance tags of weapon item `item_id` (`1H_Melee`, `Sword`; any case); `None` for an
+    /// item of no stance.
+    pub fn weapon_tags_of_item(&self, item_id: &str) -> Option<Vec<String>> {
+        self.weapon_of_item(item_id)
+            .and_then(|weapon| self.stance(weapon.stance))
+            .map(|stance| stance_tags(&stance.tags))
     }
 
     /// The item classes (`ItemClass`, split) of weapon item `item_id` (any case): a shield's
@@ -1780,6 +2667,12 @@ impl CombatData {
         self.item_weapon_classes
             .get(&item_id.to_lowercase())
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// What the players' script asks of each item.
+    #[must_use]
+    pub const fn player_items(&self) -> &PlayerItems {
+        &self.player_items
     }
 
     /// The ability item `item_id` (any case) grants while worn (a heart rune's).
@@ -1795,18 +2688,18 @@ impl CombatData {
         self.mob_spells.get(&name.to_lowercase())
     }
 
-    /// The same data with the player sequence table `sequences`.
+    /// The same data with the player's Slayer sequences `slayer`.
     #[must_use]
-    pub fn with_player_sequences(self, sequences: PlayerSequences) -> Self {
+    pub fn with_player_slayer(self, slayer: Arc<PlayerSlayer>) -> Self {
         Self {
-            player_sequences: sequences,
+            player_slayer: slayer,
             ..self
         }
     }
 
-    /// The player sequence table.
-    pub const fn player_sequences(&self) -> &PlayerSequences {
-        &self.player_sequences
+    /// The player's Slayer sequences.
+    pub fn player_slayer(&self) -> &PlayerSlayer {
+        &self.player_slayer
     }
 
     /// The stance of key `key` ([`WeaponRow::stance`]).
@@ -1824,12 +2717,10 @@ impl CombatData {
         self.unarmed.as_ref()
     }
 
-    /// The out-of-combat vision offset of `creature_type`; 0 without a row.
-    pub fn vision_offset(&self, creature_type: Option<&str>) -> f32 {
-        creature_type
-            .and_then(|kind| self.vision_offsets.get(kind))
-            .copied()
-            .unwrap_or(0.0)
+    /// What a stealthed player takes off the senses of a mob of `creature_type`; `None` without
+    /// a row.
+    pub fn stealth_senses(&self, creature_type: Option<&str>) -> Option<StealthSenses> {
+        self.stealth_senses.get(creature_type?).copied()
     }
 
     /// The player's base health: its max at level 0 without Constitution.
@@ -1883,7 +2774,7 @@ mod tests {
                     "1H_Sword_Attack2",
                     "Thrust",
                     "0.28000000000000003",
-                    "AI_FireDMG_25",
+                    "AI_FIreDMG_25",
                 ],
                 &["Unknown_Type", "Mystery", "", "No_Such_Affix"],
                 &["No_Type", "", "x", ""],
@@ -1926,12 +2817,64 @@ mod tests {
             stab.affix,
             Some(AffixDamage {
                 share: 0.25,
-                damage_type: 5
-            })
+                damage_type: 5,
+                category: DamageCategory::Physical,
+                additive: false,
+            }),
+            "the row writes the affix in another case, as `Attack_Swipe_Water` of build 25810808"
         );
         assert_eq!(source.attacks[0].affix, None);
         assert_eq!(source.attacks[2].affix, None, "an affix without a row");
         assert_eq!(source.attacks[3].block_stamina_mod, 0.0, "not a number");
+    }
+
+    /// `1H_Sword_Attack2` (build 25810808): base push 0.5 m, against a creature 1.25 m.
+    #[test]
+    fn a_creature_takes_the_ai_cells_of_a_hit() {
+        let hit = |push_ai: Option<f64>| {
+            let row: DamageData = serde_json::from_value(serde_json::json!({
+                "damage_id": "1H_Sword_Attack2",
+                "attack_type": "Light",
+                "power_level": 1,
+                "power_level_ai": 2,
+                "block_power_level": 1,
+                "impact_distance_y": 0.5,
+                "impact_distance_y_ai": push_ai,
+                "impact_decay_rate": 0.8,
+            }))
+            .expect("a row");
+            CreatureHit::of_row(&row)
+        };
+        let creature = hit(Some(1.25));
+        assert_eq!(creature.kind, HitKind::Light);
+        assert_eq!(
+            (creature.power_level(false), creature.power_level(true)),
+            (2, 1)
+        );
+        assert_eq!(creature.push(false, false), (1.25, 0.8));
+        assert_eq!(
+            hit(None).push(false, false),
+            (0.5, 0.8),
+            "an empty cell takes the base one"
+        );
+    }
+
+    /// Retail 3601 (build 25810808): the sand elemental's shard under a fire and an arcane buff
+    /// hit in three parts and its explosion, in the same tick, in one.
+    #[test]
+    fn an_object_a_creature_leaves_hits_without_the_parts_of_its_effects() {
+        let takes = |damage_id: &str| {
+            AttackRow {
+                damage_id: damage_id.to_owned(),
+                ..source().attacks[0].clone()
+            }
+            .takes_held_affixes()
+        };
+        assert!(takes("ShardSpike"));
+        assert!(!takes("ShardSpikeExplosion"));
+        assert!(!takes("rock_fall_player"));
+        // retail 3601: both grenade hits of a commander under a fire buff have one part
+        assert!(!takes("grenade_explosion"));
     }
 
     #[test]
@@ -1939,35 +2882,20 @@ mod tests {
         // `LevelDisparityData` (build 25810808): 10 to 20 levels above, level 0 becomes 1; the
         // test table holds the row of 10.
         let data = data();
-        let row = |power_level, hit_stun| AttackRow {
-            power_level,
-            hit_stun,
-            ..source().attacks[0].clone()
-        };
-        let shifted = IncomingHit {
+        let shifted = Some(IncomingHit {
             power_level: 1,
             hit_stun: 20,
-        };
-        assert_eq!(data.incoming_hit(&row(0, 10), 10), shifted);
-        assert_eq!(
-            data.incoming_hit(&row(0, 10), 25),
-            shifted,
-            "past the last row"
-        );
-        let own = IncomingHit {
-            power_level: 0,
-            hit_stun: 10,
-        };
-        assert_eq!(data.incoming_hit(&row(0, 10), 9), own, "no row of 9");
-        assert_eq!(data.incoming_hit(&row(0, 10), -30), own);
-        assert_eq!(
-            data.incoming_hit(&row(2, 18), 10),
-            IncomingHit {
-                power_level: 2,
-                hit_stun: 18,
-            },
-            "the row shifts level 0 only"
-        );
+        });
+        for (power_level, gap, expected, why) in [
+            (0, Some(10), shifted, "ten above"),
+            (0, Some(25), shifted, "past the last row"),
+            (0, Some(9), None, "no row of 9"),
+            (0, Some(-30), None, "far below"),
+            (0, None, None, "a player without a row"),
+            (2, Some(10), None, "the row shifts level 0 only"),
+        ] {
+            assert_eq!(data.incoming_hit(power_level, gap), expected, "{why}");
+        }
     }
 
     /// Build 25810808 player table: `2H_Spear_PrimaryAttack_End` has `HitStun_AI` 20 and
@@ -1987,19 +2915,42 @@ mod tests {
         assert_eq!(creature_hit_stun(None, None), 0, "no stun");
     }
 
-    /// Build 25810808: Reap's pull row `GreatAxe_JudgementsReach_Pull` (-2 in all three cells),
-    /// the brute's `Attack_Pull_2` (-5, block 0, crit -5) and Wind Chill's push
+    /// Build 25810808: the brute's `Attack_Pull_2` (-5, block 0, crit -5) and Wind Chill's push
     /// `IceMagic_WindChill` (15, block 12).
     #[test]
-    fn a_rows_negative_impact_cells_pull_by_outcome_and_a_push_is_not_read() {
-        let reap = PullRow::of_cells(Some(-2.0), Some(-2.0), Some(-2.0));
-        assert!((reap.of_hit(false, false) - 2.0).abs() < 1e-9);
-        let brute = PullRow::of_cells(Some(-5.0), Some(0.0), Some(-5.0));
-        assert!((brute.of_hit(false, true) - 5.0).abs() < 1e-9, "a crit");
-        assert!(brute.of_hit(true, false).abs() < 1e-9, "a blocked hit");
-        let wind_chill = PullRow::of_cells(Some(15.0), Some(12.0), Some(15.0));
-        assert_eq!(wind_chill, PullRow::default(), "a push");
-        assert_eq!(PullRow::of_cells(None, None, None), PullRow::default());
+    fn a_rows_impact_goes_by_the_hits_outcome() {
+        let along = |metres| Impact {
+            push_m: [0.0, metres, 0.0],
+            ..Impact::default()
+        };
+        let row = |hit, blocked, crit| ImpactRow {
+            index: 0,
+            hit: along(hit),
+            blocked: along(blocked),
+            crit: along(crit),
+            no_reaction: false,
+        };
+        let brute = row(-5.0, 0.0, -5.0);
+        assert!((brute.of_hit(false, true).pull_m() - 5.0).abs() < 1e-9);
+        assert!(brute.of_hit(true, false).pull_m().abs() < 1e-9, "blocked");
+        let wind_chill = row(15.0, 12.0, 15.0);
+        assert!(wind_chill.of_hit(false, false).pull_m().abs() < 1e-9);
+        assert_eq!(wind_chill.of_hit(true, false), along(12.0), "a push");
+    }
+
+    /// Build 25810808: 684 of 4,924 damage rows have `NoReaction`, as `Undead_GraveDigger_Siphon`.
+    #[test]
+    fn an_impact_knows_a_row_with_no_reaction() {
+        let no_reaction = |cell: Option<bool>| {
+            let row: DamageData = serde_json::from_value(serde_json::json!({
+                "damage_id": "Undead_GraveDigger_Siphon",
+                "no_reaction": cell,
+            }))
+            .expect("a row");
+            ImpactRow::of_row(0, &row).no_reaction
+        };
+        assert!(no_reaction(Some(true)));
+        assert!(!no_reaction(Some(false)) && !no_reaction(None));
     }
 
     #[test]
@@ -2007,6 +2958,7 @@ mod tests {
         let row = AttackRow {
             stagger_mod: 0.5,
             stun_breakout: 0.0,
+            forced: false,
             ..source().attacks[0].clone()
         };
         let weapon = WeaponRow {
@@ -2025,6 +2977,7 @@ mod tests {
         let row = |mod_: f64| AttackRow {
             block_stamina_mod: mod_,
             blockable: true,
+            ranged: false,
             category: DamageCategory::Physical,
             ..source().attacks[0].clone()
         };
@@ -2064,7 +3017,10 @@ mod tests {
     const HEAVY: &str = "1H_Sword_Attack2";
     const PELLET: &str = "Blunderbuss_Primary_Attack";
     const PLAYER_TABLE: &str = "DamageTable";
-    const VISION_OFFSET: f32 = 5.0;
+    const STEALTH_SENSES: StealthSenses = StealthSenses {
+        sight_m: -9.5,
+        hearing_m: -100.0,
+    };
 
     fn rows() -> CombatRows {
         CombatRows {
@@ -2082,10 +3038,23 @@ mod tests {
             category_damage_mod: 1.0,
             creature_type: Some("Beast".to_owned()),
             guard: None,
+            card_vitals: CardVitals::default(),
             scale: PLAIN_SCALE,
             difficulty_tier: None,
             taken_by_type: Vec::new(),
+            door_ms: 0,
         }
+    }
+
+    /// game data: 6 s of a skeleton, 9.2 s of Imhotep, 9,999 s of a tiger of Ebonscale and Isabella
+    #[test]
+    fn a_door_of_hours_is_none_but_that_of_isabella() {
+        const TIGER: &str = "Corrupted_Tiger_Named_DG_Ebonscale_00_01";
+        const ISABELLA: &str = "Isabella_DG_ShatterMtn_Phase2_00";
+        let doors = [None, Some(6.0), Some(9.2), Some(9_999.0)];
+        let of = |row: &str| doors.map(|seconds| door_ms_of(row, seconds));
+        assert_eq!(of(TIGER), [0, 6_000, 9_200, 0]);
+        assert_eq!(of(ISABELLA), [0, 6_000, 9_200, 9_999_000]);
     }
 
     #[test]
@@ -2098,10 +3067,6 @@ mod tests {
             guard.regen_per_s
         );
         assert!((guard.mitigation - 1.0).abs() < f32::EPSILON);
-        assert!(
-            (guard.tick_rate - 2.0).abs() < f32::EPSILON,
-            "its card's tick rate"
-        );
         assert_eq!(MobGuard::of((1, 0, 0, 0), 0), None);
         assert!(guard.blocks());
     }
@@ -2231,11 +3196,6 @@ mod tests {
         assert!((dungeon.stamina_max - DUNGEON_GUARD_MAX).abs() < f32::EPSILON);
         assert!((dungeon.stamina_initial - DUNGEON_GUARD_MAX).abs() < f32::EPSILON);
         assert!((dungeon.regen_per_s - guard.regen_per_s).abs() < f32::EPSILON);
-        assert_eq!(
-            (dungeon.row_stamina_max, dungeon.row_stamina_initial),
-            (guard.stamina_max, guard.stamina_initial),
-            "the first vitals state sends the row's cells"
-        );
         let mut source = source();
         source.base_types = vec![(
             "Knight_20".to_owned(),
@@ -2395,6 +3355,9 @@ mod tests {
     const ICE_GAUNTLET_TAGS: &str = "MagicGauntlet,Ice";
     /// The ice gauntlet's `RangedAttackProfile`.
     const ICE_PROFILE: &str = "IceMagic";
+    /// The shot of the gun mobs, with its `DamageModifier`.
+    const SHOT_AMMO: &str = "ShotT2";
+    const SHOT_AMMO_DAMAGE: f64 = 1.2;
 
     fn sword_row() -> WeaponRow {
         WeaponRow {
@@ -2410,6 +3373,7 @@ mod tests {
             block_stability: 0.0,
             ranged_block: None,
             stagger_damage: 0.0,
+            shot_damage: PLAIN_MOD,
         }
     }
 
@@ -2423,6 +3387,88 @@ mod tests {
     const MOB_SPELL_ROW: &str = "Mushroom";
     const MOB_SPELL_RADIUS_M: f32 = 3.0;
 
+    /// The cells of four rows of build 25810808.
+    #[test]
+    fn an_area_without_a_ranged_profile_opens_on_its_caster() {
+        let of =
+            |cells: serde_json::Value| SpellPlace::of(&serde_json::from_value(cells).expect("row"));
+        let slam = of(serde_json::json!({
+            "spell_id": "AI_Evil_Knight_Fire_Champion_Execution",
+            "casting_types": "AoE", "char_rel_pos_offset_y": 3.25, "cast_distance": 1.0,
+        }));
+        assert!(slam.on_caster && !slam.on_target && !slam.ends_with_caster);
+        assert_eq!(slam.offset_m, [0.0, 3.25, 0.0]);
+        let eruption = of(serde_json::json!({
+            "spell_id": "AI_Evil_Knight_Fire_Champion_Eruption", "casting_types": "AoE",
+            "ranged_attack_profile": "AI_Ranged_AOE", "end_on_caster_death": true,
+        }));
+        assert!(!eruption.on_caster && eruption.ends_with_caster);
+        let wave = of(serde_json::json!({
+            "spell_id": "AI_Thorpe_MistShockwave_Projectile_Cleave1",
+            "casting_types": "Projectile", "proj_pos_offset_x": 0.5, "proj_pos_offset_z": -0.85,
+        }));
+        assert!(wave.on_caster, "its slice moves it");
+        assert_eq!(wave.offset_m, [0.5, 0.0, -0.85]);
+        let fission = of(serde_json::json!({
+            "spell_id": "AI_PalatineArcher_Lost_Fission", "casting_types": "Direct",
+            "use_direct_target_as_attach_owner": true,
+        }));
+        assert!(!fission.on_caster && fission.on_target);
+    }
+
+    #[test]
+    fn only_the_spells_of_a_vampire_on_its_meatbag_take_one_friend() {
+        let of = |id: &str| {
+            let cells = serde_json::json!({
+                "spell_id": id, "casting_types": "Direct", "target_types": "Friend",
+                "ignore_self": true,
+            });
+            SpellPlace::of(&serde_json::from_value(cells).expect("row")).one_friend
+        };
+        assert!(ONE_FRIEND_SPELLS.into_iter().all(of));
+        assert!(!of("Undead_Brute_Consume"), "retail: two at once");
+    }
+
+    /// Build 25810808: the lightning of the undead shaman, and the alert of a sun turret.
+    #[test]
+    fn a_chain_has_its_most_targets_and_its_step() {
+        let of =
+            |cells: serde_json::Value| SpellPlace::of(&serde_json::from_value(cells).expect("row"));
+        let lightning = of(serde_json::json!({
+            "spell_id": "Undead_Shaman_Chain_Lightning", "casting_types": "Chain",
+            "max_chain_num": 3, "chain_delay_duration": 0.3, "ignore_self": true,
+            "use_status_effect_duration": true,
+        }));
+        let rule = SpellChain {
+            most: 3,
+            step_ms: 300,
+            spares_caster: true,
+            at_target: false,
+        };
+        assert_eq!(lightning.chain, Some(rule));
+        assert!(!lightning.lasts_as_effect && !lightning.on_caster);
+        let alert = of(serde_json::json!({
+            "spell_id": "Dungeon_BrimstoneSands00_SunTurretAlert", "casting_types": "Aoe",
+            "duration": -1, "use_status_effect_duration": true,
+        }));
+        assert!(alert.lasts_as_effect && alert.chain.is_none());
+    }
+
+    /// Build 25810808: the buff of a signifer, its mate the meatbag beam, and a ball lightning.
+    #[test]
+    fn a_chain_of_one_for_all_takes_the_target_of_its_move() {
+        let at_target = |targets: &str, most: u32| {
+            let cells = serde_json::json!({
+                "spell_id": "Legion_Signifer_HeroOfLegion", "casting_types": "Chain",
+                "target_types": targets, "max_chain_num": most,
+            });
+            let place = SpellPlace::of(&serde_json::from_value(cells).expect("row"));
+            place.chain.expect("chain").at_target
+        };
+        assert!(at_target(ALL_TARGETS, 1));
+        assert!(!at_target(ALL_TARGETS, 5) && !at_target("Friend", 1) && !at_target("Enemy", 1));
+    }
+
     fn mob_bomb() -> MobSpell {
         let row: crate::generated::SpellData = serde_json::from_value(serde_json::json!({
             "spell_id": MOB_SPELL,
@@ -2434,36 +3480,163 @@ mod tests {
         }))
         .expect("row");
         MobSpell {
-            row: SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new())),
-            flies: row.ranged_attack_profile.is_some(),
+            row: SpellRow::of_data(
+                &row,
+                None,
+                None,
+                [None, None],
+                (None, Vec::new(), Vec::new()),
+            ),
+            ranged: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
+            channel_s: None,
+            place: SpellPlace::of(&row),
         }
+    }
+
+    /// Slice `Elite_Explosion` of build 25810808. The damage volumes of a player's spell stay out of
+    /// the creature's copy.
+    #[test]
+    fn only_a_self_destruct_blast_takes_its_volumes_from_the_ability_table() {
+        use crate::player_abilities::{
+            GiftVolume, PulseBase, PulsePath, PulseShape, PulseTargets, PulseVolume, SliceTouch,
+            SpellBlast, SpellProjectile, SpellTrail,
+        };
+        use crate::slice_signals::SignalArea;
+        use crate::spell_throws::{SpellThrow, ThrowStart};
+        const BLAST: &str = "AI_Explosion";
+        let named = |id: &str| {
+            let mut spell = mob_bomb();
+            id.clone_into(&mut spell.row.id);
+            spell
+        };
+        let volume = SpellBlast {
+            after_ms: 1_700,
+            until_ms: Some(1_900),
+            radius_m: 5.0,
+            damage_row: "Explosion".to_owned(),
+            on_impact: false,
+            spares_downed: false,
+        };
+        let pulse = PulseVolume {
+            every_ms: Some(350),
+            damage_table: None,
+            damage_row: "Undead_GraveDigger_Siphon".to_owned(),
+            base: PulseBase::Fixed(6_000),
+            from_ms: 0,
+            until_ms: None,
+            hits: PulseTargets::Players,
+            needs_sight: false,
+            unblockable: false,
+            spares_downed: false,
+            shape: PulseShape::Prism {
+                corners: vec![[-0.25, 0.5], [0.25, 0.5], [0.0, 3.0]],
+                height_m: 3.25,
+            },
+            path: PulsePath::default(),
+            entity: None,
+        };
+        let gift = GiftVolume {
+            from_ms: 0,
+            until_ms: None,
+            area: SignalArea {
+                entity: 1,
+                effects: vec!["AI_SulfurBurn".to_owned()],
+                removes: Vec::new(),
+                remove_on_exit: false,
+                initial_delay_ms: 500,
+                reapply_ms: 500,
+                hits: PulseTargets::Players,
+                shape: pulse.shape.clone(),
+                path: PulsePath::default(),
+            },
+        };
+        let trail = SpellTrail {
+            step_m: 3.0,
+            dropped: Box::new(named("AI_Slime_Spawn").row),
+        };
+        let touch = Box::new(SliceTouch {
+            from_ms: 0,
+            shape: PulseShape::OfItsSpell,
+            path: PulsePath::default(),
+            pulses: Vec::new(),
+            gifts: Vec::new(),
+            gone_ms: 500,
+        });
+        let projectile = SpellProjectile {
+            range_m: 100.0,
+            radius_m: 0.3,
+            drop_after_m: 0.0,
+            flight: Some(crate::player_attacks::Flight {
+                base_speed_mps: 20.0,
+                extra_speed_mps: 0.0,
+                time_for_max_speed_s: 0.0,
+                gravity_mps2: 0.0,
+                lifetime_s: 5.0,
+                launch: None,
+            }),
+            falloff: None,
+            bounce: None,
+        };
+        let thrown = SpellThrow {
+            attack: 63,
+            flight: projectile.flight.expect("a flight"),
+            range_m: 100.0,
+            radius_m: 0.1,
+            passes_bodies: true,
+            start: ThrowStart::Place([4.0, 0.0, 0.5]),
+            turn_rad: 0.0,
+            unaimed_pitch_rad: None,
+            half_box_m: [3.5, 1.2, 1.0],
+            names_spell: true,
+            second: None,
+            split: None,
+        };
+        let data = CombatData::build(
+            CombatSource {
+                mob_spells: vec![named(BLAST), named(MOB_SPELL)],
+                ..source()
+            },
+            &rows(),
+        )
+        .expect("data")
+        .with_player_abilities(PlayerAbilities {
+            spells: [BLAST, MOB_SPELL]
+                .map(|id| SpellRow {
+                    blasts: vec![volume.clone()],
+                    pulses: vec![pulse.clone()],
+                    gifts: vec![gift.clone()],
+                    trail: Some(Box::new(trail.clone())),
+                    structures: true,
+                    touch: Some(touch.clone()),
+                    projectile: Some(projectile),
+                    thrown: Some(Box::new(thrown.clone())),
+                    ..named(id).row
+                })
+                .to_vec(),
+            ..PlayerAbilities::default()
+        });
+        let blasts = |id: &str| data.spell_by_id(id).expect("spell").row.blasts.clone();
+        assert_eq!(blasts(BLAST), [volume]);
+        assert_eq!(blasts(MOB_SPELL), []);
+        let spell = data.spell_by_id(MOB_SPELL).expect("spell");
+        assert_eq!(spell.row.pulses, [pulse]);
+        assert_eq!(spell.row.gifts, [gift]);
+        assert_eq!(spell.row.trail.as_deref(), Some(&trail));
+        assert!(spell.row.structures);
+        assert_eq!(spell.row.touch, Some(touch));
+        assert_eq!(spell.row.thrown.as_deref(), Some(&thrown));
     }
 
     #[test]
     fn a_creature_clip_finds_its_spell_by_name_in_any_case() {
         let data = CombatData::build(source(), &rows()).expect("data");
         let spell = data.spell_by_id("dryad_bomb").expect("spell");
-        assert!(spell.flies);
+        assert!(spell.ranged);
         assert_eq!(spell.row.damage_row.as_deref(), Some(MOB_SPELL_ROW));
         assert_eq!(spell.row.radius_m, Some(MOB_SPELL_RADIUS_M));
         assert_eq!(spell.row.status_effects, ["Slow", "Rooted"]);
         assert!(data.spell_by_id("Dryad_Unknown").is_none());
-    }
-
-    /// A tower shield's weapon row (made-up ids) and its `OffHandMannequinTag` cell.
-    const TOWER_SHIELD_STATS: &str = "1hTowerShieldT1";
-    const TOWER_SHIELD_ITEM: &str = "1hTowerShieldT1Item";
-    const TOWER_SHIELD_OFF_HAND: &str = "TowerShield";
-
-    #[test]
-    fn an_off_hand_item_gives_its_off_hand_mannequin_tags() {
-        let data = CombatData::build(source(), &rows()).expect("data");
-        assert_eq!(
-            data.off_hand_tags_of_item(&TOWER_SHIELD_ITEM.to_uppercase()),
-            [TOWER_SHIELD_OFF_HAND]
-        );
-        assert!(data.off_hand_tags_of_item(SWORD_ITEM).is_empty());
     }
 
     #[test]
@@ -2476,11 +3649,23 @@ mod tests {
         assert_eq!(data.equip_ability_of_item(SWORD_ITEM), None);
     }
 
+    /// as `Hercyne_Broodmother_HercyneEgg`, whose level row has the id of its base row
+    #[test]
+    fn a_variant_starts_with_the_share_of_its_base_row() {
+        let data = CombatData::build(source(), &rows()).expect("data");
+        for (id, share) in [("Boar_20", 0.5), ("Boar_20_Elite", 0.5), ("Grunt", 1.0)] {
+            let start = data.start_share(lowercase_crc32(id));
+            assert!((start - share).abs() < f64::EPSILON, "{id}: {start}");
+        }
+    }
+
     fn source() -> CombatSource {
         CombatSource {
             base_types: vec![("Boar_20".to_owned(), boar())],
             plain_types: vec!["Grunt".to_owned(), "Boar_20".to_owned()],
             variants: vec![("Boar_20_Elite".to_owned(), "Boar_20".to_owned())],
+            own_levels: vec![("Boar_20_Elite".to_owned(), LEVEL)],
+            start_shares: vec![("Boar_20".to_owned(), 0.5)],
             levels: vec![(
                 LEVEL,
                 LevelRow {
@@ -2502,10 +3687,14 @@ mod tests {
                 ),
             ],
             ranged_profiles: vec![(ICE_GAUNTLET_STATS.to_owned(), ICE_PROFILE.to_owned())],
-            off_hand_tags: vec![(
-                TOWER_SHIELD_STATS.to_owned(),
-                TOWER_SHIELD_OFF_HAND.to_owned(),
-            )],
+            off_hand_tags: Vec::new(),
+            weapon_tags: vec![(ICE_GAUNTLET_STATS.to_owned(), ICE_GAUNTLET_TAGS.to_owned())],
+            gathering_types: Vec::new(),
+            ammo_types: Vec::new(),
+            ammo_damage: vec![(SHOT_AMMO.to_owned(), SHOT_AMMO_DAMAGE)],
+            effect_affixes: Vec::new(),
+            perk_wards: Vec::new(),
+            combo_rules: Vec::new(),
             consumables: vec![ConsumableRow {
                 id: "PotionHealthT1".to_owned(),
                 cooldown_s: POTION_COOLDOWN_S,
@@ -2535,21 +3724,25 @@ mod tests {
                 (SWORD_ITEM.to_owned(), "SwordT1".to_owned()),
                 ("Shield".to_owned(), "NoWeaponRow".to_owned()),
                 (ICE_GAUNTLET_ITEM.to_owned(), ICE_GAUNTLET_STATS.to_owned()),
-                (TOWER_SHIELD_ITEM.to_owned(), TOWER_SHIELD_STATS.to_owned()),
                 (CHEST_ITEM.to_owned(), CHEST_STATS.to_owned()),
                 (RUNE_ITEM.to_owned(), RUNE_STATS.to_owned()),
             ],
+            thrown_weapons: Vec::new(),
             armors: vec![(CHEST_STATS.to_owned(), CHEST)],
             attacks: [(LIGHT, 1.0, 0), (HEAVY, 1.2, 1), (PELLET, 0.19, 0)]
                 .map(|(id, coefficient, threat)| AttackRow {
                     damage_id: id.to_owned(),
                     coefficient,
+                    added_damage: 0.0,
                     can_crit: true,
                     threat,
+                    threat_multiplier: 1.0,
+                    taunt: None,
                     damage_type: None,
                     table: PLAYER_TABLE.to_owned(),
                     block_stamina_mod: 0.0,
                     blockable: true,
+                    ranged: false,
                     category: DamageCategory::Physical,
                     affix: None,
                     backstab: true,
@@ -2558,12 +3751,15 @@ mod tests {
                     power_level: 0,
                     hit_stun: 0,
                     creature_hit_stun: 0,
+                    creature: CreatureHit::default(),
                     stagger_mod: 0.0,
                     stun_breakout: 0.0,
-                    pull: PullRow::default(),
+                    forced: false,
+                    ignores_shields: false,
+                    impact: ImpactRow::default(),
                 })
                 .to_vec(),
-            vision_offsets: vec![("Beast".to_owned(), VISION_OFFSET)],
+            stealth_senses: vec![("Beast".to_owned(), STEALTH_SENSES)],
             player_health: vec![("Player".to_owned(), PLAYER_HEALTH)],
             categories: Vec::new(),
         }
@@ -2590,6 +3786,7 @@ mod tests {
                 health: POTION_HEAL,
                 health_share: POTION_SHARE,
                 use_tag: "Potion".to_owned(),
+                script: lowercase_crc32("PotionHeal"),
             })
         );
         assert_eq!(
@@ -2727,21 +3924,28 @@ mod tests {
         ));
     }
 
+    /// build 25810808: `Boss_Breath` and 726 other rows have `IgnoreInvulnerable`
+    #[test]
+    fn a_row_says_that_its_hit_ignores_shields() {
+        const BREATH: &str = "Boss_Breath";
+        let mut source = source();
+        source.attacks.push(AttackRow {
+            damage_id: BREATH.to_owned(),
+            ignores_shields: true,
+            ..source.attacks[0].clone()
+        });
+        let data = CombatData::build(source, &rows()).expect("data");
+        assert!(data.ignores_shields(RowKey::of(PLAYER_TABLE, BREATH)));
+        assert!(!data.ignores_shields(RowKey::of(PLAYER_TABLE, LIGHT)));
+    }
+
     #[test]
     fn a_weapon_finds_its_stance() {
         let stance = Stance {
             tags: "1H_Melee,Sword".to_owned(),
             light: None,
-            light_from_ms: 0,
-            heavy_from_ms: None,
             heavy: None,
-            charged_at_ms: None,
             charged: None,
-            charge_motion: None,
-            light_when_not_held: false,
-            dodge_invulnerable_ms: Some([0, 500]),
-            sheathe_ms: None,
-            uses: Vec::new(),
             combo: Vec::new(),
             variants: Vec::new(),
             aimed: None,
@@ -2904,6 +4108,19 @@ mod tests {
     }
 
     #[test]
+    fn a_variant_that_names_another_row_counts_before_its_own_base_row() {
+        const DOUBLE: &str = "Boar_Double";
+        let mut source = source();
+        source.base_types.push((DOUBLE.to_owned(), MobType::PLAIN));
+        source.variants.extend([
+            (DOUBLE.to_owned(), "Boar_20".to_owned()),
+            (DOUBLE.to_owned(), DOUBLE.to_owned()),
+        ]);
+        let data = CombatData::build(source, &rows()).expect("data");
+        assert_eq!(data.mob_type(lowercase_crc32(DOUBLE)), Some(&boar()));
+    }
+
+    #[test]
     fn levels_are_read_by_level() {
         let data = data();
         assert_eq!(
@@ -2947,15 +4164,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_creature_type_has_no_vision_offset() {
+    fn stealth_hides_from_the_creature_types_of_the_table() {
         let data = data();
-        assert_eq!(data.vision_offset(Some("Beast")), VISION_OFFSET);
-        assert_eq!(data.vision_offset(Some("Dragon")), 0.0);
-        assert_eq!(data.vision_offset(None), 0.0);
+        assert_eq!(data.stealth_senses(Some("Beast")), Some(STEALTH_SENSES));
+        assert_eq!(data.stealth_senses(Some("Dragon")), None);
+        assert_eq!(data.stealth_senses(None), None);
     }
 
     #[test]
-    fn a_weapon_item_has_the_item_classes_of_its_row_and_no_cage_without_one() {
+    fn a_weapon_item_has_the_item_classes_of_its_row() {
         let data = CombatData::build(source(), &rows()).expect("data");
         assert!(
             data.weapon_item_classes("1hswordt1")
@@ -2963,13 +4180,6 @@ mod tests {
                 .any(|class| class == "Sword")
         );
         assert!(data.weapon_item_classes("NoSuchItem").is_empty());
-        assert!(data.player_cage().lists.is_empty());
-        let cage = PlayerCage {
-            aliases: vec!["Attack".to_owned()],
-            ..PlayerCage::default()
-        };
-        let data = data.with_player_cage(Arc::new(cage), Arc::default());
-        assert_eq!(data.player_cage().aliases, ["Attack"]);
     }
 
     #[test]
@@ -2989,5 +4199,124 @@ mod tests {
         );
         assert_eq!(data.ranged_profile_of_item("1hSwordT1"), None, "no profile");
         assert_eq!(data.ranged_profile_of_item("NoSuchItem"), None);
+    }
+
+    /// `Legion_Inspire_Buff` and its affix as build 25810808 has them.
+    #[test]
+    fn an_effect_with_on_hit_damage_has_its_affix() {
+        use ColumnKind::{Boolean, Number, String as Text};
+        const EFFECT: &str = "Legion_Inspire_Buff";
+        let affixes = sheet(
+            "AffixStatData",
+            &[
+                ("StatusID", Text),
+                ("DamagePercentage", Number),
+                ("DamageType", Text),
+                ("IsAdditiveDamage", Boolean),
+            ],
+            &[&["AI_CorruptionDMG_10_Additive", "0.1", "Slash", "1"]],
+        );
+        let effects = serde_json::json!([
+            { "status_id": EFFECT, "on_hit_affixes": "AI_CorruptionDMG_10_Additive" },
+            { "status_id": "No_Affix" },
+        ]);
+        let tables = Tables {
+            damage_type_data: vec![Table::fill("types", &slash_and_thrust()).expect("types")],
+            affix_stat_data: vec![Table::fill("affixes", &affixes).expect("affixes")],
+            status_effect_data: vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: serde_json::from_value(effects).expect("rows"),
+            }],
+            ..Tables::default()
+        };
+        let affix = AffixDamage {
+            share: 0.1,
+            damage_type: 4,
+            category: DamageCategory::Physical,
+            additive: true,
+        };
+        let effect_affixes = CombatSource::from_tables(&tables).effect_affixes;
+        assert_eq!(effect_affixes, [(EFFECT.to_owned(), affix)]);
+        let data = CombatData::build(
+            CombatSource {
+                effect_affixes,
+                ..source()
+            },
+            &rows(),
+        )
+        .expect("data");
+        assert_eq!(data.effect_affixes(), [(lowercase_crc32(EFFECT), affix)]);
+    }
+
+    /// the shape of `PerkID_Gem_IceWard4` (build 25810808: `ABSIce` 0.04, no scale by gear
+    /// score); retail 3601: each worn copy adds
+    #[test]
+    fn worn_ward_gems_add_by_damage_type() {
+        use ColumnKind::{Number, String as Text};
+        const GEM: &str = "PerkID_Gem_Test";
+        const OPEN_WORLD_WARD: &str = "PerkID_Open_World_Ward";
+        const GEAR_SCORE: u32 = 800;
+        const SLASH: u8 = 4;
+        const THRUST: u8 = 5;
+        let affixes = sheet(
+            "AffixStatData",
+            &[("StatusID", Text), ("ABSSlash", Number)],
+            &[&["Test_Ward", "0.04"], &["No_Ward", ""]],
+        );
+        let perks = serde_json::json!([
+            { "perk_id": GEM, "affix": "test_ward", "channel": 0, "condition_event": "", "perk_type": "Gem" },
+            { "perk_id": "PerkID_Other", "affix": "No_Ward", "channel": 0, "condition_event": "", "perk_type": "Gem" },
+            { "perk_id": OPEN_WORLD_WARD, "affix": "Test_Ward", "channel": 0, "condition_event": "", "perk_type": "Generated", "only_in_open_world": true },
+        ]);
+        let tables = Tables {
+            damage_type_data: vec![Table::fill("types", &slash_and_thrust()).expect("types")],
+            affix_stat_data: vec![Table::fill("affixes", &affixes).expect("affixes")],
+            perk_data: vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: serde_json::from_value(perks).expect("rows"),
+            }],
+            ..Tables::default()
+        };
+        let perk_wards = CombatSource::from_tables(&tables).perk_wards;
+        assert_eq!(perk_wards.len(), 2);
+        let data = CombatData::build(
+            CombatSource {
+                perk_wards,
+                ..source()
+            },
+            &rows(),
+        )
+        .expect("data");
+        let worn = [(GEM, GEAR_SCORE), (GEM, GEAR_SCORE), ("PerkID_Other", 1)];
+        for in_open_world in [true, false] {
+            let ward = data.worn_ward(&worn, SLASH, in_open_world);
+            assert!((ward - 0.08).abs() < 1e-9, "a gem works in every place");
+        }
+        assert_eq!(data.worn_ward(&worn, THRUST, true), 0.0);
+        assert_eq!(data.worn_ward(&[], SLASH, true), 0.0);
+        let open_world_only = [(OPEN_WORLD_WARD, GEAR_SCORE)];
+        assert!((data.worn_ward(&open_world_only, SLASH, true) - 0.04).abs() < 1e-9);
+        assert_eq!(data.worn_ward(&open_world_only, SLASH, false), 0.0);
+    }
+
+    #[test]
+    fn an_ammo_item_has_its_damage_factor() {
+        let data = CombatData::build(source(), &rows()).expect("data");
+        assert_eq!(
+            data.ammo_damage(&SHOT_AMMO.to_uppercase()),
+            SHOT_AMMO_DAMAGE
+        );
+        assert_eq!(data.ammo_damage("NoSuchAmmo"), PLAIN_MOD);
+    }
+
+    #[test]
+    fn only_a_weapon_that_shoots_ammo_has_the_default_ammo_s_factor() {
+        const ARROW_DAMAGE: f64 = 1.2;
+        let ammo = [("DefaultArrow".to_owned(), ARROW_DAMAGE)];
+        assert_eq!(default_ammo_damage(&ammo, Some("arrow")), ARROW_DAMAGE);
+        assert_eq!(default_ammo_damage(&ammo, Some("Thrown")), PLAIN_MOD);
+        assert_eq!(default_ammo_damage(&ammo, None), PLAIN_MOD, "a fire staff");
     }
 }

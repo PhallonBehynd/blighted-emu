@@ -1,9 +1,9 @@
 # PhallonWorld changes
 
 A changed version of Blighted Emu (https://github.com/BlightedEmu/blighted-emu), from commit
-1d0f8fcd4a282c55a7418c93341e8afbc219ad36. Changed in December 2026. The licences are unchanged:
-AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact changes are
-the commits of this branch.
+bbb25cd1. Changed in December 2026. The licences are unchanged:
+AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact changes are in
+`phallonworld.patch`.
 
 - Region goals: three PvP faction missions and a War Board take a region; duels settle contests.
 - Town crafting stations show their buildings and work; town project, inn and quest fixes.
@@ -63,7 +63,7 @@ the commits of this branch.
 - Linux: `bins/launcher/linux` has the installer; the launcher finds the certificate files of Fedora and openSUSE too.
 - A fight is not left beside its enemy, stones turn by standing near them, running enemies step around bodies, enemies
   without a model show a relative's.
-- A body whose climb ends inside a rock comes out on its top; the walls that a cannon breaks hold nobody; a shrine hides
+- A body whose climb ends inside a rock comes out on its top; a shrine hides
   its visitors from enemies; furniture is placed from the storage; a login inside an own house keeps its door working;
   event azoth is paid; a mission's containers count in its expedition only; a fishing action the client dropped ends.
 - Combat: a perk that names several abilities turns on each; a worn perk's gear score scales its own numbers; abilities that a
@@ -114,4 +114,45 @@ the commits of this branch.
 - A recovery code gets a player back into an account in the launcher (global migration 0014, `password_recovery.rs`).
 - A downed player gives up with the game's own key; a player's loot bags stay its own after a new login; the musket's heavy shots and
   the bow's Penetrating Shot go through bodies (`PIERCING_ATTACKS` in `projectile.rs`); empty charm sockets of one kind can repeat.
+- A perk charm takes the place of a charm of its own socket type; an upgrade or repair of a worn item reads
+  its paperdoll slot; gem setting pins give a craft a second gem socket.
+- Joined with BlightedEmu bbb25cd1 (December 28, 2026); enemy stuns are shorter for a small expedition party.
+- The Den of Mirrors opens to a player who stands still beside its bookcase or a mirror (`mirror_room.rs`); a craft that makes
+  nothing still announces the change of its materials.
+- The way out of the Old Warrior's trial is open for five minutes; a bag above its limit slows the player by its weight, to 30% at
+  the least; the whole way up to a mirror counts, and the Moonscale Door lets a player back in.
+- Loot tables with a bias lean to the weapon kinds and armor weights that the player wears; a gear set keeps the weapon masteries
+  of its weapons; the PvP track sells perk charms in place of artifacts (`ARTIFACT_CHARMS`); fishing hotspots are found by their
+  own number, run empty after 30, 20 or 10 fish and come back; a thrown dagger looks like one; bait from one of five flints.
+- An owned house is found again by its place when its plot card has a new id (`rebind_homes`).
+- The enemies of a world boss event notice players by their own senses; heartbeats and inputs of a gateway count under load.
+- The world boss events of Ebonscale Reach stand at another place (`MOVED_SITES`).
+- Experience earned while flagged for PvP pays azoth salt (`give_flagged_salt`).
+- Past level 70 the other players are sent the veteran level (`veteran_level_of`), which the launcher's changed copy of the name plate shows in a laurel.
+- Veteran levels pay gold, umbral shards and charm caches once each, and give luck, damage and titles (`world/veteran.rs`, `VETERAN_TITLES`).
+- A list of enemy families with plus signs between is read too (Ultimate Combat Trophy).
+- The player's own game is told its veteran level in an unused progression (`SHOWN_LEVEL`), and menus and player cards get the level with the veteran levels on top (`listed_level_of`); the launcher's changed copies of four game scripts show it in a laurel.
+- A catch gives fishing experience by the tier of the worn pole (`pole_experience_scale`).
+- Later BlightedEmu fixes: house plot doors, walls and enter screen, bait window, trial timer, staff coins.
+- Three fixes of the fork RinesThaix: fishing task counts, pending rewards, title unlocks.
 - The launcher's changed copy of the game puts skins on daggers and opens the dye screen for a worn weapon (`patch_client.rs`).
+- Player reports of 2026-12-29: a login inside an expedition keeps the quests' game mode; tombs of
+  Brimstone give their offerings through a shut lid; a charm goes into an empty slot of its kind
+  first; a fight whose start another quest step skipped still begins; riders show their mounts to
+  others again; standing beside an arcane well of the Starstone Barrows uses it; an invite inside the
+  own group shows the group again.
+- A charm goes into exactly the slot the player selected. A charm it overwrites comes back by a chance
+  of 50 %; else the player gets materials of its recipe: the seal or matrix by a chance of 50 %, and
+  up to 95 % of each other material.
+- The merchant sells every gathered material of the recipes, priced by the time it takes to gather it, and
+  buys them back at `[gathered] buy_share` of that price; an item of `[crafted.item_value]` has one price
+  for every crafting level and rarity: its materials, both trading taxes and 10 % (`config/market.toml`).
+- Territory standing cards of trading tax, gathering speed and standing gain work in their territory:
+  5 % for the first, 0.9 of the one before for each later one (`standing_bonus_share`).
+- The property tax standing card lowers the weekly tax of a house in its territory by the same shares.
+- Dyes in a storage are no longer sent to the client as usable dyes.
+- Less work per tick: boss phases only for events with such a mob; a freed or kept fort or tower is stored.
+- A normal expedition or raid holds the loot tags of its game mode, as a mutated one did: its own gear and materials drop.
+- The table of a game event's item reward is rolled with the event's loot tags; the Hive of Gorgons pays at its last boss.
+- The launcher has a button for the community's item database (`NW_LAUNCHER_BUILT_IN_DATABASE`).
+- The launcher's changed copy of the game has a minimap beside the compass, with rows in the settings and a place in the HUD editor.

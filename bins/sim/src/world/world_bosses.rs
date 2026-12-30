@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
 use nw_world::dungeon_scripts::LevelScript;
+use nw_world::records::VitalsSpawn;
 use uuid::Uuid;
 
 use super::dungeon_script::DungeonRun;
@@ -40,6 +41,14 @@ const SCALED_EVENTS: [&str; 1] = ["WorldEvent_SpawnGroup_Soulwarden"];
 /// The share of a world boss's help that a [`SCALED_EVENTS`] event gives (user, 2026-12-27: with
 /// all of it "too easy", half of it).
 const EVENT_HELP: f64 = 0.5;
+/// How far from the middle of a running event the mobs that live there leave, and their spawners
+/// stop, metres. Observed (data): each event places `slices/worldboss/worldboss_ai_destroy` as it
+/// starts, whose `AI_Destroy` and detectors of `AICast` and `Spawner` have this radius. The user's
+/// rule too (2026-12-28): the usual enemies leave for the event and come back after it.
+const CLEARED_M: f32 = 40.0;
+/// The sites whose events stand at another place than the game's, with the new middle (user
+/// 2026-12-29: Ebonscale Reach from the hill at (7086, 5083) to the flat shore where they stood).
+const MOVED_SITES: [(&str, [f32; 3]); 1] = [("EBONSCALEREACH", [7271.606, 5017.979, 41.0625])];
 /// The start of the name of a world boss encounter; its site and boss follow.
 const NAME_PREFIX: &str = "WorldBoss_SpawnGroup_";
 const MS_PER_MINUTE: u64 = 60_000;
@@ -108,6 +117,39 @@ const ROTATION: [BossRow; 7] = [
 /// The site and the boss of encounter `name`; `None` for no world boss encounter.
 fn site_and_boss(name: &str) -> Option<(&str, &str)> {
     name.strip_prefix(NAME_PREFIX)?.rsplit_once('_')
+}
+
+/// Moves the events of [`MOVED_SITES`] in `script`: their middles, their areas and the places
+/// they spawn at, all by the same way. How many it moved.
+pub(super) fn move_sites(script: &mut LevelScript) -> usize {
+    let mut moved = 0;
+    for encounter in &mut script.encounters {
+        let Some((site, _)) = site_and_boss(&encounter.name) else {
+            continue;
+        };
+        let Some((_, middle)) = MOVED_SITES.iter().find(|(name, _)| *name == site) else {
+            continue;
+        };
+        let way: [f32; 3] = std::array::from_fn(|axis| middle[axis] - encounter.position[axis]);
+        encounter.position = *middle;
+        if let Some(area) = &mut encounter.detector {
+            for (row, by) in area.place.iter_mut().zip(way) {
+                row[3] += by;
+            }
+        }
+        let places = encounter
+            .stages
+            .iter_mut()
+            .flat_map(|stage| &mut stage.spawns)
+            .flat_map(|spawn| &mut spawn.locations);
+        for place in places {
+            for (axis, by) in place.iter_mut().zip(way) {
+                *axis += by;
+            }
+        }
+        moved += 1;
+    }
+    moved
 }
 
 /// Whether the hits at encounter `name` scale as a world boss's ([`SCALED_EVENTS`]).
@@ -214,6 +256,19 @@ pub(super) struct WorldBosses {
 }
 
 impl WorldBosses {
+    /// The indexes of the level's `spawns` that stand empty while an event runs ([`CLEARED_M`]).
+    pub(super) fn cleared(&self, spawns: &[VitalsSpawn]) -> HashSet<u32> {
+        if self.fight.encounter.is_none() {
+            return HashSet::new();
+        }
+        let middle = place(self.fight.at);
+        (0..)
+            .zip(spawns)
+            .filter(|(_, spawn)| place(spawn.position).horizontal_distance(middle) <= CLEARED_M)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     /// The encounter of `script` that is up at `unix_ms`, open or not yet.
     fn next(&self, script: &LevelScript, unix_ms: u64, first_week_unix_s: u64) -> Option<usize> {
         let row = self
@@ -268,11 +323,15 @@ impl SimWorld {
                 Self::is_world_boss(&encounter.name) && run.is_running(*index)
             });
         let Some((index, encounter)) = running else {
+            if self.world_bosses.fight.encounter.is_some() {
+                self.recheck_timed_spawns();
+            }
             self.world_bosses.fight = Fight::default();
             return;
         };
         if self.world_bosses.fight.encounter != Some(index) {
             tracing::info!(encounter = %encounter.name, "world boss event started");
+            self.recheck_timed_spawns();
             self.world_bosses.fight = Fight {
                 encounter: Some(index),
                 row: row_of(&encounter.name),
@@ -663,6 +722,7 @@ impl WorldBossRules {
             enabled: self.enabled,
             player_damage_power: self.player_damage_power,
             enemy_damage_power: self.enemy_damage_power,
+            ..PartyScaling::default()
         }
         .factors(helpers, self.full_group)
     }
@@ -728,6 +788,46 @@ mod tests {
         assert_eq!(at(6, 0), "Spriggan");
         assert_eq!(at(7, 0), "Mammoth");
         assert_eq!(ROTATION[week_of(0, FIRST_S)].name, "Mammoth", "before it");
+    }
+
+    /// User 2026-12-29: all 12 Ebonscale Reach events stand around the place they chose; each
+    /// spawn keeps its distance from the middle, and no other event moves.
+    #[test]
+    fn the_real_ebonscale_events_stand_at_their_new_place() {
+        use nw_world::dungeon_scripts::{DungeonScripts, OPEN_WORLD_LEVEL};
+        const EVENTS: usize = 12;
+        const NEAR_M: f32 = 0.01;
+        let scripts =
+            DungeonScripts::load(&nw_content::layout::repo_layout()).expect("dungeon scripts");
+        let before = scripts.game_mode(OPEN_WORLD_LEVEL).expect("open world");
+        let mut after = before.clone();
+        assert_eq!(move_sites(&mut after), EVENTS);
+        let middle = MOVED_SITES[0].1;
+        let mut spawns = 0;
+        for (old, new) in before.encounters.iter().zip(&after.encounters) {
+            if !old.name.starts_with("WorldBoss_SpawnGroup_EBONSCALEREACH_") {
+                assert_eq!(old, new);
+                continue;
+            }
+            assert_eq!(new.position, middle, "{}", new.name);
+            let area = new.detector.as_ref().expect("an area").place_m();
+            assert!(place(area).distance(place(middle)) < NEAR_M);
+            let places = |encounter: &nw_world::dungeon_scripts::Encounter| -> Vec<[f32; 3]> {
+                encounter
+                    .stages
+                    .iter()
+                    .flat_map(|stage| &stage.spawns)
+                    .flat_map(|spawn| spawn.locations.clone())
+                    .collect()
+            };
+            for (was, is) in places(old).into_iter().zip(places(new)) {
+                let off = |at: [f32; 3], from: [f32; 3]| place(at).distance(place(from));
+                assert!((off(was, old.position) - off(is, middle)).abs() < NEAR_M);
+                assert!(off(is, middle) < CLEARED_M + 5.0, "{} {is:?}", new.name);
+                spawns += 1;
+            }
+        }
+        assert_eq!(spawns, 740);
     }
 
     #[test]
@@ -823,6 +923,23 @@ mod tests {
         }
         world.world_bosses.scaled.clear();
         assert_eq!(world.world_boss_factor(PLAYER, MOB), 1.0);
+    }
+
+    /// The user, 2026-12-28: the usual enemies of the place go for the event and come back after.
+    #[test]
+    fn the_spawns_of_the_place_stand_empty_only_while_the_event_runs() {
+        const AT: [f32; 3] = [100.0, 200.0, 50.0];
+        let spawns = [0.0, 39.0, 41.0].map(|away| VitalsSpawn {
+            position: [AT[0] + away, AT[1], AT[2] + away],
+            ..VitalsSpawn::default()
+        });
+        let mut bosses = WorldBosses::default();
+        bosses.fight.at = AT;
+        assert!(bosses.cleared(&spawns).is_empty(), "no event runs");
+        bosses.fight.encounter = Some(0);
+        assert_eq!(bosses.cleared(&spawns), HashSet::from([0, 1]));
+        bosses.fight = Fight::default();
+        assert!(bosses.cleared(&spawns).is_empty(), "they come back");
     }
 
     #[test]

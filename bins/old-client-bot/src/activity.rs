@@ -1743,7 +1743,8 @@ fn ask_remote_entry(what: String, game_mode: u32) -> Step {
 }
 
 /// Whether the arena answer `body` of type `type_index` says yes: a 5038 that allows the game
-/// mode, a 6776 with `Success`. `Err` names the answer that says no, or why it does not read.
+/// mode, a 6776 with `Success`, a 2392 of a started fight. `Err` names the answer
+/// that says no, or why it does not read.
 ///
 /// # Errors
 ///
@@ -1755,6 +1756,9 @@ pub fn arena_verdict(type_index: u64, body: &[u8]) -> Result<(), String> {
             | ArenaServerMsg::ActivateResult {
                 response: ActivateResponse::Success,
                 ..
+            }
+            | ArenaServerMsg::KeyArenaActivateResult {
+                activated: true, ..
             },
         ) => Ok(()),
         Ok(ArenaServerMsg::RemoteInteractResult { .. }) => {
@@ -1762,6 +1766,9 @@ pub fn arena_verdict(type_index: u64, body: &[u8]) -> Result<(), String> {
         }
         Ok(ArenaServerMsg::ActivateResult { response, .. }) => {
             Err(format!("the activation answered {response:?}"))
+        }
+        Ok(ArenaServerMsg::KeyArenaActivateResult { .. }) => {
+            Err("the key arena did not start".to_owned())
         }
         Err(error) => Err(format!("the arena answer does not read: {error}")),
     }
@@ -2669,7 +2676,6 @@ pub(crate) fn siege_points(
     let fort = data
         .war_forts
         .fort(territory)
-        .filter(|fort| !fort.is_invasion_fort())
         .ok_or_else(|| format!("no war fort with capture points in territory {territory}"))?;
     let mut points: Vec<_> = fort.points.iter().collect();
     points.sort_by_key(|point| (point.number == CLAIM_POINT_NUMBER, point.number));

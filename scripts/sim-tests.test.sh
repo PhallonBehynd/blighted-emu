@@ -20,8 +20,8 @@ readonly FAST_LIMIT_S=120
 readonly SLOW_LIMIT_S=900
 readonly BUILD_LIMIT_S=900
 readonly HANG_S=30
-readonly DEFAULT_MEMORY_MAX="8G"
-readonly DEFAULT_SWAP_MAX="0"
+readonly ROOMY_CAPS="17G 0"
+readonly TIGHT_CAPS="8G 0"
 
 work_dir="$(mktemp -d)"
 trap 'rm -rf "$work_dir"' EXIT
@@ -96,26 +96,33 @@ expect "more than one filterset is a usage error" \
 
 output="$(NW_TEST_WALK_MAP=1 CARGO_LOW_CARGO="$fake_cargo" run fast 2>/dev/null)"
 expect "fast runs every test but the slow group" \
-  "$([[ "$output" == *"--profile sim"*"-E (not group(sim-slow)) & (all())"* ]] && echo yes)"
+  "$([[ "$output" == *"--profile sim"*"-E (not (group(sim-slow) | group(sim-script-sweep))) & (all())"* ]] && echo yes)"
 
 output="$(CARGO_LOW_CARGO="$fake_cargo" run fast 'test(/jump/)' 2>/dev/null)"
 expect "a filterset narrows the group" \
-  "$([[ "$output" == *"-E (not group(sim-slow)) & (test(/jump/))"* ]] && echo yes)"
+  "$([[ "$output" == *"-E (not (group(sim-slow) | group(sim-script-sweep))) & (test(/jump/))"* ]] && echo yes)"
 expect "fast runs with the walk map off" "$([[ "$output" == *"walk map: off"* ]] && echo yes)"
 expect "fast runs on the sim-test build" \
   "$([[ "$output" == *"nextest run"*"--cargo-profile sim-test"* ]] && echo yes)"
-expect "the memory cap defaults to 8G with no swap" \
-  "$([[ "$output" == *"caps: $DEFAULT_MEMORY_MAX $DEFAULT_SWAP_MAX"* ]] && echo yes)"
+
+echo "MemAvailable:   25165824 kB" > "$work_dir/roomy"
+output="$(SIM_TESTS_MEMINFO="$work_dir/roomy" CARGO_LOW_CARGO="$fake_cargo" run fast 2>/dev/null)"
+expect "24 GB free give 17G with no swap and twelve tests at once" \
+  "$([[ "$output" == *"-j 12 "*"caps: $ROOMY_CAPS"* ]] && echo yes)"
+echo "MemAvailable:   25165823 kB" > "$work_dir/tight"
+output="$(SIM_TESTS_MEMINFO="$work_dir/tight" CARGO_LOW_CARGO="$fake_cargo" run fast 2>/dev/null)"
+expect "less free memory gives 8G with no swap and five tests at once" \
+  "$([[ "$output" == *"-j 5 "*"caps: $TIGHT_CAPS"* ]] && echo yes)"
 
 output="$(CARGO_LOW_CARGO="$fake_cargo" run slow 2>/dev/null)"
 expect "slow runs the slow group" \
-  "$([[ "$output" == *"-E (group(sim-slow)) & (all())"* ]] && echo yes)"
+  "$([[ "$output" == *"-E ((group(sim-slow) | group(sim-script-sweep))) & (all())"* ]] && echo yes)"
 expect "slow runs with the walk map off, then on" \
   "$([[ "$output" == *"walk map: off"*"walk map: 1"* ]] && echo yes)"
 
 output="$(CARGO_LOW_CARGO="$fake_cargo" run fast 2>/dev/null)"
 expect "the test build runs before the tests" \
-  "$([[ "$output" == *"nextest run"*"--no-run"*"-E (not group(sim-slow))"* ]] && echo yes)"
+  "$([[ "$output" == *"nextest run"*"--no-run"*"-E (not (group(sim-slow) | group(sim-script-sweep)))"* ]] && echo yes)"
 
 output="$(PATH="$fake_bin:$PATH" CARGO_LOW_CARGO="$fake_cargo" run fast 2>/dev/null)"
 expect "the build and the fast run have their own limits" \
@@ -137,6 +144,18 @@ SIM_TESTS_BUILD_LIMIT_S="$SHORT_LIMIT_S" CARGO_LOW_CARGO="$hung_cargo" run fast 
   || actual=$?
 expect "a build past its time limit is stopped" \
   "$([[ "$actual" -eq "$EXIT_TIMEOUT" ]] && echo yes)"
+
+# Another build holds the lock past the run's limit; the run waits for it, then passes.
+lock_hold_s=$((SHORT_LIMIT_S + 2))
+flock "$work_dir/lock" sleep "$lock_hold_s" &
+holder=$!
+while flock -n "$work_dir/lock" true; do sleep 0.1; done
+actual=0
+SIM_TESTS_LIMIT_S="$SHORT_LIMIT_S" SIM_TESTS_BUILD_LIMIT_S="$SHORT_LIMIT_S" \
+  CARGO_LOW_CARGO="$fake_cargo" run fast >/dev/null 2>&1 || actual=$?
+wait "$holder"
+expect "the time limits do not count the wait for the build lock" \
+  "$([[ "$actual" -eq 0 ]] && echo yes)"
 
 if [[ "$failures" -ne 0 ]]; then
   echo "$failures failed"

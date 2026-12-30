@@ -9,12 +9,41 @@
 //! the stat key (one byte) and holds the multiplier in ten-thousandths (big-endian) and a flag;
 //! the other two maps are keyed by a big-endian `u32` and hold one (meanings Unknown).
 
-use crate::keyed_list::KeyedList;
+use crate::keyed_list::{KeyedList, MapChange};
+use crate::payload::{BundleMember, MemberState};
 use crate::slots::{children_mask, read_children, read_slot_byte, write_known_children};
 use crate::wire::{MessageError, Reader, Writer};
 
 /// Type index of `MB::StatMultiplierTableComponentReplicatedState` (component 43).
 pub const STAT_MULTIPLIER_TABLE_TYPE_INDEX: u64 = 1525;
+/// The player component that holds the table.
+pub const STAT_MULTIPLIER_TABLE_COMPONENT: u64 = 43;
+/// The multiplier of a stat that nothing changes: 1.0 in ten-thousandths.
+pub const PLAIN_STAT_MULTIPLIER: u32 = 10_000;
+/// The key of the most health.
+pub const MAX_HEALTH_STAT: u8 = 1;
+/// The key of the speed of a walk (`MoveSpeedMod`, client enum `FUN_143ff1970`).
+pub const MOVE_SPEED_STAT: u8 = 0x34;
+/// The key of the speed of a sprint (`SprintSpeedMod`, client enum `FUN_143ff1970`).
+pub const SPRINT_SPEED_STAT: u8 = 0x35;
+
+/// The multiplier `factor` in ten-thousandths, at least 0.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a cast of a rounded value stays in the range of its type"
+)]
+pub fn stat_multiplier(factor: f64) -> u32 {
+    (factor * f64::from(PLAIN_STAT_MULTIPLIER)).round() as u32
+}
+
+/// `value` times `multiplier` ten-thousandths, rounded up
+/// (retail `maxHealth`: 26,083 at 17,999 is 46,947, 9,778 at 12,500 is 12,223).
+pub fn multiplied(value: u32, multiplier: u32) -> u32 {
+    let whole =
+        (u64::from(value) * u64::from(multiplier)).div_ceil(u64::from(PLAIN_STAT_MULTIPLIER));
+    u32::try_from(whole).unwrap_or(u32::MAX)
+}
 
 const FIELD: &str = "stat multiplier table";
 const SLOTS: u8 = 4;
@@ -67,6 +96,44 @@ pub struct StatMultiplierTableState {
 }
 
 impl StatMultiplierTableState {
+    /// The own player's new multipliers `changes` (stat key, ten-thousandths), at `version`.
+    pub fn own_changes(version: u64, changes: &[(u8, u32)]) -> Self {
+        let changes = changes
+            .iter()
+            .enumerate()
+            .map(|(index, &(key, value))| MapChange {
+                key,
+                version: Some(if index == 0 { version } else { 0 }),
+                value: Some(StatMultiplier { value, flag: false }),
+            })
+            .collect();
+        Self {
+            multipliers: Some(KeyedList::Changes(changes)),
+            ..Self::default()
+        }
+    }
+
+    /// What others get of a creature whose most health is `multiplier` ten-thousandths of its
+    /// `HealthMax`: the whole map (Observed: 500 of the 504 states of 10 retail recordings).
+    pub fn remote_max_health(version: u64, multiplier: u32) -> Self {
+        let health = StatMultiplier {
+            value: multiplier,
+            flag: true,
+        };
+        Self {
+            remote_multipliers: Some(KeyedList::full(version, vec![(MAX_HEALTH_STAT, health)])),
+            ..Self::default()
+        }
+    }
+
+    /// The own player's bundle member of this state.
+    pub const fn own_member(self) -> BundleMember {
+        BundleMember {
+            component: STAT_MULTIPLIER_TABLE_COMPONENT,
+            state: MemberState::StatMultiplierTable(self),
+        }
+    }
+
     /// Reads the state from the bundle path.
     ///
     /// # Errors
@@ -209,6 +276,32 @@ mod tests {
     }
 
     #[test]
+    fn the_most_health_of_a_creature_is_written_as_retail_writes_it() {
+        let mut writer = Writer::new();
+        StatMultiplierTableState::remote_max_health(8, 10_799)
+            .write(&mut writer)
+            .expect("writes");
+        assert_eq!(writer.finish(), bytes("0401000108010100002a2f01"));
+    }
+
+    /// The `HealthMax`, the multiplier and the `maxHealth` of retail cards; the last one is
+    /// 70,253.58 before it is rounded.
+    #[test]
+    fn the_most_health_with_a_multiplier_is_rounded_up() {
+        for (plain, multiplier, most) in [
+            (26_083, 17_999, 46_947),
+            (9_778, 12_500, 12_223),
+            (13_370, 12_500, 16_713),
+            (69_558, 10_100, 70_254),
+            (9_778, PLAIN_STAT_MULTIPLIER, 9_778),
+        ] {
+            assert_eq!(multiplied(plain, multiplier), most);
+        }
+        assert_eq!(stat_multiplier(1.0 + 0.25), 12_500);
+        assert_eq!(stat_multiplier(-0.5), 0);
+    }
+
+    #[test]
     fn a_change_of_the_own_table_and_its_word_maps_read_and_write_back() {
         // One delta entry (mask bit set) for stat 9 at version 9, then two full word maps.
         let state = decoded("02070101090109000027100100010300000103010000000700000002");
@@ -224,6 +317,37 @@ mod tests {
             }]))
         );
         assert_eq!(state.xp_increases, Some(KeyedList::full(3, vec![(7, 2)])));
+    }
+
+    /// Retail bodies: `Playthrough_Part_14` ledger offset 7556578 (a road boost starts) and
+    /// 7588071 (it ends), `NH-MSQ-1` offset 2927833 (both speeds change).
+    #[test]
+    fn a_change_of_speed_is_written_as_retail_writes_it() {
+        const BOOST_VERSION: u64 = 0x3875;
+        const END_VERSION: u64 = 0x38ab;
+        const BOTH_VERSION: u64 = 0x1f60;
+        let written = |version, changes: &[(u8, u32)]| {
+            let mut writer = Writer::new();
+            StatMultiplierTableState::own_changes(version, changes)
+                .write(&mut writer)
+                .expect("writes");
+            writer.finish()
+        };
+        assert_eq!(
+            written(BOOST_VERSION, &[(SPRINT_SPEED_STAT, 11_500)]),
+            bytes("020101013501b5e100002cec00")
+        );
+        assert_eq!(
+            written(END_VERSION, &[(SPRINT_SPEED_STAT, PLAIN_STAT_MULTIPLIER)]),
+            bytes("020101013501abe20000271000")
+        );
+        assert_eq!(
+            written(
+                BOTH_VERSION,
+                &[(MOVE_SPEED_STAT, 11_000), (SPRINT_SPEED_STAT, 9_500)]
+            ),
+            bytes("020102033401a07d00002af8003501000000251c00")
+        );
     }
 
     #[test]

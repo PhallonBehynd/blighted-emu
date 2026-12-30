@@ -4,12 +4,16 @@
 
 [test-groups]
 # The slow group: tests on the real level and the retail data (mob AI on the real ground, quest
-# walks, the level's boards, stations and doors). About 1.5 to 2.4 GB each.
-sim-slow = { max-threads = 2 }
-# Movement tests on the real level's player ground: about 1.1 GB each.
+# walks, the level's boards, stations and doors) and players on the installed script. About 1.5
+# to 2.4 GB each.
+sim-slow = { max-threads = 3 }
+# The sweeps over the player's whole script and the long clock test of an honest client: 171 to
+# 637 s each (2026-12-25). They run next to the slow group: in its places the run would pass its
+# time limit.
+sim-script-sweep = { max-threads = 4 }
+# Movement tests on the real level's player ground: about 1.3 GB each. Ten at once stood still at
+# the memory cap (2026-12-27): a new test that loads the level belongs in here.
 sim-level = { max-threads = 2 }
-# Tests on the installed runner tables and content bundle: about 0.5 to 1 GB each.
-sim-tables = { max-threads = 6 }
 
 [profile.sim]
 default-filter = "package(sim) | package(nw-sim-core)"
@@ -29,22 +33,25 @@ filter = """package(sim) & (
     | test(=world::dungeon_script::tests::the_real_yonas_retreat_ends_when_its_waves_are_killed)
     | test(=world::item_calls::tests::in_world::a_zero_target_storage_request_opens_the_real_settlements_storage)
     | test(=run::tests::the_open_map_leaves_the_soul_trial_boss_to_its_instance)
-    | test(=world::abilities::tests::runner_path::retail::guard::the_retail_stretches_play_no_worse_than_their_stored_counts)
+    | test(/^world::level_scripts::local_tests::/)
+    | test(/player_drive::/)
 )"""
 test-group = "sim-slow"
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.sim.overrides]]
-filter = """(package(nw-sim-core) & test(/^(character|level_ground)::tests::/) & test(/railing|stairs|table_edge|fault_places/))
-    | (package(sim) & (
-        test(=world::cage::tests::the_ledges_a_player_mantled_live_while_the_server_slid_hold_a_mantle_along_the_keys)
-        | test(=world::cage::tests::the_town_wall_a_player_climbed_live_holds_a_mantle)
-        | test(=world::admin::tests::a_teleport_to_the_prydwen_landmark_lands_on_its_terrain)
-        | test(=world::abilities::tests::the_retail_rain_of_arrows_opens_where_the_look_meets_the_real_ground)
-        | test(=world::abilities::tests::runner_path::retail::the_live_rail_jump_lands_when_the_client_landed_and_never_jumps_again)
-    ))"""
-test-group = "sim-level"
+filter = """(package(nw-sim-core) & test(/^slayer_script::runner::local_data_tests::every_/))
+    | (package(sim) & test(=world::anti_cheat::tests::an_honest_client_with_its_history_and_retail_bursts_counts_nothing))"""
+test-group = "sim-script-sweep"
+slow-timeout = { period = "60s", terminate-after = 13 }
 
 [[profile.sim.overrides]]
-filter = "package(sim) & (test(/^world::abilities::tests::runner_path::retail::/) | test(/^world::mount::tests::runner_flow::/))"
-test-group = "sim-tables"
+filter = """(package(nw-sim-core) & test(/^(character|level_ground|tracking)::tests::/)
+        & test(/scripted|a_fall_|a_runner|a_step_|supported_body|railing|stairs|rubble|ridge|door_post|table_edge|fault_places|fire_cannon|galleon|on_the_ship/))
+    | (package(sim) & (
+        test(=world::admin::tests::a_teleport_to_the_prydwen_landmark_lands_on_its_terrain)
+        | test(=world::abilities::tests::the_retail_rain_of_arrows_opens_where_the_look_meets_the_real_ground)
+        | test(=world::gathering::wall_cannon::tests::the_balls_hit_the_level_where_retail_s_did)
+        | (test(/^world::script_step::/) & test(/ledge|town_wall|climb|leaning_rock/))
+    ))"""
+test-group = "sim-level"

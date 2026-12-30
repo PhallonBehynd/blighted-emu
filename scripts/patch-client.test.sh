@@ -5,12 +5,11 @@ set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly PATCH_SCRIPT="$SCRIPT_DIR/patch-client.py"
-# The tests build a synthetic Bin64 directory and never set up an assets/ sibling
-# with the Lua pak, so every patch-client.py invocation runs the exe-only patch.
-# The full tool is covered end to end by scripts/patch-client-lua.test.sh.
+# --any-build: the synthetic executable is not the client build the tool asks for.
 run_patch() {
-    python3 "$PATCH_SCRIPT" --skip-lua "$@"
+    python3 "$PATCH_SCRIPT" --any-build "$@"
 }
+readonly RECORD_NAME="BlightedNewWorld.patch.json"
 # The verify-setter signature the tool searches for, and the six bytes it replaces.
 readonly SIGNATURE_HEX="8991580100004c898188010000c3"
 readonly NOPS_HEX="909090909090"
@@ -30,11 +29,6 @@ readonly S3_VERIFY_HEX="c684240802000001c744247001000000"
 # The Steam GetTicket function and the start of its ticket handler (stand-in RIP and call offsets).
 readonly GET_TICKET_HEX="40534883ec20488bd9c681e802000001488d0d11111111488d1511111111e811111111""83bbf002000000743d488d0d11111111ff15111111118b93f0020000488b08488b01ff9088000000""488d8b8c03000033d241b8000a0000e811111111c7838803000000000000488d0d11111111""ff151111111133d2488b08488b01ff50708983f00200004883c4205bc3"
 readonly HANDLER_HEX="48895c2410488974241848897c2420554154415541564157488dac2450faffff4881ecb0060000""488bf2488bd94533ff4489bde0050000448b328b7a044488bde0050000488d0511111111""488944244044897c24480f28442440660f7f4424504c8d0511111111488d542450""488d8de0050000e811111111b8020000004438bde00500000f45f8488d0d11111111""443bb3f00200007411"
-# The patched ticket request (from the CMP after the log call): store handle 0, build the response
-# (handle 0, result OK, length 0) at [RSP+0x30], call the handler at VA 0x1400014A0, return, and
-# INT3 to the end of the replaced bytes.
-readonly OFFLINE_TICKET_HEX="c783f002000000000000c744243000000000c744243401000000c744243800000000""488d542430488bcbe8fefeffff4883c4205bc3"
-readonly OFFLINE_TICKET_FILL=53
 # The typed chat site: the name of the chat restriction variable in .rdata, and its creation in
 # .text (LEA RDX,[name] / LEA RCX,[RBP+0x95D8] / CALL / MOV R8B,1 / LEA RDX,[RBP+0x95D8]).
 readonly CHAT_NAME="javelin.social.enable-vpc-restrictions"
@@ -71,10 +65,12 @@ readonly AGID_BUTTON_SITE_OFFSET=$((0x980))
 readonly AGID_ENABLE_FLAG_OFFSET=$((AGID_ENABLE_SITE_OFFSET + 0x15))
 readonly AGID_SECS_IMM_OFFSET=$((AGID_SECS_SITE_OFFSET + 0x15))
 readonly AGID_BUTTON_IMM_OFFSET=$((AGID_BUTTON_SITE_OFFSET + 0x15))
+# The paste filter in .rdata, and the pattern the tool writes over it (NUL to the old length).
+readonly PASTE_FILTER_OFFSET=$((0xD40))
+readonly WIDE_PASTE_FILTER_HEX="$(printf '%s' '[^\x00-\x1f\x7f]+' | xxd -p)00000000000000"
 # Fake PE layout: image base, .text at RVA 0x1000 / file 0x200 (0xA00 bytes, through 0xC00),
 # .rdata at RVA 0x2000 / file 0xC00 (0x200 bytes, through 0xE00).
 readonly SIG_OFFSET=$((0x200))
-readonly SONIC_OFFSET=$((0x220))
 readonly STEAM_OFFSET=$((0x2a0))
 readonly SLOT_OFFSET=$((0xc10))
 readonly CTOR_OFFSET=$((0x300))
@@ -87,7 +83,6 @@ readonly PING_OFFSET=$((0x4c0))
 # The ticket handler and GetTicket sit past the INT3 run the caves use.
 readonly HANDLER_OFFSET=$((0x6a0))
 readonly GET_TICKET_OFFSET=$((0x750))
-readonly TICKET_REQUEST_OFFSET=$((GET_TICKET_OFFSET + 0x23))
 # INT3 padding (0x500..0x6A0, room for five caves): the first cave is at file 0x500, VA
 # 0x140001300.
 readonly CAVE_OFFSET=$((0x500))
@@ -237,6 +232,9 @@ if with_agid == "yes":
     put_bool_creation(int(agid_enable_site), agid_enable_name, int(agid_enable_name_offset), 1)
     put_int32_creation(int(agid_secs_site), agid_secs_name, int(agid_secs_name_offset), 0x0002A300)
     put_int32_creation(int(agid_button_site), agid_button_name, int(agid_button_name_offset), 0x14)
+# The paste filter of the text fields, NUL on each side.
+PASTE_FILTER = rb"[a-zA-Z0-9_ .+=()[\]~-]+"
+image[0xD3F : 0xD40 + len(PASTE_FILTER) + 1] = b"\0" + PASTE_FILTER + b"\0"
 open(path, "wb").write(image)
 PY
 }
@@ -291,11 +289,7 @@ else
   fail "patched copy keeps the Steam function body (got $got)"
 fi
 
-check_bytes "patched GetTicket calls the ticket handler with an empty ticket" \
-  "$TICKET_REQUEST_OFFSET" "$OFFLINE_TICKET_HEX"
-check_bytes "patched GetTicket fills the rest of the request with INT3" \
-  $((TICKET_REQUEST_OFFSET + ${#OFFLINE_TICKET_HEX} / 2)) "$(printf 'cc%.0s' $(seq "$OFFLINE_TICKET_FILL"))"
-check_bytes "patched GetTicket keeps the flag write and the log call" "$GET_TICKET_OFFSET" "${GET_TICKET_HEX:0:70}"
+check_bytes "GetTicket still asks Steam for a ticket" "$GET_TICKET_OFFSET" "$GET_TICKET_HEX"
 check_bytes "the ticket handler is unchanged" "$HANDLER_OFFSET" "$HANDLER_HEX"
 check_bytes "the chat restriction variable starts off" "$((CHAT_FLAG_OFFSET - 2))" "41b000488d95d8950000"
 check_bytes "the shadow account check answers 0" "$((SHADOW_YES_OFFSET - 1))" "b0004883c4205bc3"
@@ -304,6 +298,8 @@ check_bytes "the AGID link cooldown secs variable starts at 0x7FFFFFFF" \
   "$((AGID_SECS_IMM_OFFSET - 2))" "41b8ffffff7f488d9520100000"
 check_bytes "the AGID link button cooldown variable starts at 0x7FFFFFFF" \
   "$((AGID_BUTTON_IMM_OFFSET - 2))" "41b8ffffff7f488d9520100000"
+check_bytes "the paste filter takes any text without control characters" \
+  "$PASTE_FILTER_OFFSET" "$WIDE_PASTE_FILTER_HEX"
 check_bytes "the correction threshold keeps retail's 0.01 m" \
   "$CORRECTION_THRESHOLD_IMM_OFFSET" "0ad7233c"
 check_bytes "the idle horizontal correction threshold keeps retail's 0.3 m" \
@@ -329,6 +325,16 @@ if run_patch "$bin64" --verify >/dev/null; then
   fail "--verify fails when the shadow account yes byte is tampered to 1"
 else
   pass "--verify fails when the shadow account yes byte is tampered to 1"
+fi
+
+# --verify must also fail when the paste filter is the retail one again.
+run_patch "$bin64" >/dev/null
+printf '%s' '[a-zA-Z0-9_ .+=()[\]~-]+' \
+  | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$PASTE_FILTER_OFFSET" conv=notrunc 2>/dev/null
+if run_patch "$bin64" --verify >/dev/null; then
+  fail "--verify fails when the paste filter is tampered back"
+else
+  pass "--verify fails when the paste filter is tampered back"
 fi
 
 # --verify must also fail when any one of the three AGID gate bytes is tampered back.
@@ -405,10 +411,10 @@ fi
 
 no_ticket="$work_dir/no-ticket/Bin64"
 make_bin64 "$no_ticket" yes yes yes no
-if run_patch "$no_ticket" >/dev/null 2>&1 || [[ -e "$no_ticket/BlightedNewWorld.exe" ]]; then
-  fail "missing Steam GetTicket signature is refused"
+if run_patch "$no_ticket" >/dev/null && run_patch "$no_ticket" --verify >/dev/null; then
+  pass "the patch needs no Steam GetTicket signature"
 else
-  pass "missing Steam GetTicket signature is refused"
+  fail "the patch needs no Steam GetTicket signature"
 fi
 
 # 5) Re-running is idempotent: a second patch rebuilds the same copy from the official.
@@ -475,6 +481,163 @@ if run_patch "$no_proxy" >/dev/null; then
   pass "the base patch needs no AWS client set-ups"
 else
   fail "the base patch needs no AWS client set-ups"
+fi
+
+# Runs "$3..." and passes when it fails with the text $2 in its output.
+check_refused() {
+  local what="$1" text="$2" output
+  shift 2
+  if output="$("$@" 2>&1)"; then
+    fail "$what (it succeeded)"
+  elif [[ "$output" == *"$text"* && "$output" != *Traceback* ]]; then
+    pass "$what"
+  else
+    fail "$what (got: $output)"
+  fi
+}
+# Runs "$2..." and passes when it succeeds.
+check() {
+  local what="$1"
+  shift
+  if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi
+}
+
+# 9) Another client build is refused without --any-build, and nothing is written.
+other_build="$work_dir/other-build/Bin64"
+make_bin64 "$other_build" yes yes yes
+check_refused "another client build is refused" "game build 25810808" \
+  python3 "$PATCH_SCRIPT" "$other_build"
+if [[ "$(ls "$other_build")" == "NewWorld.exe" ]]; then
+  pass "a refused build leaves the folder as it was"
+else
+  fail "a refused build leaves the folder as it was"
+fi
+
+# 10) The record holds the revision, the system and the facts of both files.
+record_dir="$work_dir/record/Bin64"
+make_bin64 "$record_dir" yes yes yes
+record_is() {
+  python3 -I - "$record_dir" "$RECORD_NAME" "$1" <<'PY'
+import hashlib, json, os, sys
+folder, record_name, aws_proxy = sys.argv[1:]
+def facts(name):
+    path = os.path.join(folder, name)
+    with open(path, "rb") as handle:
+        digest = hashlib.sha256(handle.read()).hexdigest()
+    stat = os.stat(path)
+    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": digest}
+with open(os.path.join(folder, record_name), encoding="utf-8") as handle:
+    record = json.load(handle)
+assert record == {
+    "patch_revision": 3, "aws_proxy": aws_proxy == "yes",
+    "official": facts("NewWorld.exe"), "patched": facts("BlightedNewWorld.exe"),
+}, record
+PY
+}
+run_patch "$record_dir" --no-aws-proxy >/dev/null
+check "the record fits a copy for Linux" record_is no
+check_refused "--verify names a copy for the other system" "was made for Linux" \
+  run_patch "$record_dir" --verify --aws-proxy
+run_patch "$record_dir" --aws-proxy >/dev/null
+check "the record fits a copy for Windows" record_is yes
+check_refused "--verify names a copy for the other system, the other way" "was made for Windows" \
+  run_patch "$record_dir" --verify --no-aws-proxy
+echo '{' >"$record_dir/$RECORD_NAME"
+check_refused "--verify fails on a broken record" "$RECORD_NAME is missing" \
+  run_patch "$record_dir" --verify --aws-proxy
+run_patch "$record_dir" >/dev/null
+if [[ -z "$(find "$record_dir" -name '*.tmp')" ]]; then
+  pass "no temporary file stays"
+else
+  fail "no temporary file stays"
+fi
+# A run that is refused halfway through the checks keeps the good copy and its record.
+cp "$record_dir/$RECORD_NAME" "$work_dir/record.before"
+check_refused "a wrong build is refused over a good copy" "game build" \
+  python3 "$PATCH_SCRIPT" "$record_dir"
+check "a refused run keeps the record" cmp "$record_dir/$RECORD_NAME" "$work_dir/record.before"
+run_patch "$record_dir" --revert >/dev/null
+if [[ ! -e "$record_dir/$RECORD_NAME" ]]; then
+  pass "--revert removes the record"
+else
+  fail "--revert removes the record"
+fi
+
+# 11) The AWS proxy edits are the default on Windows only.
+check "Windows gets the AWS proxy edits, Linux does not" python3 -I - "$PATCH_SCRIPT" <<'PY'
+import runpy, sys
+needs_aws_proxy = runpy.run_path(sys.argv[1])["needs_aws_proxy"]
+assert needs_aws_proxy("win32")
+assert not needs_aws_proxy("linux")
+PY
+
+# Windows finds Steam by the registry (a stand-in here), then in the program folder.
+check "Windows reads the Steam folders from the registry" python3 -I - "$PATCH_SCRIPT" <<'PY'
+import contextlib, os, runpy, sys, types
+VALUES = {("user", "Software\\Valve\\Steam", "SteamPath"): "d:/steam"}
+winreg = types.ModuleType("winreg")
+winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE = "user", "machine"
+winreg.OpenKey = lambda root, key: contextlib.nullcontext((root, key))
+def query(handle, value):
+    if (*handle, value) not in VALUES:
+        raise FileNotFoundError(value)
+    return VALUES[(*handle, value)], 1
+winreg.QueryValueEx = query
+steam_folders = runpy.run_path(sys.argv[1])["steam_folders"]
+sys.modules["winreg"], sys.platform = winreg, "win32"
+os.environ["ProgramFiles(x86)"] = "C:/Program Files (x86)"
+assert steam_folders() == ["d:/steam", os.path.join("C:/Program Files (x86)", "Steam")]
+PY
+
+# 12) The folder search: a fake home with Steam, and a second library in the library list.
+home="$work_dir/home"
+steam="$home/.local/share/Steam"
+library="$work_dir/second library"
+first="$steam/steamapps/common/New World"
+second="$library/steamapps/common/New World"
+mkdir -p "$steam/steamapps"
+printf '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"%s"\n\t}\n}\n' "$library" \
+  >"$steam/steamapps/libraryfolders.vdf"
+search() { HOME="$home" python3 "$PATCH_SCRIPT" --any-build --no-aws-proxy "$@"; }
+# Checks that the search uses the game in folder $2.
+check_found() {
+  local what="$1" folder="$2" output
+  if output="$(search 2>&1)" && [[ "$output" == *"Game folder: $folder/Bin64"$'\n'* ]]; then
+    pass "$what"
+  else
+    fail "$what (got: $output)"
+  fi
+}
+check_refused "no game in Steam gives a clear reason" "was not found in your Steam libraries" search
+check_refused "a folder without the game gives a clear reason" "there is no NewWorld.exe" \
+  search "$library"
+make_bin64 "$second/Bin64" yes yes yes
+check_found "the search reads the library list" "$second"
+make_bin64 "$first/Bin64" yes yes yes
+check_found "the search prefers the library with the copy" "$second"
+search --revert >/dev/null
+check_found "without a copy the first library wins" "$first"
+check "the game folder works as the folder" search "$second"
+check "the game folder has the copy" test -e "$second/Bin64/BlightedNewWorld.exe"
+
+# 13) The files of older launchers and scripts go; the official pak and its backup stay.
+mkdir -p "$first/assets"
+old_files=("$first/Bin64/.blighted.patched" "$first/Bin64/.blighted.shadow.patched"
+  "$first/assets/.blighted.lua-patched" "$first/assets/DataStrm-part3.blighted.pak")
+kept_files=("$first/assets/DataStrm-part3.pak" "$first/assets/DataStrm-part3.pak.orig")
+touch "${old_files[@]}" "${kept_files[@]}"
+output="$(search "$first")"
+left=0
+for file in "${old_files[@]}"; do [[ ! -e "$file" ]] || left=$((left + 1)); done
+if [[ "$left" -eq 0 && -e "${kept_files[0]}" && -e "${kept_files[1]}" ]]; then
+  pass "old files go, the official pak and its backup stay"
+else
+  fail "old files go, the official pak and its backup stay"
+fi
+if [[ "$output" == *"You can delete this old backup, nothing uses it: ${kept_files[1]}"* ]]; then
+  pass "the old pak backup is named"
+else
+  fail "the old pak backup is named (got: $output)"
 fi
 
 if [[ "$failures" -eq 0 ]]; then

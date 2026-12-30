@@ -284,7 +284,8 @@ mod tests {
     }
 
     fn placed() -> (Stations, ClaimEntities) {
-        let mut stations = Stations::build(&[], &StructureCosts::default(), &TownProps::default());
+        let mut stations =
+            Stations::build(&[], &StructureCosts::default(), &[], &TownProps::default());
         let far = PlacedClaimPlot {
             position: [0.0, 0.0, 0.0],
             ..claim_10_plot()

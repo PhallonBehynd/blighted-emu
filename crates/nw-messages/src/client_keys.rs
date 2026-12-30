@@ -31,6 +31,12 @@ pub const KEYBOARD_FLAGS: u64 = 0x0200_04f0;
 /// builder `FUN_142a24660` sets `0x4000000` when the camera lock component's device byte says so
 /// (findings `2026-12-03-player-settings.md`, section 4).
 pub const GAMEPAD_FLAG_BIT: u32 = 26;
+/// The record flag of a client that holds a jump pad's effect. Observed: the client's jump tests
+/// `FUN_1423f79d0` and `FUN_1423faab0` set it (the ctx's entry `0x1080`, `FUN_1448a8c40`), and the
+/// server's jump asks for it (`0x1088`, `FUN_1448a9230`). All 32 pad launches of two retail
+/// ledgers (`20261204-151614-142`, `nightaven`) had it in the jump's first record and none in the
+/// records after it.
+pub const JUMP_PAD_FLAG_BIT: u32 = 30;
 
 /// The device whose input a client sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -629,11 +635,6 @@ impl ClientControls {
         self
     }
 
-    /// Whether `key` goes down in this record after `before`.
-    pub fn presses(&self, key: ClientKey, before: &Self) -> bool {
-        self.keys.contains(&key) && !before.keys.contains(&key)
-    }
-
     /// The action slots the client writes for this record after the record `before`: the
     /// activity's inputs; each key down here its press set (down in `before` too: its hold
     /// set) and [`ATTACK_PRESS_VIRTUAL`] with an attack press without block; each key down in
@@ -673,7 +674,8 @@ impl ClientControls {
 
     /// The action slots of a record that holds the same as the record before it: each key's
     /// hold set (a key held on, a still player).
-    pub fn steady_slots(&self) -> InputSlots {
+    #[cfg(test)]
+    fn steady_slots(&self) -> InputSlots {
         self.slots_after(self)
     }
 }
@@ -681,7 +683,7 @@ impl ClientControls {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::InputRecord;
+    use crate::{ABILITY_HOLD_KEYS, InputRecord};
 
     /// The inputs a record of `slots` holds, in order.
     fn inputs_of(slots: InputSlots) -> Vec<u32> {
@@ -905,7 +907,7 @@ mod tests {
         }
         for (key, index) in [(ClientKey::Ability2, 1), (ClientKey::Ability3, 2)] {
             assert_eq!(pressed(InputDevice::Keys, key).ability_key(), Some(index));
-            assert_eq!(held(InputDevice::Keys, key).ability_key_down(), Some(index));
+            assert!(held(InputDevice::Keys, key).input_on(ABILITY_HOLD_KEYS[index]));
         }
         let slots = [
             ClientKey::QuickSlot1,

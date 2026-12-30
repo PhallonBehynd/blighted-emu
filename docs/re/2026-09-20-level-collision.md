@@ -74,6 +74,11 @@ base `Static`; `Empty` is "Filter to use when disabling collision"). A body bloc
 when the categories of its filter (with its bases) meet the categories the player collides with.
 A pair test in both directions would make `Structure` (empty collides-with list) solid for no
 one, yet the player stands on the `Structure` deck. (Observed)
+The client makes a filter of each category's name too (`FUN_140ce31f0`) and finds it by name
+(`FUN_140c98530`). 332 placed bodies have the category `Terrain` as their filter: floors (pavilion
+bases, wall platforms, rock slabs). They hold the player and the mobs: where such a top lay more
+than 1 m over the floor of our file, retail players stood on the top at 120 places on 19 bodies
+and on our floor at none (2026-12-26). (Observed)
 
 The player (`slices/player.dynamicslice`): capsule shape component with filter `Player`,
 `m_radius` 0.41, `m_maxSlope` 70; character controller `m_enableStepUp` true,
@@ -114,6 +119,11 @@ Names of kinds 1, 2, 5 and 7 from the engine primitives (`primitive_cube.rnr`: b
 "Compound Shape children"). Every margin in the build is 0. Triangle winding: counter-clockwise
 seen from outside (the galleon deck's top faces up, its underside down).
 
+**Later finding.** Some closed meshes are inside out, 651 of the open world. The client's ray test
+(`FUN_141419480`) meets a triangle from both sides, so it does not matter there. Retail players and
+mobs stand on the tops of these rocks. `CollisionIndex::new` turns each such shell outward as it
+takes the file; the files keep the asset's order. Open meshes stay as they are.
+
 Reader: `crates/nw-formats/src/rnr.rs`; its local-data test is in `crates/nw-oodle`.
 
 ## 4. The collision file
@@ -127,6 +137,10 @@ slices**: the slices that a spawner places later (an encounter's spawn group, an
 spawners without `m_spawnOnInitialize`, whose `m_sliceAsset` is in their server part), each
 with its slice id, its spawner's place and its bodies: those of every state, and apart from them
 those of its `Healthy` and its `Depleted` entity (5.2). (Observed)
+
+**Later finding.** The file format has changed since. The current schema is
+`COLLISION_SCHEMA_VERSION` in `crates/nw-world/src/collision.rs`; rebuild the files with
+`just collision` when the sim refuses them. The schema numbers in this note are of that day.
 
 ### 4.1 Variant capitals (Observed)
 
@@ -193,8 +207,8 @@ Query speed (one thread, 1,000,000 random queries near bodies, phase-1 file): op
   players and mobs on `LevelGround` (`crates/nw-sim-core/src/level_ground.rs`): the higher of
   the terrain and the structure floor; `Ground::blocked` is the terrain's or a solid on a line,
   too steep to stand on.
-- The player body moves by its keys, the slayer engine's root motion
-  (`crates/nw-sim-core/src/cage_runner.rs`) and the level physics
+- The player body moves by its keys, the root motion of the client's own script
+  (`crates/nw-sim-core/src/slayer_script/runner.rs`) and the level physics
   (`crates/nw-sim-core/src/tracking.rs`); the camera never places it.
 - `crates/nw-sim-core/src/character.rs`: a body walks off edges and falls on any floor. The
   player capsule (radius 0.41 m) slides along the level's solids (`slide_along_solids`,
@@ -217,7 +231,7 @@ Query speed (one thread, 1,000,000 random queries near bodies, phase-1 file): op
 
 ### 5.1 Dynamic solids: the tutorial's encounter walls (Observed)
 
-`bins/sim/src/asset_solids.rs`: each asset entity of the tutorial table (`ftue-entities`) that
+`bins/sim/src/asset_solids.rs`: each new entity of the tutorial table (`ftue-entities`) that
 names a deferred slice of the collision file, spawned at its place (within 0.5 m), has that
 slice's bodies. While the server shows the entity to a player (level assets show, change,
 despawn), its bodies stand in that player's ground (`Player::solids`, a
@@ -271,8 +285,18 @@ The rule the build and the sim use (`content-tool collision`, `deferred_state`;
   healthy, where it is stored: the timeline that plays when it is depleted moves it, and the
   server plays no timeline (Inferred from the retail places above).
 - A standing gate's solids stand in every player's ground of the instance, those of its state; a
-  gate without a gatherable state stands as healthy. Mobs stand on the static ground only, as in
-  5.1. A catacombs run keeps its tiles' solids (its gates have none in its file).
+  gate without a gatherable state stands as healthy. They stand in the mobs' ground too, less
+  those of `passed_by_mobs`. A catacombs run keeps its tiles' solids (its gates have none in its file).
+
+Two more rules hold for a deferred slice (2026-12-27, schema 9):
+
+- A body whose `m_collisionType` is 0 takes its mesh, not a query shape that lies next to it
+  (`FUN_1416a0100`). The light bridge and the water bridge keep a leftover box of 4,000 m
+  (half size 2,000 m) in two bodies of kind 0 with an empty `m_rnrAsset`. The level as it loads
+  still takes such a shape: a replay of 13.7 million steps of retail recordings did not clear
+  the change for all of them.
+- A solid whose filter blocks the players only is in the list `passed_by_mobs`, and the mobs'
+  ground leaves it out.
 
 Retail own places of the 11 captured expeditions while the slice's entity was in view, against
 the deferred solids (old: every solid of the slice in every state; new: the rule):

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The GM controls of one online player, shared by the live page and the GM page: teleport (to a
-// point, to a place, to another player, or another player to it), heal, god mode, instance exit,
-// kill, kick, items, quests, level, weapon mastery and coins.
+// point, to a place, to another player, to another layer, or another player to it), heal, god mode,
+// instance exit, kill, kick, items, quests, level, weapon mastery and coins.
 
 import {
-  PLACE_KINDS, bringAllRequests, coinsRequest, experienceRequest, itemRequest, levelRequest, mapDistance, masteryName,
+  PLACE_KINDS, bringAllRequests, coinsRequest, experienceRequest, itemRequest, layerMoveRequest, levelRequest, mapDistance, masteryName,
   masteryRankRequest, masteryRequest, placeGroups, placeKindCounts, placeTeleportRequest, questRequest, sendGmAndSay,
   teleportRequest,
 } from './gm.js';
@@ -31,6 +31,11 @@ const MARKUP = `
       <input type="text" name="y" inputmode="decimal" aria-label="y (metres)" placeholder="y">
       <input type="text" name="z" inputmode="decimal" aria-label="z (metres)" placeholder="z">
       <button type="submit">Move</button>
+    </form>
+    <form class="gm" data-form="layer" hidden>
+      <strong>Layer</strong>
+      <select name="layer" aria-label="layer"></select>
+      <button type="submit">Move to this layer</button>
     </form>
     <div class="teleport-head">
       <h3>Other players</h3>
@@ -65,7 +70,8 @@ const MARKUP = `
     <input type="text" name="item" aria-label="item id" placeholder="item id" class="wide">
     <input type="text" name="quantity" inputmode="numeric" aria-label="quantity" placeholder="1">
     <button type="submit">Give</button>
-    <button type="button" data-action="take">Take</button>
+    <button type="button" class="danger" data-action="take" title="Takes every stack of this item, worn ones too">Take all</button>
+    <a data-link="gear" href="/gear">See and remove their items</a>
   </form>
   <form class="gm" data-form="quest">
     <input type="text" name="objective" aria-label="objective id" placeholder="objective id" class="wide">
@@ -112,12 +118,12 @@ function metres(...values) {
 
 /**
  * Builds the player controls into `box`. `entity()` gives the player they act on (an entity of
- * entity.js, or undefined); `players()` gives every player online (entities too); `say` shows a
- * line to the viewer; `sent` runs after each command; `placesOpen` opens the places list at the
+ * entity.js, or undefined); `players()` gives every player online (entities too); `layers()`
+ * gives the numbers of the live layers; `say` shows a line to the viewer; `sent` runs after each command; `placesOpen` opens the places list at the
  * start. Returns `fill(entity)`, which puts the player's position in the teleport fields, and
  * `refresh()`, which shows the other players again (call it when the players change).
  */
-export function mountPlayerControls(box, { entity, players = () => [], say, sent = () => {}, placesOpen = false }) {
+export function mountPlayerControls(box, { entity, players = () => [], layers = () => [], say, sent = () => {}, placesOpen = false }) {
   box.innerHTML = MARKUP;
   const form = (name) => box.querySelector(`[data-form="${name}"]`);
   const field = (formName, name) => form(formName).elements.namedItem(name);
@@ -153,8 +159,29 @@ export function mountPlayerControls(box, { entity, players = () => [], say, sent
   onSubmit('teleport', () => sendBuilt('teleport', (player) =>
     teleportRequest(player, ...['x', 'y', 'z'].map((name) => field('teleport', name).value))));
 
+  onSubmit('layer', () => sendBuilt('teleport', () =>
+    ({ request: layerMoveRequest(entity(), Number(field('layer', 'layer').value)) })));
+
+  /** The layers the picked player can go to; hidden when there is none but its own. */
+  function showLayers() {
+    const other = layers().filter((layer) => layer !== entity()?.layer);
+    form('layer').hidden = other.length === 0 || layers().length < 2;
+    const select = field('layer', 'layer');
+    const drawn = other.join();
+    if (select.dataset.drawn !== drawn) {
+      select.dataset.drawn = drawn;
+      select.replaceChildren(...other.map((layer) => {
+        const option = document.createElement('option');
+        option.value = String(layer);
+        option.textContent = `Layer ${layer}`;
+        return option;
+      }));
+    }
+  }
+
   const list = (name) => box.querySelector(`[data-list="${name}"]`);
   const bringAll = box.querySelector('[data-action="bring-all"]');
+  const gearLink = box.querySelector('[data-link="gear"]');
 
   /** The players online other than the picked one, by name. */
   function others() {
@@ -165,7 +192,9 @@ export function mountPlayerControls(box, { entity, players = () => [], say, sent
   }
 
   function refresh() {
+    showLayers();
     const picked = entity();
+    gearLink.href = picked ? `/gear?player=${picked.entity}` : '/gear';
     const rows = others();
     bringAll.disabled = !picked || bringAllRequests(picked.entity, rows).length === 0;
     if (rows.length === 0) {
@@ -269,10 +298,19 @@ export function mountPlayerControls(box, { entity, players = () => [], say, sent
   }
   const itemFields = () => [field('item', 'item').value, field('item', 'quantity').value];
   onSubmit('item', () => sendBuilt('give-item', (player) => itemRequest(player, ...itemFields())));
-  box.querySelector('[data-action="take"]').addEventListener('click', () => sendBuilt('take-item', (player) => {
-    const { request, error } = itemRequest(player, ...itemFields());
-    return error ? { error } : { request: { entity: request.entity, item: request.item } };
-  }));
+  box.querySelector('[data-action="take"]').addEventListener('click', () => {
+    const player = entity();
+    if (!player) {
+      say('Pick a player first.');
+      return;
+    }
+    const { request, error } = itemRequest(player.entity, ...itemFields());
+    if (error) {
+      say(error);
+    } else if (window.confirm(`Take every ${request.item} from ${player.name}, worn ones too?`)) {
+      send('take-item', { entity: request.entity, item: request.item });
+    }
+  });
   onSubmit('quest', () => sendBuilt('start-quest', (player) => questRequest(player, field('quest', 'objective').value)));
   onSubmit('level', () => sendBuilt('set-level', (player) => levelRequest(player, field('level', 'level').value, tops.maxLevel)));
   box.querySelector('[data-action="give-xp"]').addEventListener('click', () =>

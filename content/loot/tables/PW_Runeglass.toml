@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_Runeglass"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "[LTID]PW_Runeglass1", 2 = "[LTID]PW_Runeglass2", 3 = "[LTID]PW_Runeglass3", 4 = "[LTID]PW_Runeglass4", 5 = "[LTID]PW_Runeglass5", 6 = "[LTID]PW_Runeglass6" }

@@ -14,19 +14,33 @@
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
+use nw_content::crafting::Recipes;
+use nw_content::item_rolls::ItemRolls;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::item_calls::LOCATION_BAG;
+use nw_messages::items::SYNC_SALVAGE_GEAR;
 use nw_messages::{
     ItemRef, Replacement, SendNotificationMsg, SendNotificationWithReplacementsMsg, ServerMessage,
 };
 
-use super::gear::{CharmRefusal, CharmTarget};
+use super::gear::{CharmRefusal, CharmTarget, ItemReason};
 use super::{Player, SimWorld, send_now};
 
 /// The notification of a slotted gem or charm.
 const CHARM_SLOTTED: &str = "CharmSlotRequestsSucceeded";
 /// The notification of a refused one.
 const CHARM_REFUSED: &str = "CharmSlotRequestsFailed";
+/// The most of each crafting material an overwritten charm gives back, percent (user
+/// 2026-12-29).
+const MATERIALS_BACK_PERCENT: u32 = 95;
+/// One in this many overwritten charms comes back itself (user 2026-12-29: 50 %); the others
+/// give materials.
+const CHARM_BACK_ONE_IN: u32 = 2;
+/// One in this many of those gives its seal or matrix back (user 2026-12-29: 50 %).
+const SEAL_BACK_ONE_IN: u32 = 2;
+/// The seal of a perk charm's recipe, and how the matrices of an artifact charm's begin.
+const SEAL: &str = "ChromaticSeal";
+const MATRIX_PREFIX: &str = "Matrix_";
 /// The placeholder of the perk's name.
 const PERK_NAME_KEY: &str = "perkname";
 /// The placeholder of the item's name.
@@ -53,10 +67,54 @@ impl LastCharmRequest {
     }
 }
 
+/// What the player gets for the charm of perk `perk_id` that another one overwrote (server
+/// design, user 2026-12-29): by a chance of one in [`CHARM_BACK_ONE_IN`] the charm itself. Else
+/// its materials: by a chance of one in [`SEAL_BACK_ONE_IN`] the seal or matrix, and of each other
+/// material a random share of up to [`MATERIALS_BACK_PERCENT`], rounded down. The cheapest recipe
+/// counts, so that no craft gives more than it took. Nothing for a gem.
+fn overwritten_gives(
+    rolls: &ItemRolls,
+    recipes: &Recipes,
+    perk_id: &str,
+    below: &mut impl FnMut(u32) -> u32,
+) -> Vec<(String, u32)> {
+    let Some(charm) = rolls.charm_of_perk(perk_id) else {
+        return Vec::new();
+    };
+    if below(CHARM_BACK_ONE_IN) == 0 {
+        return vec![(charm.to_owned(), 1)];
+    }
+    let mut items = Vec::new();
+    for part in recipes
+        .cheapest_making(charm)
+        .into_iter()
+        .flat_map(|recipe| &recipe.ingredients)
+    {
+        let Some(item) = recipes.item_for(part) else {
+            continue;
+        };
+        let back = if is_seal(&item) {
+            part.quantity * u32::from(below(SEAL_BACK_ONE_IN) == 0)
+        } else {
+            part.quantity * below(MATERIALS_BACK_PERCENT + 1) / 100
+        };
+        if back > 0 {
+            items.push((item, back));
+        }
+    }
+    items
+}
+
+/// Whether `item` is the seal or a matrix of a charm's recipe.
+fn is_seal(item: &str) -> bool {
+    item.eq_ignore_ascii_case(SEAL) || item.starts_with(MATRIX_PREFIX)
+}
+
 impl SimWorld {
     /// Player `number` (`entity`) puts the gem or charm `charm` into perk slot `perk_index` of
     /// the item `target` (6983); the answer is the success or the refusal notification and the
-    /// counts.
+    /// counts. A charm it overwrites gives the player something back ([`overwritten_gives`]).
+    #[allow(clippy::too_many_arguments, reason = "one request's fields")]
     pub(super) fn slot_charm(
         &mut self,
         entity: Entity,
@@ -64,6 +122,7 @@ impl SimWorld {
         target: ItemRef,
         charm: ItemRef,
         perk_index: u32,
+        now_ms: u64,
     ) {
         let request = LastCharmRequest {
             target,
@@ -115,9 +174,21 @@ impl SimWorld {
                     )
                 })
         };
+        let given = match &result {
+            Ok(slotted) => slotted
+                .replaced
+                .as_deref()
+                .map(|perk| {
+                    overwritten_gives(&content.item_rolls, &content.recipes, perk, &mut |below| {
+                        dice.below(below)
+                    })
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
         let (notification, shown) = match result {
             Ok(slotted) => {
-                tracing::info!(player = number, item = %slotted.item_id, perk = %slotted.perk_id, perk_index, "gem or charm slotted");
+                tracing::info!(player = number, item = %slotted.item_id, perk = %slotted.perk_id, replaced = ?slotted.replaced, perk_index, "gem or charm slotted");
                 let perk_name = content
                     .item_rolls
                     .perks
@@ -170,6 +241,12 @@ impl SimWorld {
             return;
         };
         send_now(&mut self.combat_messages, &connection, &[shown, sync]);
+        if !given.is_empty() {
+            tracing::info!(player = number, ?given, "an overwritten charm gives back");
+            let items = given.into_iter().map(|item| (item, None)).collect();
+            let reason = (SYNC_SALVAGE_GEAR, ItemReason::Salvage);
+            self.give_drops(number, items, reason, now_ms);
+        }
     }
 }
 
@@ -207,6 +284,103 @@ mod tests {
             ..first
         };
         assert!(!first.repeated_by(&other_charm));
+    }
+
+    /// Every craftable charm of the game: the charm alone on one side of the coin; on the other
+    /// its seal or matrix by a second coin, and never more than 95 % of any other material.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn an_overwritten_charm_gives_materials_and_maybe_itself() {
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let rolls = ItemRolls::from_tables(&bundle.tables);
+        let recipes = Recipes::from_tables(&bundle.tables);
+        let (mut craftable, mut sealed, mut without) = (0, 0, Vec::new());
+        let mut other_tokens = std::collections::BTreeSet::new();
+        for row in rolls.rows() {
+            let socket = row.socket_type.as_deref().unwrap_or_default();
+            if nw_content::charms::charm_perk_type(socket).is_none() {
+                continue;
+            }
+            let bucket = row.resource_bucket.as_deref().expect("bucket");
+            for perk in rolls.perks.bucket_perks(bucket) {
+                let charm = rolls.charm_of_perk(perk).expect("charm").to_owned();
+                let won = overwritten_gives(&rolls, &recipes, perk, &mut |_| 0);
+                assert_eq!(won, [(charm.clone(), 1)], "the charm alone");
+                let plain = overwritten_gives(&rolls, &recipes, perk, &mut |below| below - 1);
+                assert!(
+                    plain.iter().all(|(item, _)| !is_seal(item)),
+                    "{charm}: no seal"
+                );
+                // The first coin lost, the seal's coin won, the most of the rest.
+                let mut first = true;
+                let most = overwritten_gives(&rolls, &recipes, perk, &mut |below| {
+                    if below > 2 || std::mem::take(&mut first) {
+                        below - 1
+                    } else {
+                        0
+                    }
+                });
+                assert!(most.iter().all(|(item, _)| *item != charm), "{charm}");
+                let Some(recipe) = recipes.cheapest_making(&charm) else {
+                    without.push(charm);
+                    continue;
+                };
+                craftable += 1;
+                // Six dagger charms are traded for tokens alone, without a seal.
+                let seals = |items: &mut dyn Iterator<Item = (String, u32)>| -> u32 {
+                    items
+                        .filter(|(item, _)| is_seal(item))
+                        .map(|(_, count)| count)
+                        .sum()
+                };
+                let asked =
+                    seals(&mut recipe.ingredients.iter().filter_map(|part| {
+                        recipes.item_for(part).map(|item| (item, part.quantity))
+                    }));
+                sealed += asked;
+                assert_eq!(seals(&mut most.iter().cloned()), asked, "{charm}: the seal");
+                assert_eq!(
+                    most.len(),
+                    recipe.ingredients.len(),
+                    "{charm}: of every material"
+                );
+                for other in recipes.iter() {
+                    if !other.item.eq_ignore_ascii_case(&charm) || other.quantity != 1 {
+                        continue;
+                    }
+                    for (item, back) in most.iter().filter(|(item, _)| !is_seal(item)) {
+                        let taken: u32 = other
+                            .ingredients
+                            .iter()
+                            .filter(|part| recipes.item_for(part).as_ref() == Some(item))
+                            .map(|part| part.quantity)
+                            .sum();
+                        // A dagger charm's other trade takes another token.
+                        if taken == 0 && other.id != recipe.id {
+                            other_tokens.insert(charm.clone());
+                            continue;
+                        }
+                        assert!(
+                            back * 100 <= taken * 95,
+                            "{charm}: {item} {back} of {taken}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            other_tokens
+                .iter()
+                .all(|charm| charm.starts_with("PerkCharm_Dagger_")),
+            "{other_tokens:?}"
+        );
+        without.sort();
+        without.dedup();
+        println!("{craftable} perks of craftable charms; no recipe: {without:?}");
+        assert!(craftable > 100 && sealed > 100, "{craftable} {sealed}");
+        let gem = overwritten_gives(&rolls, &recipes, "PerkID_Gem_EmptyGemSlot", &mut |_| 0);
+        assert!(gem.is_empty(), "a gem gives nothing");
     }
 
     #[test]

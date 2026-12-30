@@ -7,13 +7,19 @@
 //! ledgers). The close of the window (2999) gets one more idle update.
 //!
 //! A craft needs a station of the recipe's name and tier ([`Recipe::made_at`]), its tradeskill's
-//! rank at the recipe's `RecipeLevel`, the ingredients in the bag and the fee in the wallet: the
-//! recipes' `CraftingFee` at the territory's crafting or refining fee
+//! rank at the recipe's `RecipeLevel`, the ingredients and the fee in the wallet: the recipes' `CraftingFee` at the territory's crafting or refining fee
 //! ([`super::land_claims::station_fee`]), whatever fee the client sent (retail took the client's
 //! shown fee at 34 of 34 crafts, so the shown fee is the server's own; the territory standing
 //! discount that lowers it is Unknown and not run here). Each craft fires the recipe's game
 //! event: its tradeskill experience
 //! ([`SimWorld::grant_event`]).
+//!
+//! The ingredients come out of the bag first and then out of the player's storages, but not at a
+//! camp. Observed: `Craft-Gypsum-Orbs` 53.171 s made 10 crafts with none of the ingredient in the
+//! bag (its stored total went from 50 to 20), and 15.428 s took the bag's 8 and 22 stored ones; the
+//! client counts the totals of the search over all storages, and none at a station whose name holds
+//! `camp` (`craftinginventorycache.lua`, `craftingtreeview.lua`). Inferred: which storage gives
+//! first, as no retail craft shows it.
 //!
 //! The stations are the level's ([`nw_world::stations`]): a client shows a station's interaction
 //! only once it has the station's spawn group (campfire note: retail sends it when the station
@@ -32,13 +38,14 @@ use nw_content::crafting::{
 use nw_content::perks::PERK_SLOTS;
 use nw_content::recipe_cooldowns::RecipeCooldown;
 use nw_content::town_props::TownProps;
+use nw_content::town_stations::TownTradingPost;
 use nw_content::tradeskill_xp::{ROLL_BONUS_SCALE, bonus_crafts};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::crafting_state::{CraftingCooldown, CraftingState};
 use nw_messages::entity_ids::gde_ref_of;
 use nw_messages::facet::component;
 use nw_messages::item_descriptor::ItemDescriptor;
-use nw_messages::items::{FIRST_VERSION, SYNC_CRAFTED};
+use nw_messages::items::{FIRST_VERSION, SYNC_CRAFT_USED, SYNC_CRAFTED};
 use nw_messages::keyed_list::KeyedList;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
@@ -52,12 +59,13 @@ use nw_sim_core::Position;
 use nw_world::stations::CraftingStation;
 use uuid::Uuid;
 
+use super::bag_gather::interactor_target;
+use super::camp_rests::RestPlace;
 use super::gear::{Gear, ItemReason, unix_ns};
 use super::land_claims::station_fee;
 use super::loot_bag::LimitsSent;
 use super::rolled_loot::rolled_values;
 use super::slots::Slot;
-use super::statics::interactor_target;
 use super::tradeskill::EventScale;
 use super::wallet::CoinReason;
 use super::{Player, SimWorld, gather_answer, send_now};
@@ -66,10 +74,17 @@ use crate::objectives::Event;
 /// First slot key of a crafting station: its index is added. Keys are never sent; they stay
 /// above every player and mob number and below the loot bags.
 pub(super) const STATION_ENTITY_BASE: u64 = 1 << 37;
+/// What the station names hold at which the client counts no stored ingredients
+/// (`craftingtreeview.lua`).
+const CAMP_STATION: &str = "camp";
 /// First slot key of a player's camp: the count of camps placed in this sim is added. The camps
 /// take the upper half of the station range (the level has far fewer than `1 << 36` stations),
 /// below the loot bags (`1 << 38`).
 const CAMP_ENTITY_BASE: u64 = STATION_ENTITY_BASE | (1 << 36);
+/// First slot key of a settlement station ([`super::town_stations`]): the station's own number
+/// is added, so every sim gives one station the same key and a handed-over client keeps its
+/// slots. It takes the quarter of the station range below the camps.
+const TOWN_STATION_ENTITY_BASE: u64 = STATION_ENTITY_BASE | (1 << 35);
 /// The component of a spawn card.
 pub(super) const CARD_COMPONENT: u64 = 0;
 /// The status of an accepted and of a refused station interaction.
@@ -92,6 +107,84 @@ pub(super) const NO_RAID: u64 = 0;
 pub(super) const NO_FACTION: u8 = 0;
 pub(super) const NO_PERMISSION_OPTIONS: u8 = 0;
 
+/// The tag of the animation a player plays at each crafting station of the game
+/// (`sharedassets/genericassets/craftingstations.craftstationdb`, `MannequinTag`), by station
+/// name. Observed: the client reads the tag of the open station's row there (`FUN_142e54150`),
+/// and none for a name without a row.
+const STATION_TAGS: [(&str, &[&str]); 10] = [
+    (
+        "Hand_Craft",
+        &[
+            "95_S04_Q2_Buildfire_A",
+            "Alchemy1",
+            "Alchemy2",
+            "Alchemy3",
+            "Alchemy4",
+            "Alchemy5",
+            "Camp1_Standing",
+            "Crude Crafting",
+            "Engineering1",
+            "Engineering2",
+            "Engineering3",
+            "Engineering4",
+            "Engineering5",
+            "FlameCore_Forge",
+            "GypsumStation1",
+            "Lightshield_AlchemyT1",
+            "Milling2",
+            "RuneglassStation1",
+            "Specialty_DoubloonShop1",
+            "Specialty_ReekwaterShop1",
+            "Springtide_DepositBox1",
+            "Springtide_WispySpritzStation1",
+            "SummerMedley_DepositBox1",
+            "SummerMedley_TrophyStation1",
+            "wcStation1",
+        ],
+    ),
+    (
+        "Blacksmithing_Craft",
+        &[
+            "Blacksmith1",
+            "Blacksmith2",
+            "Blacksmith3",
+            "Blacksmith4",
+            "Blacksmith5",
+        ],
+    ),
+    (
+        "Carpentry_Craft",
+        &["Carpentry1", "Carpentry3", "Carpentry4", "Carpentry5"],
+    ),
+    ("Hand_Craft_Low", &["Cooking1"]),
+    (
+        "CookFire_Craft",
+        &["Cooking2", "Cooking3", "Cooking4", "Cooking5"],
+    ),
+    (
+        "Masonry_Craft",
+        &["Masonry1", "Masonry3", "Masonry4", "Masonry5"],
+    ),
+    (
+        "Outfitting_Craft",
+        &["Outfitting2", "Outfitting3", "Outfitting4", "Outfitting5"],
+    ),
+    (
+        "Smelting_Craft",
+        &["Dev", "Smelting1", "Smelting3", "Smelting4", "Smelting5"],
+    ),
+    ("Leather_Craft", &["Tanning3", "Tanning4", "Tanning5"]),
+    ("Weaving_Craft", &["Weaving3", "Weaving4", "Weaving5"]),
+];
+
+/// The animation tag of the crafting station `station` ([`STATION_TAGS`]).
+pub(super) fn crafting_tag(station: &str) -> Option<&'static str> {
+    STATION_TAGS
+        .iter()
+        .find(|(_, stations)| stations.contains(&station))
+        .map(|(tag, _)| *tag)
+}
+
 /// A crafting station: one of the level's, or a player's camp.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Station {
@@ -112,6 +205,8 @@ pub(super) struct Station {
 pub(super) struct Stations {
     stations: Vec<Station>,
     by_ref: HashMap<[u8; RAW_ID_LEN], usize>,
+    /// The level's camps a player can rest at, by `GdeRef` ([`super::camp_rests`]).
+    rests: HashMap<[u8; RAW_ID_LEN], RestPlace>,
     camps: BTreeMap<u64, Station>,
     /// The camps placed in this sim so far.
     camps_placed: u64,
@@ -123,7 +218,13 @@ pub(super) struct Stations {
     /// The camps a player gets only once it has been in the game for a while
     /// ([`Stations::show_late`]).
     late: std::collections::BTreeSet<u64>,
+    /// the newest place of each camp that walks, and the ticks left that send it
+    moves: BTreeMap<u64, (BundleMember, u8)>,
 }
+
+/// The facing of a level station: the level data gives none, and the level's rest camps have
+/// their interact on their own place.
+const NO_YAW: f32 = 0.0;
 
 /// How many ticks send a camp's state change to the viewers that have its card. Retail sent
 /// each change of a projectile in 2 to 5 bundles in a row (Observed; 3 is Inferred).
@@ -264,14 +365,23 @@ pub(super) const fn list_at<T>(version: u64, elements: Vec<T>) -> FullList<T> {
 }
 
 impl Stations {
-    /// The level's `stations`, whose blueprints cost `costs`, then the settlements' trading
-    /// posts ([`super::trading_post_cards`]) and the settlement props `props`
-    /// ([`super::town_props`]).
+    /// The level's `stations`, whose blueprints cost `costs`, then its settlements' trading
+    /// posts `trading_posts` ([`super::trading_post_cards`]) and its props `props`
+    /// ([`super::town_props::stations`]).
     pub(super) fn build(
         stations: &[CraftingStation],
         costs: &StructureCosts,
+        trading_posts: &[TownTradingPost],
         props: &TownProps,
     ) -> Self {
+        let rests = stations
+            .iter()
+            .filter_map(|station| {
+                let [x, y, z] = station.position;
+                let rest = RestPlace::of_slice(&station.slice, Position { x, y, z }, NO_YAW)?;
+                Some((gde_ref_of(station.id), rest))
+            })
+            .collect();
         let mut stations: Vec<Station> = stations
             .iter()
             .map(|station| {
@@ -285,7 +395,7 @@ impl Stations {
                 }
             })
             .collect();
-        stations.extend(super::trading_post_cards::stations());
+        stations.extend(super::trading_post_cards::stations(trading_posts));
         stations.extend(super::town_props::stations(props));
         let by_ref = stations
             .iter()
@@ -295,11 +405,13 @@ impl Stations {
         Self {
             stations,
             by_ref,
+            rests,
             camps: BTreeMap::new(),
             camps_placed: 0,
             changes: BTreeMap::new(),
             everywhere: std::collections::BTreeSet::new(),
             late: std::collections::BTreeSet::new(),
+            moves: BTreeMap::new(),
         }
     }
 
@@ -351,12 +463,21 @@ impl Stations {
         self.late.contains(&number)
     }
 
+    /// Puts the settlement station `station` in at the slot key of its own number `id`, the same
+    /// on every sim; returns the key.
+    pub(super) fn place_town_station(&mut self, id: u64, station: Station) -> u64 {
+        let number = TOWN_STATION_ENTITY_BASE + id;
+        self.camps.insert(number, station);
+        number
+    }
+
     /// Takes the camp of slot key `number` away: it leaves every view.
     pub(super) fn remove_camp(&mut self, number: u64) {
         self.everywhere.remove(&number);
         self.late.remove(&number);
         self.camps.remove(&number);
         self.changes.remove(&number);
+        self.moves.remove(&number);
     }
 
     /// Changes the camp or level station of slot key `number`: `merge` puts the change into its
@@ -383,13 +504,38 @@ impl Stations {
         *ticks = CHANGE_TICKS;
     }
 
+    /// the camp of slot key `number` walked to `position`: a new viewer gets the state `card`, and
+    /// the others `step`, the newest one only, for [`CHANGE_TICKS`] ticks
+    pub(super) fn move_camp(
+        &mut self,
+        number: u64,
+        position: Position,
+        card: BundleMember,
+        step: Option<BundleMember>,
+    ) {
+        let Some(camp) = self.camps.get_mut(&number) else {
+            return;
+        };
+        camp.position = position;
+        for member in &mut camp.members {
+            if member.component == card.component {
+                member.state = card.state.clone();
+            }
+        }
+        if let Some(step) = step {
+            self.moves.insert(number, (step, CHANGE_TICKS));
+        }
+    }
+
     /// Counts one tick off every state change that goes out; a change whose ticks are over
     /// goes out no more.
     pub(super) fn tick_changes(&mut self) {
-        self.changes.retain(|_, (_, ticks)| {
+        let goes_on = |ticks: &mut u8| {
             *ticks = ticks.saturating_sub(1);
             *ticks > 0
-        });
+        };
+        self.changes.retain(|_, (_, ticks)| goes_on(ticks));
+        self.moves.retain(|_, (_, ticks)| goes_on(ticks));
     }
 
     /// The slot keys of the stations within `radius_m` of `position`.
@@ -426,7 +572,18 @@ impl Stations {
             }
             station.members.clone()
         } else {
-            self.changes.get(&number)?.0.clone()
+            let changed = self.changes.get(&number).map(|(members, _)| members);
+            let moved = self.moves.get(&number).map(|(member, _)| member);
+            let members: Vec<_> = changed
+                .into_iter()
+                .flatten()
+                .chain(moved)
+                .cloned()
+                .collect();
+            if members.is_empty() {
+                return None;
+            }
+            members
         };
         Some(BundleGroup {
             interest: u64::from(slot.interest),
@@ -480,6 +637,12 @@ impl Stations {
             })
     }
 
+    /// The place to rest at of the level camp whose `GdeRef` is `gde_ref`; `None` for a station
+    /// without one.
+    pub(super) fn rest_place(&self, gde_ref: &[u8; RAW_ID_LEN]) -> Option<RestPlace> {
+        self.rests.get(gde_ref).copied()
+    }
+
     /// The station whose `GdeRef` is `gde_ref`.
     pub(super) fn named(&self, gde_ref: &[u8; RAW_ID_LEN]) -> Option<&Station> {
         self.by_ref
@@ -495,6 +658,8 @@ pub(super) struct PendingCraft {
     number: u64,
     /// The stacks it takes at its end.
     taken: Vec<Taken>,
+    /// It also takes from the player's storages.
+    from_storage: bool,
     /// The coins it takes at its end.
     fee: u32,
     /// The azoth it takes at its end.
@@ -691,6 +856,7 @@ impl SimWorld {
             header,
             number,
             taken,
+            from_storage: self.crafts_from_storage(entity),
             fee: charged,
             azoth,
             recipe: recipe.id.clone(),
@@ -765,7 +931,12 @@ impl SimWorld {
         let limit = allowed.map_or(PERK_SLOTS, |allowed| {
             usize::try_from(allowed).unwrap_or(PERK_SLOTS)
         });
-        let carried = craft_items(gear);
+        let carried: Vec<String> = gear
+            .carried()
+            .into_iter()
+            .map(|carried| carried.item_id)
+            .chain(gear.stored_totals().into_keys())
+            .collect();
         choice
             .perk_items
             .iter()
@@ -861,7 +1032,15 @@ impl SimWorld {
         Some(CraftRoll { gear_score, forced })
     }
 
-    /// The stacks `crafts` of `recipe` take from the bag of player `entity`, with one of each
+    /// Whether the station of player `entity` also takes ingredients out of its storages.
+    fn crafts_from_storage(&self, entity: Entity) -> bool {
+        self.world
+            .get::<Player>(entity)
+            .and_then(|player| player.station.as_deref())
+            .is_some_and(|station| !station.to_lowercase().contains(CAMP_STATION))
+    }
+
+    /// The stacks `crafts` of `recipe` take from the items of player `entity`, with one of each
     /// of `perk_items` per craft, and `fee` coins from its wallet: for each ingredient, the item
     /// the player picked that fits it, else the first carried one that fits. Refused away from
     /// a station of the recipe, without the coins, or without an ingredient or perk item.
@@ -892,8 +1071,9 @@ impl SimWorld {
         let Some(gear) = player.gear.as_ref() else {
             return Err(CraftRefusal::Ingredient);
         };
-        let mut takes =
-            craft_stacks(gear, recipes, recipe, crafts, picked).ok_or(CraftRefusal::Ingredient)?;
+        let from_storage = self.crafts_from_storage(entity);
+        let mut takes = held_stacks((gear, from_storage), recipes, recipe, crafts, picked)
+            .ok_or(CraftRefusal::Ingredient)?;
         for perk_item in perk_items {
             let needed = takes
                 .iter()
@@ -901,7 +1081,7 @@ impl SimWorld {
                 .map(|(_, quantity, _)| quantity)
                 .sum::<u32>()
                 .saturating_add(crafts);
-            if gear.craft_count(perk_item) < needed {
+            if gear.held_count(perk_item, from_storage) < needed {
                 return Err(CraftRefusal::Ingredient);
             }
             takes.push((perk_item.clone(), crafts, false));
@@ -909,15 +1089,19 @@ impl SimWorld {
         Ok(takes)
     }
 
-    /// Takes the stacks `taken` out of the bag of player `entity` and `fee` coins out of its
-    /// wallet; refused (nothing taken) when the bag or the wallet no longer holds them. The
+    /// Takes the stacks `taken` out of the bag of player `entity`, with `from_storage` the rest of
+    /// them out of its storages, and `fee` coins out of its wallet; refused (nothing taken) when
+    /// they no longer hold them. The
     /// stacks taken count for no item change: retail sends one 7048 per item a craft makes
-    /// ([`super::storage_search`]).
+    /// ([`super::storage_search`]). With `makes_nothing` they do: the client counts its
+    /// ingredients anew only at a 7048, and no made item sends one (player report 2026-12-28:
+    /// research notes stayed craftable without the material until the next change).
     fn take_stacks(
         &mut self,
         entity: Entity,
-        taken: &[Taken],
+        (taken, from_storage): (&[Taken], bool),
         fee: u32,
+        makes_nothing: bool,
     ) -> Result<(), CraftRefusal> {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return Err(CraftRefusal::Ingredient);
@@ -937,16 +1121,26 @@ impl SimWorld {
         }
         if needed
             .iter()
-            .any(|(item, quantity)| gear.craft_count(item) < *quantity)
+            .any(|(item, quantity)| gear.held_count(item, from_storage) < *quantity)
         {
             return Err(CraftRefusal::Ingredient);
         }
         for (item, quantity, _) in taken {
-            gear.take_for_craft(item, *quantity);
+            let in_bag = gear.bag_count(item).min(*quantity);
+            if in_bag > 0 {
+                gear.take_as(item, (in_bag, SYNC_CRAFT_USED), ItemReason::Craft);
+            }
+            gear.take_stored(
+                item,
+                (*quantity - in_bag, SYNC_CRAFT_USED),
+                ItemReason::Craft,
+            );
         }
         let (carried, stored) = (gear.carried(), gear.stored_stacks());
-        let used: Vec<&str> = needed.iter().map(|(item, _)| *item).collect();
-        player.item_changes.absorb(&used, &carried, &stored);
+        if !makes_nothing {
+            let used: Vec<&str> = needed.iter().map(|(item, _)| *item).collect();
+            player.item_changes.absorb(&used, &carried, &stored);
+        }
         if fee > 0 {
             let coins = player.coins - u64::from(fee);
             player.set_coins(coins, CoinReason::Craft);
@@ -1022,7 +1216,12 @@ impl SimWorld {
             let paid = if self.azoth_balance(entity) < craft.azoth {
                 Err(CraftRefusal::Azoth)
             } else {
-                self.take_stacks(entity, &craft.taken, craft.fee)
+                self.take_stacks(
+                    entity,
+                    (&craft.taken, craft.from_storage),
+                    craft.fee,
+                    craft.skips_item,
+                )
             };
             if let Err(refusal) = paid {
                 tracing::debug!(player = craft.number, recipe = %craft.recipe, ?refusal, "craft failed at its end");
@@ -1180,6 +1379,19 @@ impl SimWorld {
         }
     }
 
+    /// The script of player `entity` closes the crafting station it has open (`FUN_144891130`:
+    /// the client's `CraftingComponent` clears its open flag and station, and its interaction
+    /// goes on until its own end).
+    pub(super) fn close_station(&mut self, entity: Entity) {
+        let opened_by = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.station_interaction);
+        if let Some(interaction) = opened_by {
+            self.leave_station(entity, interaction);
+        }
+    }
+
     fn send_idle(&mut self, entity: Entity, header: FacetHeader) {
         if let Some(player) = self.world.get::<Player>(entity) {
             let idle = ServerMessage::CraftProgress(CraftProgressMsg::idle(header));
@@ -1188,42 +1400,41 @@ impl SimWorld {
     }
 }
 
-/// The item ids a craft can use: the bag's first, then those of every storage chest.
-fn craft_items(gear: &Gear) -> Vec<String> {
-    let bag = gear.bag_stacks().into_iter().map(|(_, item, _, _)| item);
-    let stored = gear.stored_stacks().into_iter().map(|(item, _, _, _)| item);
-    bag.chain(stored).collect()
-}
-
-/// The stacks that `crafts` of `recipe` (of `recipes`) take from `gear`'s bag and
-/// storage chests (the client counts the stored items too, and a server that looked in the bag
-/// alone refused the craft, "Crafting attempt failed", 2026-12-24): for each ingredient, the item of `picked` that fits it,
-/// else the first one that fits and is enough; `None` when one is lacking.
-fn craft_stacks(
-    gear: &Gear,
+/// The stacks of `gear`, of its bag and with `from_storage` of its storages, that `crafts` of
+/// `recipe` (of `recipes`) take: for each ingredient, the item of `picked` that fits it, else the
+/// first carried one that fits, else the first stored one; `None` when it lacks one.
+fn held_stacks(
+    (gear, from_storage): (&Gear, bool),
     recipes: &Recipes,
     recipe: &Recipe,
     crafts: u32,
     picked: &[CraftIngredient],
 ) -> Option<Vec<Taken>> {
-    let items = craft_items(gear);
+    let carried: Vec<String> = gear
+        .carried()
+        .into_iter()
+        .map(|item| item.item_id)
+        .chain(
+            from_storage
+                .then(|| gear.stored_totals().into_keys())
+                .into_iter()
+                .flatten(),
+        )
+        .collect();
     recipe
         .ingredients
         .iter()
         .map(|ingredient| {
             let needed = ingredient.quantity.saturating_mul(crafts);
-            let enough =
-                |item: &&String| recipes.fits(ingredient, item) && gear.craft_count(item) >= needed;
-            let chosen = items
+            let fits = |item: &&String| recipes.fits(ingredient, item);
+            let chosen = carried
                 .iter()
-                .filter(|item| recipes.fits(ingredient, item))
-                .find(|item| picked.iter().any(|pick| pick.item == lowercase_crc32(item)));
-            let chosen = match chosen {
-                Some(item) => Some(item).filter(enough),
-                None => items.iter().find(enough),
-            }?;
+                .filter(fits)
+                .find(|item| picked.iter().any(|pick| pick.item == lowercase_crc32(item)))
+                .or_else(|| carried.iter().find(fits))?;
             let category = matches!(ingredient.kind, IngredientKind::Category(_));
-            Some((chosen.clone(), needed, category))
+            (gear.held_count(chosen, from_storage) >= needed)
+                .then(|| (chosen.clone(), needed, category))
         })
         .collect()
 }
@@ -1421,7 +1632,7 @@ mod tests {
 
     #[test]
     fn a_station_goes_out_on_view_entry_only_and_names_its_answer() {
-        let stations = Stations::build(&[campfire()], &costs(), &TownProps::default());
+        let stations = Stations::build(&[campfire()], &costs(), &[], &TownProps::default());
         let number = STATION_ENTITY_BASE;
         assert_eq!(
             stations.numbers_near(NEAR, RADIUS_M).collect::<Vec<_>>(),
@@ -2151,6 +2362,101 @@ mod tests {
         assert_eq!(changes.len(), 1, "the ingot; the ore used counts for none");
         assert_eq!(changes[0].search, SEARCH, "the last search goes with it");
         assert_eq!(changes[0].total, 0, "its result count");
+    }
+
+    /// Player report 2026-12-28 (research notes of T2 fiber): the client showed the recipe as
+    /// craftable after its material was gone, for no 7048 went out.
+    #[test]
+    fn a_craft_that_makes_nothing_still_sends_the_item_change_of_its_material() {
+        use super::super::OWN_CARD_DELAY_MS;
+        let (mut world, entity) = at_the_smelter(ORE_PER_CRAFT, COINS);
+        let content = Arc::make_mut(&mut world.content);
+        let crc = lowercase_crc32(INGOT);
+        let mut details = content.recipes.details(crc);
+        details.skips_item = true;
+        content.recipes = Recipes::build([content.recipes.get(crc).cloned().expect("recipe")], [])
+            .with_details([(INGOT.to_owned(), details)]);
+        let card_at = NOW + OWN_CARD_DELAY_MS;
+        world.tick(card_at, card_at).expect("the first card");
+        world
+            .world
+            .get_mut::<super::super::attack::Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
+        world.craft(
+            entity,
+            NUMBER,
+            crc,
+            1,
+            FEE_PER_CRAFT,
+            &[],
+            &CraftChoice::default(),
+            card_at,
+        );
+        world.take_messages();
+        let due = card_at + CRAFT_MS;
+        let sent = world.tick(due, due).expect("tick").messages;
+        let changes = messages_for(&sent, &connection(NUMBER))
+            .into_iter()
+            .filter(|message| matches!(message, ServerMessage::StorageSearchItems(_)))
+            .count();
+        assert_eq!(changes, 1, "the ore used");
+    }
+
+    /// Retail `Craft-Gypsum-Orbs`: 15.428 s took the bag's 8 first and then 22 stored ones;
+    /// 53.171 s crafted with none in the bag. The client counts no stored ones at a camp.
+    #[test]
+    fn a_craft_takes_the_bag_s_ingredients_and_then_the_stored_ones() {
+        const STORAGE: [u8; RAW_ID_LEN] = [9; RAW_ID_LEN];
+        const IN_BAG: u32 = 1;
+        const STORED: u32 = ORE_PER_CRAFT * 2;
+        const REASON: u8 = 0;
+        let stored_ore = |world: &SimWorld, entity: Entity| {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref())
+                .map_or(0, |gear| gear.held_count(ORE, true) - gear.bag_count(ORE))
+        };
+        let with_stored = || {
+            let (mut world, entity) = at_the_smelter(IN_BAG, COINS);
+            let ore = world.content.kits.item(ORE).cloned().expect("ore");
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            assert!(gear.store_new(STORAGE, &ore, STORED, (REASON, ItemReason::GmGive)));
+            (world, entity)
+        };
+        let craft = |world: &mut SimWorld, entity: Entity| {
+            let recipe = lowercase_crc32(INGOT);
+            world.craft(
+                entity,
+                NUMBER,
+                recipe,
+                1,
+                1,
+                &[],
+                &CraftChoice::default(),
+                NOW,
+            );
+            world.crafts_due(NOW + CRAFT_MS);
+        };
+        let (mut world, entity) = with_stored();
+        craft(&mut world, entity);
+        assert_eq!(bag_count(&world, entity, INGOT), 1);
+        assert_eq!(bag_count(&world, entity, ORE), 0, "the bag's first");
+        assert_eq!(stored_ore(&world, entity), STORED + IN_BAG - ORE_PER_CRAFT);
+        let changes = world
+            .world
+            .get_mut::<Player>(entity)
+            .and_then(|mut player| Some(player.gear.as_mut()?.take_storage_changes()))
+            .expect("gear");
+        assert!(changes.contains(&STORAGE), "the client gets its new load");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .station = Some("Camp1_Standing".to_owned());
+        assert!(!world.crafts_from_storage(entity), "a camp");
     }
 
     #[test]

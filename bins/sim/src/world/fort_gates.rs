@@ -328,6 +328,7 @@ mod tests {
                 bodies: vec![Solid { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
+                passed_by_mobs: Vec::new(),
             }],
             ..LevelCollision::default()
         }
@@ -425,12 +426,7 @@ mod tests {
         );
         world.tick_town_stations();
         assert_eq!(world.stations.numbers_near(at(GATE[0]), 10.0).count(), 1);
-        let entity = world.player_by_number(1).expect("player");
-        let solids = world
-            .world
-            .get::<Player>(entity)
-            .and_then(|player| player.solids.clone())
-            .expect("the gate's solids");
+        let solids = world.town_stations.solids().expect("the gate's solids");
         assert!(solids.floor_at(GATE[0], GATE[1], GATE[2] + 9.5).is_some());
     }
 

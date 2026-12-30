@@ -2167,6 +2167,7 @@ impl ObjectiveRun {
     }
 
     /// Whether task `id` is done.
+    #[cfg(test)]
     pub fn is_done(&self, id: &str) -> bool {
         self.tree
             .tasks
@@ -2177,7 +2178,10 @@ impl ObjectiveRun {
 
     /// Whether the player of this run still owes the fight that starts at a place with one of the
     /// events `starts` and ends with event `success`: a task of the quest waits for the start,
-    /// now or before, and the end is not counted yet.
+    /// now or before, and the end is not counted yet. A start that another task of its partial
+    /// container made needless is owed while the quest waits for the end: a player, 2026-12-29:
+    /// `99E_MSQ_07_RetrieveHeadpiece` came into the cave (`TriggerVol_99E_StaffCaveEnter`) before
+    /// its start object, and the fight of `99E_MSQ_07_CorrStaffEnc_Complete` never began.
     pub(crate) fn owes_fight(&self, starts: &[&str], success: &str) -> bool {
         let state_of = |wanted: &str| {
             self.tree
@@ -2190,11 +2194,15 @@ impl ObjectiveRun {
                 })
                 .map(|(_, state)| *state)
         };
+        let end = state_of(success).filter(|_| !success.is_empty());
         starts
             .iter()
             .filter_map(|start| state_of(start))
-            .any(|state| matches!(state, TaskState::Active { .. } | TaskState::Done))
-            && (success.is_empty() || state_of(success) != Some(TaskState::Done))
+            .any(|state| {
+                matches!(state, TaskState::Active { .. } | TaskState::Done)
+                    || matches!(end, Some(TaskState::Active { .. }))
+            })
+            && end != Some(TaskState::Done)
     }
 
     /// Whether a waiting task counts the kill of a mob with these vitals id and categories;
@@ -2389,6 +2397,8 @@ impl ObjectiveRun {
                         | TaskKind::RequireGather { count, .. }
                         | TaskKind::CyclicState { count, .. }
                         | TaskKind::CraftAnyRecipe { count, .. }
+                        | TaskKind::Fishing { count, .. }
+                        | TaskKind::CatchFish { count, .. }
                         | TaskKind::UseItems { count, .. }
                         | TaskKind::Die { count }
                         | TaskKind::ControlPoint { count, .. },
@@ -3993,7 +4003,7 @@ pub(crate) mod tests {
             },
         ];
         let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
-        let (mut run, _) = ObjectiveRun::start(tree, 0);
+        let (mut run, _) = ObjectiveRun::start(Arc::clone(&tree), 0);
         run.event(Event::Fishing(FishingStep::Cast), 0);
         assert!(run.is_active("Equip"), "a cast before the pole is out");
         run.event(Event::Fishing(FishingStep::Equip), 0);
@@ -4005,6 +4015,41 @@ pub(crate) mod tests {
         assert!(!run.finished(), "two casts and a hook");
         run.event(Event::Fishing(FishingStep::Cast), 0);
         assert!(run.finished(), "three casts");
+        assert_eq!(status_of(&run, "Cast"), Some((3, TaskStatus::Done)));
+        let resumed = ObjectiveRun::resume(tree, &run.export(0), 1).expect("resume");
+        assert_eq!(resumed.progress(), run.progress());
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn undreamed_shores_keeps_three_casts_hooks_and_reels_at_turn_in() {
+        // Observed in the sim log on 2026-12-28 at 19:29:54 UTC: the last hook
+        // finished C91_FQ_02_UndreamedShores. Its saved run has all seven tasks
+        // done in this listing order. The three client rows set TargetQty to 3
+        // and StayActive to 1. The journal should keep those counts on login.
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let book = TaskBook::new(task_rows(&bundle.tables));
+        let tree = book.tree("C91_container_00_FQ_02").expect("fishing quest");
+        let save = QuestRun {
+            pinned: None,
+            tasks: vec![QuestTask::Done; 7],
+            listed: vec![2, 1, 3, 4, 5, 0, 6],
+            mission: None,
+        };
+        let run = ObjectiveRun::resume(Arc::new(tree), &save, 1).expect("resume");
+        assert!(run.finished());
+        for id in [
+            "C91_FQ_02_02_TaskFishingCast",
+            "C91_FQ_02_03_TaskFishingHook",
+            "C91_FQ_02_04_TaskFishingReel",
+        ] {
+            assert_eq!(
+                status_of(&run, id),
+                Some((3, TaskStatus::DoneActive)),
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -4049,6 +4094,7 @@ pub(crate) mod tests {
             run.finished(),
             "long, heavy, at a hotspot and the second fish"
         );
+        assert_eq!(status_of(&run, "Any"), Some((2, TaskStatus::Done)));
     }
 
     #[test]
@@ -4375,9 +4421,10 @@ pub(crate) mod tests {
         let book = TaskBook::new(placed_rows());
         let tree = Arc::new(book.tree("Root").expect("tree"));
         let (mut run, _) = ObjectiveRun::start(tree, 0);
+        let categories = ["Wolf".to_owned()];
         let wolf = Event::Killed {
             vitals_id: "Wolf_Grey",
-            categories: &[],
+            categories: &categories,
             spawn_categories: &[],
         };
         let outside: [&str; 0] = [];
@@ -4968,6 +5015,35 @@ pub(crate) mod tests {
         assert!(!run.owes_fight(&[START], SUCCESS), "won");
     }
 
+    /// The steps of `99E_MSQ_07_d_03_02_02_container_StaffCaveEnc`.
+    #[test]
+    fn a_fight_whose_start_another_step_made_needless_is_still_owed() {
+        const START: &str = "Prox_interact";
+        const SUCCESS: &str = "Enc_Complete";
+        let event = |id: &str, event: &str| TaskRow {
+            kill_enemy_type: Some(event.to_owned()),
+            ..row(id, "TaskGameEvent")
+        };
+        let rows = vec![
+            container("Root", "ConsecutiveTaskContainer", &["Way", "End"]),
+            container("Way", "PartialTaskContainer", &["Cave", "Start"]),
+            event("Cave", "Cave_entered"),
+            event("Start", START),
+            event("End", SUCCESS),
+        ];
+        let (mut run, _) = ObjectiveRun::start(
+            Arc::new(ObjectiveTree::build(&rows, "Root").expect("tree")),
+            NOW,
+        );
+        run.event(Event::GameEvent("Cave_entered"), NOW);
+        assert!(!run.is_active("Start"), "the cave ended both");
+        assert!(run.is_active("End"));
+        assert!(run.owes_fight(&[START], SUCCESS), "the fight is to come");
+        assert!(!run.owes_fight(&["Other"], SUCCESS));
+        run.event(Event::GameEvent(SUCCESS), NOW);
+        assert!(!run.owes_fight(&[START], SUCCESS), "won");
+    }
+
     #[test]
     fn a_quest_started_inside_an_instance_counts_the_kills_of_its_game_mode() {
         const MODE: &str = "DungeonTest00";
@@ -5163,7 +5239,7 @@ pub(crate) mod tests {
         let kill = Event::Killed {
             vitals_id: "Legion_Legionnaire_FTUE",
             categories: &categories,
-            spawn_categories: &[],
+            spawn_categories: &[lowercase_crc32("Legion_Legionnaire")],
         };
         run.event(kill, NOW);
         assert!(!run.is_done("Kills"));
@@ -5779,9 +5855,9 @@ pub(crate) mod tests {
             Wait(2_000),
             Cinematic("ftue_intro2"),
             Cutscene("FTUE_01_SoleSurvivor_ConfrontingCrewmember_IGC"),
-            Kill("Corrupted_Sailor_1H_Club_FTUE"),
-            Kill("Corrupted_Sailor_1H_Club_FTUE"),
-            Kill("Corrupted_Sailor_1H_Club_FTUE"),
+            Kill("Corrupted_Sailor_1H_Club_FTUE", "Corrupted_Sailor_1H_Club"),
+            Kill("Corrupted_Sailor_1H_Club_FTUE", "Corrupted_Sailor_1H_Club"),
+            Kill("Corrupted_Sailor_1H_Club_FTUE", "Corrupted_Sailor_1H_Club"),
             Wait(2_000),
             Cinematic("ftue_intro3"),
             Cutscene("FTUE_01_SoleSurvivor_WaterIntro_IGC"),
@@ -5799,21 +5875,21 @@ pub(crate) mod tests {
             at(717.65, 371.04, 23.06),
             at(714.25, 379.70, 24.05),
             at(692.46, 381.35, 26.47),
-            Kill("Legion_Legionnaire_FTUE"),
+            Kill("Legion_Legionnaire_FTUE", "Legion_Legionnaire"),
             at(661.06, 394.73, 26.07),
             at(663.24, 407.64, 26.47),
             Gain("PotionHealthT1"),
             Equip("PotionHealthT1"),
             at(637.04, 420.13, 23.50),
             at(629.98, 423.27, 22.13),
-            Kill("Legion_Legionnaire_FTUE"),
+            Kill("Legion_Legionnaire_FTUE", "Legion_Legionnaire"),
             at(599.54, 401.25, 21.76),
             at(591.2, 392.56, 22.36),
             at(591.2, 392.56, 22.36),
-            Kill("Corruption_Entity_Crawler_FTUE"),
-            Kill("Corruption_Entity_Crawler_FTUE"),
-            Kill("Corruption_Entity_Crawler_FTUE"),
-            Kill("Corruption_Entity"),
+            Kill("Corruption_Entity_Crawler_FTUE", "Corruption_Entity"),
+            Kill("Corruption_Entity_Crawler_FTUE", "Corruption_Entity"),
+            Kill("Corruption_Entity_Crawler_FTUE", "Corruption_Entity"),
+            Kill("Corruption_Entity", "Corruption_Entity"),
             at(569.30, 373.32, 26.30),
             at(564.84, 371.00, 26.86),
             at(542.47, 367.10, 31.98),
@@ -5837,7 +5913,8 @@ pub(crate) mod tests {
         Start(&'static str),
         Cinematic(&'static str),
         Cutscene(&'static str),
-        Kill(&'static str),
+        /// The vitals id and the category of the mob's card (tutorial-quest note, section 4).
+        Kill(&'static str, &'static str),
         Move(Position),
         Loot(&'static [&'static str]),
         Gain(&'static str),
@@ -5962,14 +6039,14 @@ pub(crate) mod tests {
                 RetailStep::Cutscene(cutscene) => {
                     run.event(Event::CutsceneEnded(lowercase_crc32(cutscene)), now)
                 }
-                RetailStep::Kill(vitals) => {
+                RetailStep::Kill(vitals, category) => {
                     let (vitals_id, categories) =
                         kill_types.of(lowercase_crc32(vitals)).expect("kill type");
                     run.event(
                         Event::Killed {
                             vitals_id,
                             categories,
-                            spawn_categories: &[],
+                            spawn_categories: &[lowercase_crc32(category)],
                         },
                         now,
                     )

@@ -5,6 +5,7 @@
 import { playerEntity, selectionRows } from '/web/entity.js';
 import { RANK_NAMES, maintenanceRequest, sendGmAndSay } from '/web/gm.js';
 import { mountPlayerControls } from '/web/gm-player.js';
+import { layerNumbers } from '/web/layers.js';
 
 const ME_URL = '/api/auth/me';
 const LOGOUT_URL = '/api/auth/logout';
@@ -82,10 +83,13 @@ const picked = document.getElementById('picked');
 /** The players online by entity number, as last read. */
 let online = new Map();
 let pickedEntity = null;
+/** The numbers of the live layers, as last read. */
+let liveLayers = layerNumbers(null);
 
 const controls = mountPlayerControls(document.getElementById('picked-controls'), {
   entity: () => online.get(pickedEntity),
   players: () => [...online.values()],
+  layers: () => liveLayers,
   say,
   sent: () => loadAudit(),
   placesOpen: true,
@@ -124,7 +128,7 @@ function showOnline() {
     button.type = 'button';
     button.className = 'online-player';
     button.setAttribute('aria-pressed', String(player.entity === pickedEntity));
-    button.textContent = `${player.name} · ${player.sim} · ${player.state}`;
+    button.textContent = `${player.name} · ${player.at} · ${player.state}`;
     button.addEventListener('click', () => {
       const first = pickedEntity !== player.entity;
       pickedEntity = player.entity;
@@ -146,6 +150,7 @@ async function loadOnline() {
     return;
   }
   const view = await response.json();
+  liveLayers = layerNumbers(view.table);
   online = new Map((view.players ?? []).map((player) => [player.entity, playerEntity(player)]));
   showOnline();
   showPicked();

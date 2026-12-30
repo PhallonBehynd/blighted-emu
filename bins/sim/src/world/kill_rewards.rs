@@ -119,12 +119,16 @@ impl CreditHits {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct KillCredits {
     hits: HashMap<u64, Vec<CreditHits>>,
+    /// when each mob at death's door fell (sim ms): its hits credit as they did then
+    fell: HashMap<u64, u64>,
 }
 
 impl KillCredits {
     /// Player `player` hit mob `mob` for `amount` at `now_ms`; a player whose last hit is older
     /// than the credit time starts over (Inferred).
     fn note(&mut self, mob: u64, player: u64, amount: u32, now_ms: u64) {
+        // a hit lands on no mob at the door, so it stands again
+        self.fell.remove(&mob);
         let hits = self.hits.entry(mob).or_default();
         match hits.iter_mut().find(|hits| hits.player == player) {
             Some(hits) => {
@@ -142,26 +146,55 @@ impl KillCredits {
         }
     }
 
-    /// The players whose hits on mob `mob` of `max_health` credit them at `now_ms`, in the
-    /// order they first hit; the hits stay.
+    /// mob `mob` fell to death's door at `now_ms`. a long door must not cost the credit
+    pub(super) fn fall(&mut self, mob: u64, now_ms: u64) {
+        self.fell.insert(mob, now_ms);
+    }
+
+    /// mob `mob` left death's door
+    pub(super) fn leave_door(&mut self, mob: u64) {
+        self.fell.remove(&mob);
+    }
+
+    /// The players whose hits on mob `mob` of `max_health` credit them at `now_ms`, or at its
+    /// fall while it lies at death's door, in the order they first hit; the hits stay.
     fn credited(&self, mob: u64, max_health: u32, now_ms: u64) -> Vec<u64> {
         let needed = f64::from(max_health) * f64::from(CREDIT_HEALTH_SHARE);
+        let at_ms = self.fell.get(&mob).copied().unwrap_or(now_ms);
         self.hits
             .get(&mob)
             .into_iter()
             .flatten()
-            .filter(|hits| hits.fresh(now_ms) && damage_amount(hits.damage) >= needed)
+            .filter(|hits| hits.fresh(at_ms) && damage_amount(hits.damage) >= needed)
             .map(|hits| hits.player)
             .collect()
+    }
+
+    /// nobody gets credit for the hits on mob `mob` so far
+    pub(super) fn forget(&mut self, mob: u64) {
+        self.hits.remove(&mob);
+        self.fell.remove(&mob);
+    }
+
+    /// the player of `players` that hit mob `mob` last
+    fn last_of(&self, mob: u64, players: &[u64]) -> Option<u64> {
+        self.hits
+            .get(&mob)?
+            .iter()
+            .filter(|hits| players.contains(&hits.player))
+            .max_by_key(|hits| hits.last_ms)
+            .map(|hits| hits.player)
     }
 
     /// [`KillCredits::credited`], then the mob's hits go, and so do every mob's hits older than
     /// the credit time.
     fn take(&mut self, mob: u64, max_health: u32, now_ms: u64) -> Vec<u64> {
         let credited = self.credited(mob, max_health, now_ms);
-        self.hits.remove(&mob);
-        self.hits.retain(|_, hits| {
-            hits.retain(|hits| hits.fresh(now_ms));
+        self.forget(mob);
+        let fell = &self.fell;
+        self.hits.retain(|mob, hits| {
+            let at_ms = fell.get(mob).copied().unwrap_or(now_ms);
+            hits.retain(|hits| hits.fresh(at_ms));
             !hits.is_empty()
         });
         credited
@@ -192,12 +225,38 @@ fn kill_share(kind: Option<InstanceKind>, players: usize) -> f32 {
 }
 
 impl SimWorld {
+    /// mob `mob` is the kill of player `killer`: its loot, its quest kill, the scripts, its rewards
+    pub(super) fn mob_killed(&mut self, mob: u64, killer: u64, now_ms: u64) {
+        self.mobs.note_killed(mob);
+        self.drop_loot(mob, killer, now_ms);
+        self.quest_kill(mob, killer, now_ms);
+        self.note_kill(mob, killer);
+        self.reward_kill(mob, killer);
+    }
+
+    /// the player whose kill mob `mob` is when its own hit ends it: of the players that its kill
+    /// credits, the last that hit it. retail: a swamp fiend that blew itself up had a loot bag in
+    /// 110 of 124 deaths when it was hurt before, in 7 of 124 when it was not
+    pub(super) fn last_credited(&mut self, mob: u64) -> Option<u64> {
+        let (max_health, at) = self.credit_mob(mob);
+        let hitters = self
+            .kill_credits
+            .credited(mob, max_health, self.last_now_ms);
+        let near: Vec<u64> = self
+            .in_credit_range(hitters, mob, at)
+            .iter()
+            .map(Credited::number)
+            .collect();
+        self.kill_credits.last_of(mob, &near)
+    }
+
     /// Mob `mob` died by a hit of player `killer` (entity number): an Outpost Rush match hears
     /// it ([`super::outpost_rush_boss`]), an expedition scores a named kill
     /// ([`SimWorld::expedition_mob_killed`]), each credited player of this sim gains the kill's
     /// character and weapon mastery experience and its game event, the sim of each credited
     /// player of another sim gets a [`KillCredit`] (module text), and the killer's meta
-    /// achievements count the kill.
+    /// achievements count the kill. A wave mob of an invasion gives its points
+    /// ([`super::invasions`]).
     pub(super) fn reward_kill(&mut self, mob: u64, killer: u64) {
         self.outpost_rush_mob_killed(mob, killer);
         self.expedition_mob_killed(mob);
@@ -213,7 +272,7 @@ impl SimWorld {
             Some(InstanceKind::Catacombs | InstanceKind::Expedition)
         );
         let credited = if instance {
-            self.kill_credits.hits.remove(&mob);
+            self.kill_credits.forget(mob);
             self.player_by_number(killer)
                 .map(|entity| Credited::Here(entity, killer))
                 .into_iter()
@@ -241,6 +300,8 @@ impl SimWorld {
                 )),
             }
         }
+        let takers: Vec<Entity> = here.iter().map(|(taker, _)| *taker).collect();
+        self.invasion_mob_killed(mob, &takers);
         for (taker, _) in &here {
             self.give_kill_experience(*taker, vitals, mob_level, tutorial_mob, credit);
             self.run_own_passives(
@@ -459,15 +520,11 @@ impl SimWorld {
             return;
         };
         let player = &mut *player;
-        let player_level = content.progression.shown_level_of(player.experience);
+        let gap = content.progression.level_gap(player.experience, mob_level);
         let raw = content
             .kill_experience
             .of(mob_level)
-            .and_then(|base| {
-                content
-                    .kill_rewards
-                    .raw_experience(vitals, base, mob_level, player_level)
-            })
+            .and_then(|base| content.kill_rewards.raw_experience(vitals, base, gap))
             .map(|raw| credit.raw_experience(raw));
         if let Some(raw) = raw
             && !tutorial_mob
@@ -610,15 +667,19 @@ mod tests {
     use nw_content::status_effects::{
         EffectSourceRow, RewardMods, StatusEffectRules, StatusEffectSource,
     };
+    use nw_formats::mannequin::DeathActivity;
     use nw_formats::objectstream::lowercase_crc32;
     use nw_messages::{MemberState, ReplicatedList};
     use nw_world::records::VitalsSpawn;
 
     use super::*;
+    use crate::combat::AttackOutcome;
+    use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
     use crate::mobs::mob_entity;
     use crate::world::gear::tests::{STAFF, SWORD, gear_with_staff};
+    use crate::world::status_effects::VitalsTick;
     use crate::world::tests::{
-        MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, settings, table, world_with_combat,
+        MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, join, settings, table, world_with_combat,
         world_with_spawns,
     };
 
@@ -798,7 +859,7 @@ mod tests {
         );
         let mut content = content();
         content.progression = Progression::build(
-            (0..=10).map(|level| (level, level * LEVEL_STEP)),
+            (0..=11).map(|level| (level, level * LEVEL_STEP)),
             [(0, 10), (1, 50), (2, 70)],
             [(SWORD_MASTERY, 3), (STAFF_MASTERY, 3), ("12", 3)],
         );
@@ -959,6 +1020,129 @@ mod tests {
         assert_eq!(state(&mut world, HELPER).0, SHARED);
     }
 
+    /// isabella lies until a player pulls: the hits that felled her must still credit when she ends
+    #[test]
+    fn a_long_door_keeps_the_credit_of_the_fall() {
+        use crate::mobs::tests::{door_combat, reads_its_vitals_state};
+        let combat = door_combat(reads_its_vitals_state);
+        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let mob = mob_entity(0);
+        let beside = world.mobs.get(mob).expect("mob").position.x + 1.0;
+        join(&mut world, PLAYER, beside);
+        let player = world.player_by_number(PLAYER).expect("player");
+        let at = world
+            .world
+            .get::<super::super::Body>(player)
+            .expect("body")
+            .motion
+            .position();
+        world.mobs.get_mut(mob).expect("mob").position = at;
+        world.last_now_ms = NOW;
+        let most = world.mobs.get(mob).expect("mob").health.max();
+        world.note_mob_damage(mob, PLAYER, most);
+        world.mobs.get_mut(mob).expect("mob").health.take(most);
+        assert!(world.goes_to_door(mob, NOW));
+        world.last_now_ms = NOW + CREDIT_TIME_LIMIT_MS + 1;
+        assert_eq!(world.last_credited(mob), Some(PLAYER));
+        let death = DeathActivity {
+            after_s: None,
+            clears_credit: false,
+        };
+        assert!(world.mob_own_death(mob, death, world.last_now_ms).is_some());
+        assert_eq!(world.kill_credits, KillCredits::default());
+    }
+
+    #[test]
+    fn a_mob_that_kills_itself_is_the_kill_of_the_players_that_hurt_it() {
+        /// raw 10 x 0.7 = 7 points, x 2
+        const SHARED: u32 = 14;
+        const LATER_MS: u64 = 1_000;
+        /// more than its health
+        const DEADLY_HITS: usize = 10_000;
+        /// what ends it
+        #[derive(Clone, Copy, PartialEq)]
+        enum End {
+            Hits,
+            Effect,
+            Move { clears_credit: bool },
+        }
+        let players = [(PLAYER, 0.0), (HELPER, 1.0), (FAR, FAR_X)];
+        let ends = [
+            End::Hits,
+            End::Effect,
+            End::Move {
+                clears_credit: false,
+            },
+            End::Move {
+                clears_credit: true,
+            },
+        ];
+        for (hurt, end) in ends.into_iter().flat_map(|end| [(true, end), (false, end)]) {
+            let (mut world, mob, credit) = world_with_a_credit_mob(&players);
+            if hurt {
+                for number in [PLAYER, HELPER, FAR] {
+                    world.note_mob_damage(mob, number, credit);
+                }
+                world.last_now_ms += LATER_MS;
+                world.note_mob_damage(mob, PLAYER, credit);
+            }
+            assert_eq!(world.last_credited(mob), hurt.then_some(PLAYER));
+            match end {
+                End::Effect => {
+                    // `TerminateAI`, which its own move `Despawn` gives it
+                    let tick = VitalsTick {
+                        effect: 0,
+                        health: -f64::from(world.mobs.health(mob).expect("health")),
+                        source: mob,
+                        stamina: 0.0,
+                        damage_type: None,
+                        armor: None,
+                        cast: None,
+                        mana: 0.0,
+                    };
+                    world.mob_vitals_tick(mob, tick, NOW);
+                }
+                End::Hits => {
+                    let row = (TEST_MOB_TABLE, TEST_MOB_ROW);
+                    let killed = (0..DEADLY_HITS).any(|_| {
+                        matches!(
+                            world.mob_self_hit(mob, row, NOW),
+                            Some(AttackOutcome::Killed { .. })
+                        )
+                    });
+                    assert!(killed);
+                }
+                End::Move { clears_credit } => {
+                    let death = DeathActivity {
+                        after_s: Some(0.0),
+                        clears_credit,
+                    };
+                    assert_eq!(
+                        world.mob_own_death(mob, death, NOW),
+                        Some(AttackOutcome::Killed { target: mob })
+                    );
+                    assert_eq!(world.mob_own_death(mob, death, NOW), None, "dead already");
+                }
+            }
+            let credits = hurt
+                && end
+                    != End::Move {
+                        clears_credit: true,
+                    };
+            assert!(world.mobs.get(mob).expect("the mob").health.is_dead());
+            for (number, share) in [(PLAYER, SHARED), (HELPER, SHARED), (FAR, 0)] {
+                let entity = world.player_by_number(number).expect("player");
+                let gained = world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .experience;
+                assert_eq!(gained, if credits { share } else { 0 }, "player {number}");
+            }
+        }
+    }
+
     /// A quest kill counts for the killer and each hitting player in the credit range, not for a
     /// player with no hits.
     #[test]
@@ -1115,6 +1299,64 @@ mod tests {
         assert_eq!(credits.take(MOB, MAX_HEALTH, 1), Vec::<u64>::new());
         credits.take(MOB, MAX_HEALTH, CREDIT_TIME_LIMIT_MS + 1);
         assert!(credits.hits.is_empty(), "every stale hit goes");
+    }
+
+    /// retail `Playthrough_Part_09`: ten kills far below at level 69 gave the cut, and those after
+    /// level 70 the whole
+    #[test]
+    fn a_far_lower_mob_gives_a_level_70_player_the_whole() {
+        const LAST_LEVEL: i64 = 69;
+        const LEVEL_STEP: u32 = 100;
+        /// retail `LevelDisparityData`: 20 levels below cut kill experience by 80 %
+        const GAPS: [(i64, f64); 1] = [(-20, -0.8)];
+        let mut content = content();
+        content.progression = Progression::build(
+            (0..=LAST_LEVEL).map(|level| (level, level * i64::from(LEVEL_STEP))),
+            [(0, 10), (1, 50), (2, 70)],
+            [(SWORD_MASTERY, 3), (STAFF_MASTERY, 3)],
+        );
+        content.kill_rewards = KillRewards::build(
+            [MobRow {
+                vitals_id: LEGION,
+                creature_type: Some("Solo"),
+                no_exp_no_coin: None,
+                kill_event_override: None,
+            }],
+            [],
+            [("Solo", SOLO)],
+            GAPS,
+            [(SWORD, SWORD_MASTERY), (STAFF, STAFF_MASTERY)],
+            [(1, LEVEL_ONE)],
+            [],
+        );
+        let content = Arc::new(content);
+        for (level, held, other) in [(55, 2, 1), (69, 2, 1), (70, 10, 2)] {
+            let mut world = world_with_spawns(vec![VitalsSpawn {
+                vitals_id: lowercase_crc32(LEGION),
+                level: 1,
+                position: [0.0, 10.0, 50.0],
+                ..VitalsSpawn::default()
+            }]);
+            world.content = Arc::clone(&content);
+            world
+                .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+                .expect("admit");
+            let entity = world.player_by_number(PLAYER).expect("player");
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.gear = Some(gear_with_staff());
+                player.experience = (level - 1) * LEVEL_STEP;
+            }
+            world.reward_kill(mob_entity(0), PLAYER);
+            let player = world.world.get::<Player>(entity).expect("player");
+            let mut gained = [SWORD_MASTERY, STAFF_MASTERY].map(|id| {
+                player
+                    .masteries
+                    .experience(content.progression.mastery(id).expect("mastery"))
+            });
+            gained.sort_unstable();
+            assert_eq!(gained, [other, held], "level {level}");
+        }
     }
 
     #[test]

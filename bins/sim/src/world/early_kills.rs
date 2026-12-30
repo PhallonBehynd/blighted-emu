@@ -163,6 +163,29 @@ mod tests {
         assert!(world.early_kills.is_empty(), "it counts once");
     }
 
+    /// a player, 2026-12-29: a new login inside `DungeonAmrine` left the resumed quest without
+    /// its game mode, and the last kill was not counted.
+    #[test]
+    fn a_quest_resumed_by_a_login_inside_the_instance_counts_its_kills() {
+        let mut world = trial(true, 1);
+        world.quest_event(PLAYER, Event::GameEvent("gem"), NOW);
+        let saved = world
+            .departures()
+            .pop()
+            .and_then(|departure| departure.quests);
+        let mut admit = admit_at(PLAYER, 10.0, true);
+        world.leave(&admit.connection).expect("left");
+        admit.quests = saved.expect("quests");
+        world.instance_run = Some(super::super::instances::InstanceRun::of_mode(
+            TRIAL,
+            vec![admit.character],
+        ));
+        world.admit(&admit, NOW, NOW).expect("admit");
+        assert!(!boss_counted(&world));
+        world.quest_event(PLAYER, BOSS, NOW);
+        assert!(boss_counted(&world));
+    }
+
     #[test]
     fn an_early_kill_counts_only_in_an_instance_and_for_a_step_of_one_kill() {
         for (instance_sim, count) in [(false, 1), (true, 2)] {

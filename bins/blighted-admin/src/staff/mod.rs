@@ -20,11 +20,12 @@ pub mod api;
 
 use std::collections::BTreeMap;
 
+use nw_common::time::unix_ms;
 use nw_db::{
     AccountContact, AccountHold, AccountHolds, AdminRank, BanKey, DbError, Delivery,
     DeliveryNotice, EconomyRow, LoginBanRow, PgPool, PlayerReportRow, ReportQuery, ReportReview,
-    ReportState, SaveOutcome, SavedCharacter, SavedItemRolls, SavedPosition, SavedTake,
-    WorldAuditQuery, WorldAuditRow,
+    ReportState, SaveOutcome, SavedCharacter, SavedItem, SavedItemRolls, SavedPlace, SavedPosition,
+    SavedTake, WorldAuditQuery, WorldAuditRow,
 };
 use nw_login::contact_keys::ContactKeys;
 use serde::Serialize;
@@ -498,20 +499,24 @@ impl Staff {
         }
     }
 
-    /// The world's characters whose name holds `search` (any case; every one for an empty
-    /// text), by name, `limit` at most, each with its saved position
+    /// How many of the world's characters have a name that holds `search`, and of those, by
+    /// name, `limit` at most after the first `offset`, each with its saved position
     /// ([`nw_db::saved_characters`]).
     pub async fn characters(
         &self,
         search: &str,
         limit: i64,
-    ) -> Result<Vec<SavedCharacter>, DbError> {
+        offset: i64,
+    ) -> Result<(i64, Vec<SavedCharacter>), DbError> {
         match &self.store {
-            StaffStore::Postgres { world, .. } => {
-                nw_db::saved_characters(world, search, limit).await
-            }
+            StaffStore::Postgres { world, .. } => Ok((
+                nw_db::saved_character_count(world, search).await?,
+                nw_db::saved_characters(world, search, limit, offset).await?,
+            )),
             #[cfg(test)]
-            StaffStore::Memory(memory) => Ok(memory::lock(memory).characters_named(search, limit)),
+            StaffStore::Memory(memory) => {
+                Ok(memory::lock(memory).characters_named(search, limit, offset))
+            }
         }
     }
 
@@ -701,6 +706,36 @@ impl Staff {
         }
     }
 
+    /// The saved items of `character` ([`nw_db::character_items`]); `None` when none were
+    /// saved yet.
+    pub async fn saved_items(&self, character: Uuid) -> Result<Option<Vec<SavedItem>>, DbError> {
+        match &self.store {
+            StaffStore::Postgres { world, .. } => nw_db::character_items(world, character).await,
+            #[cfg(test)]
+            StaffStore::Memory(memory) => Ok(memory::lock(memory).stacks.get(&character).cloned()),
+        }
+    }
+
+    /// Takes `quantity` of `item_id` from the saved stack at `place` of `character`, which is
+    /// not in the game ([`nw_db::take_saved_stack`]); false when that place does not hold them.
+    pub async fn take_saved_stack(
+        &self,
+        character: Uuid,
+        place: SavedPlace,
+        item_id: &str,
+        quantity: u32,
+    ) -> Result<bool, DbError> {
+        match &self.store {
+            StaffStore::Postgres { world, .. } => {
+                nw_db::take_saved_stack(world, character, place, item_id, quantity, unix_ms()).await
+            }
+            #[cfg(test)]
+            StaffStore::Memory(memory) => {
+                Ok(memory::lock(memory).take_stack(character, place, item_id, quantity))
+            }
+        }
+    }
+
     /// Takes coins and items from `character` while it is offline ([`nw_db::take_saved_goods`]).
     pub async fn take_saved(
         &self,
@@ -797,6 +832,8 @@ pub mod memory {
         pub rolled_back: HashSet<i64>,
         /// The offline characters' goods.
         pub saved: HashMap<Uuid, SavedGoods>,
+        /// The offline characters' item stacks.
+        pub stacks: HashMap<Uuid, Vec<SavedItem>>,
         /// The deliveries owed.
         pub owed: Vec<Delivery>,
         /// The world's characters with their saved positions.
@@ -835,7 +872,12 @@ pub mod memory {
             true
         }
 
-        pub(super) fn characters_named(&self, search: &str, limit: i64) -> Vec<SavedCharacter> {
+        pub(super) fn characters_named(
+            &self,
+            search: &str,
+            limit: i64,
+            offset: i64,
+        ) -> (i64, Vec<SavedCharacter>) {
             let wanted = search.to_lowercase();
             let mut found: Vec<SavedCharacter> = self
                 .places
@@ -844,8 +886,13 @@ pub mod memory {
                 .cloned()
                 .collect();
             found.sort_by_key(|saved| saved.name.to_lowercase());
-            found.truncate(usize::try_from(limit).unwrap_or_default());
-            found
+            let total = i64::try_from(found.len()).unwrap_or(i64::MAX);
+            let page = found
+                .into_iter()
+                .skip(usize::try_from(offset).unwrap_or_default())
+                .take(usize::try_from(limit).unwrap_or_default())
+                .collect();
+            (total, page)
         }
 
         pub(super) fn move_saved(
@@ -996,6 +1043,31 @@ pub mod memory {
             }
             self.rolled_back.extend(ids);
             Ok(())
+        }
+
+        pub(super) fn take_stack(
+            &mut self,
+            character: Uuid,
+            place: SavedPlace,
+            item_id: &str,
+            quantity: u32,
+        ) -> bool {
+            let Some(stacks) = self.stacks.get_mut(&character) else {
+                return false;
+            };
+            let Some(index) = stacks.iter().position(|stack| {
+                stack.place == place
+                    && stack.item_id.eq_ignore_ascii_case(item_id)
+                    && quantity > 0
+                    && stack.quantity >= quantity
+            }) else {
+                return false;
+            };
+            stacks[index].quantity -= quantity;
+            if stacks[index].quantity == 0 {
+                stacks.remove(index);
+            }
+            true
         }
 
         pub(super) fn take_saved(

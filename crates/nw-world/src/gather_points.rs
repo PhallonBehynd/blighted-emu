@@ -5,6 +5,7 @@
 use nw_content::gathering::CyclicGatherables;
 use nw_formats::objectstream::lowercase_crc32;
 
+use crate::capitals::capital_id;
 use crate::records::{GatherablePoint, WorldFile};
 
 /// How near a world gatherable point of a cyclic's gatherable stands to the capital of that
@@ -49,11 +50,90 @@ pub fn level_gather_points(level: &WorldFile, cyclics: &CyclicGatherables) -> Ve
     points
 }
 
+/// The start of the file name of a fishing hotspot's slice, lowercase.
+const HOTSPOT_FILE: &str = "fishing_hotspot_";
+
+/// The fishing hotspots of `level`: the entity id, the slice path and the place of each capital
+/// of a hotspot slice (`CoatGen\\615faa04\fishing_hotspot_rare_1287279073.dynamicslice`, some
+/// with capital letters). Observed: they are capitals, none is among the spawned slices; the open
+/// world of build 25810808 has 87, each on a gatherable point of its kind.
+pub fn level_fishing_hotspots(level: &WorldFile) -> impl Iterator<Item = (u64, &str, [f32; 3])> {
+    level.capitals.iter().filter_map(|capital| {
+        let file = capital.slice_name.rsplit(['/', '\\']).next()?;
+        file.to_lowercase()
+            .starts_with(HOTSPOT_FILE)
+            .then_some(())?;
+        Some((
+            capital_id(&capital.id)?,
+            capital.slice_name.as_str(),
+            capital.position,
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::records::Capital;
 
     use super::*;
+
+    /// Report 2026-12-29: the server knew no hotspot at all; it looked among the spawned slices.
+    #[test]
+    fn the_hotspots_are_capitals_in_either_letter_case() {
+        const PLACE: [f32; 3] = [10006.579, 2838.4192, 40.0];
+        let capital = |slice: &str| Capital {
+            id: "aef3b82e-3725-bbd5-de98-d6cd829bf593".to_owned(),
+            slice_name: slice.to_owned(),
+            position: PLACE,
+            ..Capital::default()
+        };
+        let slices = [
+            "CoatGen\\\\615faa04\\fishing_hotspot_rare_1287279073.dynamicslice",
+            "CoatGen\\\\4d220314\\Fishing_Hotspot_Broad_287951831.dynamicslice",
+            "<PLOT>",
+        ];
+        let level = WorldFile {
+            capitals: slices.map(capital).to_vec(),
+            ..WorldFile::default()
+        };
+        let id = capital_id(&level.capitals[0].id).expect("id");
+        let found: Vec<_> = level_fishing_hotspots(&level).collect();
+        assert_eq!(found, [(id, slices[0], PLACE), (id, slices[1], PLACE)]);
+    }
+
+    /// Every hotspot of the open world stands on a gather point of the kind its table names, and
+    /// a cast on its centre finds it.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_cast_on_each_installed_hotspot_finds_it() {
+        let layout = nw_content::layout::repo_layout();
+        let level = WorldFile::load(&layout, "newworld_vitaeeterna").expect("world");
+        let bundle = nw_content::ContentBundle::load(&layout).expect("bundle");
+        let rules = nw_content::fishing::FishingRules::from_tables(&bundle.tables)
+            .with_hotspots(level_fishing_hotspots(&level));
+        assert_eq!(rules.hotspot_places().len(), 87);
+        for (number, place) in rules.hotspot_places().iter().enumerate() {
+            let [x, y, _] = place.position;
+            let kind = lowercase_crc32(&place.gatherable);
+            assert!(
+                level.gatherables.iter().any(|point| {
+                    let [px, py, _] = point.position;
+                    point.gatherable_id == kind && (px - x).hypot(py - y) < CYCLIC_ON_POINT_M
+                }),
+                "{place:?}"
+            );
+            let hit = rules.hotspot_at(x, y, 250, |_| true);
+            assert!(
+                hit.is_some_and(|(found, hotspot)| found == number && hotspot.crc != 0),
+                "{place:?}"
+            );
+        }
+        // The report's: Windsward, a rare one.
+        let (_, rare) = rules
+            .hotspot_at(10006.327, 2838.406, 7, |_| true)
+            .expect("the reported hotspot");
+        assert_eq!(rare.id.to_lowercase(), "hotspot_rare_28");
+    }
 
     #[test]
     fn a_cyclic_capital_without_a_point_gets_one_point_per_gatherable_it_shows() {

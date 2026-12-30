@@ -456,6 +456,8 @@ pub struct View {
     pub version: &'static str,
     /// The page where players report a problem; `None` hides its button.
     pub reports_page: Option<&'static str>,
+    /// The community's item database; `None` hides its button.
+    pub database_page: Option<&'static str>,
 }
 
 /// The launcher state.
@@ -1236,6 +1238,7 @@ impl Session {
             updating: self.updating,
             version: VERSION,
             reports_page: built_in::REPORTS,
+            database_page: built_in::DATABASE,
         }
     }
 }

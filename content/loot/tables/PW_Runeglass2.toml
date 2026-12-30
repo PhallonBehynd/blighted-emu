@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_Runeglass2"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "Runeglass_Gem_Aquamarine_Arcane", 2 = "Runeglass_Gem_Aquamarine_Melee", 3 = "Runeglass_Gem_Aquamarine_Ranged", 4 = "Runeglass_Gem_Carnelian_Heal", 5 = "Runeglass_Gem_Carnelian_Stamina", 6 = "Runeglass_Gem_Carnelian_Mana", 7 = "Runeglass_Gem_Carnelian_Fire", 8 = "Runeglass_Gem_Carnelian_Ice", 9 = "Runeglass_Gem_Carnelian_Void", 10 = "Runeglass_Gem_Carnelian_Lightning", 11 = "Runeglass_Gem_Carnelian_Nature", 12 = "Runeglass_Gem_Carnelian_Arcane", 13 = "Runeglass_Gem_Carnelian_Melee", 14 = "Runeglass_Gem_Carnelian_Ranged", 15 = "Runeglass_Gem_Diamond_Heal", 16 = "Runeglass_Gem_Diamond_Stamina", 17 = "Runeglass_Gem_Diamond_Mana", 18 = "Runeglass_Gem_Diamond_Fire", 19 = "Runeglass_Gem_Diamond_Ice", 20 = "Runeglass_Gem_Diamond_Void", 21 = "Runeglass_Gem_Diamond_Lightning", 22 = "Runeglass_Gem_Diamond_Nature", 23 = "Runeglass_Gem_Diamond_Arcane", 24 = "Runeglass_Gem_Diamond_Melee", 25 = "Runeglass_Gem_Diamond_Ranged", 26 = "Runeglass_Gem_Emerald_Heal", 27 = "Runeglass_Gem_Emerald_Stamina", 28 = "Runeglass_Gem_Emerald_Mana", 29 = "Runeglass_Gem_Emerald_Fire", 30 = "Runeglass_Gem_Emerald_Ice" }

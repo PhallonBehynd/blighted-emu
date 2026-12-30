@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 
 use crate::Tables;
+use crate::charms::is_empty_gem_socket;
 use crate::perks::{PERK_SLOTS, PerkTable, RarityScales, chance_hit, parts, perk_count};
 
 /// What the ids of the charms made from artifacts start with.
@@ -35,6 +36,9 @@ pub const SOCKET_GEM: &str = "Gem";
 pub struct ItemRollRow {
     /// `ItemID`.
     pub item_id: String,
+    /// Whether `Name` is filled: a weapon that only a mob holds has no name, text or icon (344 of
+    /// the 349 rows of `MasterItemDefinitions_AI`, build 25810808).
+    pub named: bool,
     /// The parts of `ItemClass`.
     pub classes: Vec<String>,
     /// `Tier`; 0 when unset.
@@ -151,6 +155,10 @@ impl ItemRolls {
                 let min_gear_score = number(row.min_gear_score).unwrap_or_default();
                 ItemRollRow {
                     item_id: row.item_id.clone(),
+                    named: row
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| !name.trim().is_empty()),
                     classes: parts(row.item_class.as_deref()),
                     tier: number(row.tier).unwrap_or_default(),
                     min_gear_score,
@@ -267,6 +275,25 @@ impl ItemRolls {
             .collect()
     }
 
+    /// The charm that puts perk `perk_id` (any case) into an item: of the items with a charm's
+    /// socket type (no gem), the one whose bucket names the perk, the lowest id of several.
+    pub fn charm_of_perk(&self, perk_id: &str) -> Option<&str> {
+        self.items
+            .values()
+            .filter(|item| {
+                let socket = item.socket_type.as_deref();
+                socket.is_some_and(|socket| crate::charms::charm_perk_type(socket).is_some())
+            })
+            .filter(|item| {
+                item.resource_bucket.iter().any(|bucket| {
+                    let perks = self.perks.bucket_perks(bucket);
+                    perks.iter().any(|perk| perk.eq_ignore_ascii_case(perk_id))
+                })
+            })
+            .map(|item| item.item_id.as_str())
+            .min()
+    }
+
     /// The roll data of every item, in no set order.
     pub fn rows(&self) -> impl Iterator<Item = &ItemRollRow> {
         self.items.values()
@@ -294,8 +321,10 @@ impl ItemRolls {
     /// The best item of `item_id`'s kind: of the items whose `ItemClass` holds the same classes
     /// (the same slot, weapon type or armor weight) and whose gear score is not fixed (a fixed
     /// `GearScoreOverride` marks the playtest and blank items), the one with the highest
-    /// `MaxGearScore`, the lowest id first on a tie, among those `fits` takes; `None` for an
-    /// unknown item or when none fits.
+    /// `MaxGearScore`, the lowest id first on a tie, among those with a name that `fits` takes;
+    /// `None` for an unknown item or when none fits. An item with no name is a mob's: live
+    /// 2026-12-26 `Blackbone_Greataxe` (top gear score 1500, a player's great axe stops at 800)
+    /// had no name, no icon and no model on the back.
     pub fn best_of_kind(
         &self,
         item_id: &str,
@@ -304,7 +333,8 @@ impl ItemRolls {
         let kind = sorted_classes(&self.item(item_id)?.classes);
         self.items
             .values()
-            .filter(|row| row.gear_score_override.is_none() && sorted_classes(&row.classes) == kind)
+            .filter(|row| row.named && row.gear_score_override.is_none())
+            .filter(|row| sorted_classes(&row.classes) == kind)
             .filter(|row| fits(row))
             .max_by(|a, b| {
                 a.max_gear_score
@@ -353,6 +383,10 @@ impl ItemRolls {
     /// craft), in slot order (module notes), its gear score's perk count settled by `scales`
     /// ([`RarityScales::settle`]; a `ForceRarity` floor stays). `below(n)` is a random number
     /// below `n`.
+    ///
+    /// An item has one gem socket at most. The one exception (user rule 2026-12-28): a craft with
+    /// the gem setting pins (`GemSocketPinsT1`, a forced empty gem socket) gets their socket
+    /// besides the item's own one, whether that is fixed or drawn.
     pub fn roll_perks(
         &self,
         item_id: &str,
@@ -380,13 +414,16 @@ impl ItemRolls {
             .settle(by_gear_score, below)
             .max(usize::try_from(forced_floor).unwrap_or(PERK_SLOTS))
             .min(PERK_SLOTS);
+        let mut pinned = false;
         for perk_id in forced {
             let perk_id = self.perks.swapped(&row.item_id, &row.classes, perk_id);
             let fits = self
                 .perks
                 .perk(&perk_id)
                 .is_some_and(|perk| perk.fits(&row.classes));
-            if fits && perks.len() < PERK_SLOTS && !perks.contains(&perk_id) {
+            let pins = !pinned && is_empty_gem_socket(&perk_id);
+            if fits && perks.len() < PERK_SLOTS && (pins || !perks.contains(&perk_id)) {
+                pinned |= pins;
                 perks.push(perk_id);
             }
         }
@@ -410,9 +447,14 @@ impl ItemRolls {
                 left -= chance;
             }
             let (bucket, _) = free.remove(drawn);
-            if let Some(perk_id) =
-                self.perks
-                    .pick(bucket, &row.item_id, &row.classes, &perks, below)
+            // The socket of the pins does not count against the item's own one.
+            let mut held = perks.clone();
+            if pinned && let Some(at) = held.iter().position(|id| is_empty_gem_socket(id)) {
+                held.remove(at);
+            }
+            if let Some(perk_id) = self
+                .perks
+                .pick(bucket, &row.item_id, &row.classes, &held, below)
             {
                 perks.push(perk_id);
             }
@@ -592,6 +634,7 @@ mod tests {
     fn the_best_of_a_kind_has_the_highest_gear_score_of_its_classes_without_a_fixed_one() {
         let row = |item_id: &str, classes: &str, max_gear_score, fixed: Option<u32>| ItemRollRow {
             item_id: item_id.to_owned(),
+            named: true,
             classes: parts(Some(classes)),
             max_gear_score,
             gear_score_override: fixed,
@@ -630,6 +673,15 @@ mod tests {
                     900,
                     None,
                 ),
+                ItemRollRow {
+                    named: false,
+                    ..row(
+                        "MobSwordT5",
+                        "EquippableMainHand+Weapon+Melee+Sword",
+                        1500,
+                        None,
+                    )
+                },
             ],
             PerkTable::default(),
         );
@@ -638,7 +690,7 @@ mod tests {
                 .best_of_kind("1hSwordT2_FTUE", |_| true)
                 .map(|best| best.item_id.as_str()),
             Some("Infix_Enrage_1hLongsword"),
-            "same classes in any order, highest gear score, lowest id on a tie, no fixed score"
+            "same classes in any order, highest gear score, lowest id on a tie, no fixed score, a name"
         );
         assert_eq!(
             rolls
@@ -701,6 +753,48 @@ mod tests {
         );
         assert_eq!(forced.perks.len(), 4);
         assert!(forced.perks.contains(&"PerkID_Forced".to_owned()));
+    }
+
+    /// One gem socket at most, whatever is drawn; the gem setting pins of a craft give one more.
+    #[test]
+    fn the_gem_setting_pins_give_a_second_gem_socket_and_no_third() {
+        const GEM: &str = "PerkID_Gem_EmptyGemSlot";
+        let rolls = |fixed: &[&str]| {
+            let table = PerkTable::build(PerkSource {
+                sheets: vec![PerkSheet {
+                    unique_id: "ItemPerks".to_owned(),
+                    perks: vec![perk(GEM, "EmptyGem"), perk("PerkID_A", "A")],
+                }],
+                buckets: vec![PerkBucketRow {
+                    id: "Gems".to_owned(),
+                    chance: Some(1.0),
+                    entries: vec![GEM.to_owned()],
+                    ..PerkBucketRow::default()
+                }],
+                ..PerkSource::default()
+            });
+            let row = ItemRollRow {
+                item_id: SWORD.to_owned(),
+                classes: parts(Some("EquippableMainHand+Sword")),
+                tier: 5,
+                min_gear_score: 500,
+                max_gear_score: 700,
+                fixed: fixed.iter().map(|id| (*id).to_owned()).collect(),
+                buckets: std::array::from_fn(|_| "Gems".to_owned()),
+                can_have_perks: true,
+                ..ItemRollRow::default()
+            };
+            ItemRolls::build([row], table)
+        };
+        let pins = [GEM.to_owned()];
+        for fixed in [&["PerkID_A"][..], &["PerkID_A", GEM][..]] {
+            let rolls = rolls(fixed);
+            for (forced, sockets) in [(&[][..], 1), (&pins[..], 2)] {
+                let made = rolls.roll(SWORD, 700, forced, &RarityScales::GAME_DATA, &mut |_| 0);
+                let gems = made.perks.iter().filter(|id| *id == GEM).count();
+                assert_eq!(gems, sockets, "fixed {fixed:?}, forced {forced:?}");
+            }
+        }
     }
 
     /// A lower epic share rolls a tier 4 item at 450 (4 perks, epic) one rarity lower (3 perks,

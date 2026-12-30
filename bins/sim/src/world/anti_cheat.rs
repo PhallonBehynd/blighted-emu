@@ -266,7 +266,9 @@ impl WalletWatch {
 
     /// Looks at the wallet of `coins` at `now_ms`, with the coin `changes` since the last look:
     /// the hour's rise and its rises by reason when it passed [`GOLD_PER_HOUR_FLAG`] (the hour
-    /// then starts again). A fall is no rise.
+    /// then starts again). A fall is no rise, and neither is a rise the staff made
+    /// ([`CoinReason::is_staff`]; owner live test 2026-12-28: a game master's set of its own
+    /// coins flagged it).
     fn look(
         &mut self,
         coins: u64,
@@ -278,11 +280,22 @@ impl WalletWatch {
             self.gained = 0;
             self.gained_by.clear();
         }
-        self.gained = self
-            .gained
-            .saturating_add(coins.saturating_sub(self.last_coins));
+        let staff_rise = changes
+            .iter()
+            .filter(|change| change.delta > 0 && change.reason.is_staff())
+            .fold(0_u64, |rise, change| {
+                rise.saturating_add(change.delta.unsigned_abs())
+            });
+        self.gained = self.gained.saturating_add(
+            coins
+                .saturating_sub(self.last_coins)
+                .saturating_sub(staff_rise),
+        );
         self.last_coins = coins;
-        for change in changes.iter().filter(|change| change.delta > 0) {
+        for change in changes
+            .iter()
+            .filter(|change| change.delta > 0 && !change.reason.is_staff())
+        {
             let gained = self.gained_by.entry(change.reason).or_default();
             *gained = gained.saturating_add(change.delta.unsigned_abs());
         }
@@ -363,9 +376,9 @@ struct DamageWindow {
     total: u64,
     /// The highest ceiling of the hits since then: the rate holds the attacker's strongest
     /// attack, not only the newest one. A row of coefficient 0 (the musket's Sticky Bomb as it
-    /// sticks, `Musket_StickyBomb_Projectile`) hits [`nw_sim_core::combat::MIN_HIT`] and has a ceiling of 2; live
-    /// 2026-12-19 04:15:19.842 (sim-3), its 1 point on a dragon the same player's bow hit for
-    /// some thousand points in the window flagged `above_rate`.
+    /// sticks, `Musket_StickyBomb_Projectile`) has a ceiling of 0; live 2026-12-19 04:15:19.842
+    /// (sim-3), its hit on a dragon the same player's bow hit for some thousand points in the
+    /// window flagged `above_rate`.
     ceiling: u32,
 }
 
@@ -865,7 +878,6 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use nw_sim_core::Position;
-    use nw_sim_core::combat::MIN_HIT;
 
     use super::*;
     use nw_messages::{ClientControls, ClientInputMsg, InputDevice, LookDir};
@@ -1148,7 +1160,7 @@ mod tests {
 
     #[test]
     fn a_teleport_is_far_longer_than_the_budget_and_far_faster_than_the_limit() {
-        let limits = MoveLimits::new(RUN_MPS, RUN_MARGIN, BURST_S, 2.0, 64.0).expect("limits");
+        let limits = MoveLimits::new(RUN_MPS, RUN_MARGIN, BURST_S, 2.0).expect("limits");
         let budget = limits.max_budget_m();
         let jump = |cost_m, elapsed_ms| Jump { cost_m, elapsed_ms };
         assert!(is_teleport(&limits, jump(budget * 10.0, 100)));
@@ -1219,8 +1231,8 @@ mod tests {
 
     /// Live 2026-12-19 04:15:19.842 (sim-3): a bow hit a dragon for some thousand points in the
     /// window, then the musket's Sticky Bomb stuck to it (`Musket_StickyBomb_Projectile`:
-    /// coefficient 0, no crit) for its 1 point, and the rate check flagged `above_rate` at the
-    /// bomb's ceiling of 2.
+    /// coefficient 0, no crit), and the rate check flagged `above_rate` at the bomb's own
+    /// ceiling.
     #[test]
     fn a_weak_row_after_strong_paced_hits_is_no_damage_rate_flag() {
         /// The bow hits of the window before the bomb.
@@ -1231,7 +1243,7 @@ mod tests {
             ..ATTACK
         };
         let stick_ceiling = hit_ceiling(&stick);
-        assert_eq!(stick_ceiling, 2, "the least hit, doubled");
+        assert_eq!(stick_ceiling, 0, "a row without damage");
         let ceiling = hit_ceiling(&ATTACK);
         let mut window = DamageWindow::default();
         for hit in 0..STRONG_HITS {
@@ -1239,8 +1251,8 @@ mod tests {
         }
         let stuck_ms = START_MS + STRONG_HITS * INTERVAL_MS;
         assert!(
-            !window.add(MIN_HIT, stick_ceiling, INTERVAL_MS, stuck_ms),
-            "the bomb's 1 point"
+            !window.add(0, stick_ceiling, INTERVAL_MS, stuck_ms),
+            "the bomb as it sticks"
         );
     }
 
@@ -1376,6 +1388,39 @@ mod tests {
                     0
                 ),
             ]
+        );
+    }
+
+    /// Owner live test 2026-12-28 (game VM, 20:20:29Z): a game master's set of its own coins
+    /// flagged it `above_rate`.
+    #[test]
+    fn a_staff_rise_is_no_rise_of_play() {
+        let mut watch = WalletWatch::new(0, START_MS);
+        let set = |reason, delta| CoinChange { reason, delta };
+        let grant = i64::try_from(2 * GOLD_PER_HOUR_FLAG).expect("coins");
+        assert_eq!(
+            watch.look(
+                2 * GOLD_PER_HOUR_FLAG,
+                &[set(CoinReason::GmSet, grant)],
+                START_MS + 1
+            ),
+            None,
+            "a game master's set"
+        );
+        let sale = i64::try_from(GOLD_PER_HOUR_FLAG + 1).expect("coins");
+        let flagged = watch
+            .look(
+                3 * GOLD_PER_HOUR_FLAG + 1,
+                &[set(CoinReason::Trade, sale)],
+                START_MS + 2,
+            )
+            .expect("play past the flag");
+        assert_eq!(
+            flagged,
+            (
+                GOLD_PER_HOUR_FLAG + 1,
+                BTreeMap::from([(CoinReason::Trade, GOLD_PER_HOUR_FLAG + 1)])
+            )
         );
     }
 

@@ -9,7 +9,7 @@
 //!   [`crate::subject::social_group`], request/reply), then opens the instance on a free
 //!   instance sim of the level ([`InstanceCommand::Open`] on [`crate::subject::sim_instance`],
 //!   request/reply) or finds the group's open one, and answers [`InstanceReply`].
-//! - The players move with the handoff path (`HandoffOffer` with `enter_level`) to the instance
+//! - The players move with the handoff path (`HandoffOffer` with `enters_from`) to the instance
 //!   sim and back.
 //! - Each instance sim reports its instance in its heartbeat ([`InstanceBeat`]); the director
 //!   ends an instance that ran out of time or stayed empty ([`InstanceCommand::Close`]).
@@ -17,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::layer::LayerId;
 use crate::message::{SimSlot, StoredPoint};
 
 /// Sim to director: open the instance of `game_mode` for the group of `requester`, or give back
@@ -192,6 +193,8 @@ pub enum EntranceRunNews {
         /// The starter's raid id; 0 when it is in no raid.
         #[serde(default)]
         raid: u64,
+        /// The layer of the entrance: only its players see the run there.
+        layer: Option<LayerId>,
     },
     /// A run ended.
     Ended {
@@ -249,6 +252,10 @@ pub struct RunningInstance {
     /// the war has its instance.
     #[serde(default)]
     pub war: Option<WarInstance>,
+    /// Whether its run ended (every encounter done, or an expedition's last boss task): a new
+    /// entry of its group gets a new instance once it is empty.
+    #[serde(default)]
+    pub run_ended: bool,
 }
 
 /// A player's stay in an instance, as its arena state keeps it (world migration 0015): the
@@ -396,6 +403,7 @@ mod tests {
                 capacity: 5,
                 ends_at_ms: Some(1_792_670_400_250),
                 war: None,
+                run_ended: false,
             }),
         };
         assert_eq!(

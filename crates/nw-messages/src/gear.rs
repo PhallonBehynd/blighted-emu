@@ -9,8 +9,8 @@
 
 use crate::containers::{ContainerState, ItemManagementState, OwnedItem, OwnedItems};
 use crate::items::{
-    DYE_BYTES, FIRST_VERSION, FullList, ITEM_BOUND, ITEM_LOCKED, ItemRecord, PERK_SLOTS,
-    SYNC_LOGIN, SYNC_OWNED, SYNC_UNEQUIPPED,
+    DYE_BYTES, FullList, ITEM_BOUND, ITEM_LOCKED, ItemRecord, PERK_SLOTS, SYNC_LOGIN, SYNC_OWNED,
+    SYNC_UNEQUIPPED,
 };
 use crate::list_delta::ReplicatedList;
 use crate::paperdoll::{
@@ -89,8 +89,8 @@ pub struct EquippedItem {
     /// removed sword's key 4, the next items 6, 7 and 8, a chest put on while key 0 was worn
     /// key 11 and the next boots the freed key 0).
     pub key: u16,
-    /// The item; `None`: a visible slot whose item was removed, or a tool slot whose tool is in
-    /// the gather hand. Retail keeps such a slot in its list with an empty record and visual 0,
+    /// The item; `None`: a slot whose item was removed, or a tool slot whose tool is in the
+    /// gather hand. Retail keeps such a slot in its list with an empty record and visual 0,
     /// out of the owned items and the loadout, until an item fills it again (retail 2026-09-18:
     /// the tutorial sword; a client given a shorter list kept the sword in the hand; `Fishing`
     /// at 1782652225355: hidden slot 37 kept its place with an empty record of sync reason 5
@@ -123,14 +123,30 @@ impl ShownItem {
     }
 }
 
-/// Whether paperdoll slot `slot_id` shows on the character: the armor, the gather hand and the
-/// weapon options. Other slots (amulet, ring, tools, quick slots, ...) are the paperdoll's hidden
-/// items (retail: the amulet in slot 5 and potions in slot 14). The gather hand holds a tool while
-/// it is used (retail `Fishing` at 1782652225355: the pole of hidden slot 37 shown in slot 9).
+/// Whether paperdoll slot `slot_id` shows on the character: the armor, the gather hand, the
+/// weapon options and the mount attachments. Other slots (amulet, ring, tools, quick slots, mount
+/// buffs, ...) are the paperdoll's hidden items (retail: the amulet in slot 5 and potions in slot
+/// 14). The gather hand holds a tool while it is used (retail `Fishing` at 1782652225355: the pole
+/// of hidden slot 37 shown in slot 9). The mount attachments are visible items and the mount
+/// buffs hidden ones (Observed: 12 retail own paperdolls with a mount, `9405_rescuelion` at
+/// 308945 ms among them, list 48 and 49 in the public slots and 46 and 47 in the hidden slots;
+/// 6,197 public lists of other players hold slot 48 and 3,190 slot 49, items 2589 to 2641).
 pub const fn is_visible_slot(slot_id: u32) -> bool {
     slot_id <= slot::FEET
         || slot_id == slot::GATHERABLE_HAND
         || slot::MAIN_HAND_OPTION_1 <= slot_id && slot_id <= slot::OFF_HAND_OPTION_3
+        || is_mount_attachment_slot(slot_id)
+}
+
+/// `loadoutSwapIncrement` as a whole paperdoll sends it: only after a first swap (Observed: retail
+/// sent it on 1,083 of 9,127 first cards of other players, 1 to 19, and never 0).
+pub const fn loadout_swaps_sent(swaps: u8) -> Option<u8> {
+    if swaps == 0 { None } else { Some(swaps) }
+}
+
+/// Whether paperdoll slot `slot_id` holds a mount attachment.
+pub const fn is_mount_attachment_slot(slot_id: u32) -> bool {
+    slot_id == slot::MOUNT_ATTACHMENT_1 || slot_id == slot::MOUNT_ATTACHMENT_2
 }
 
 /// The gear states of one player.
@@ -263,6 +279,8 @@ pub struct GearExtras {
     /// perks, held effects and attribute thresholds (Observed: retail's own bag state carries it
     /// as `bonusMaxEncumbrance`, 11,862 for three worn bags).
     pub bag_carry_bonus: u32,
+    /// The loadout swaps (`loadoutSwapIncrement`, [`loadout_swaps_sent`]).
+    pub loadout_swaps: u8,
 }
 
 /// The weapon a player holds and the ammo of its first two main-hand options (client-gates
@@ -287,7 +305,8 @@ pub struct Hands {
 
 impl Hands {
     /// The sheathed map: every weapon slot but the drawn one and the off-hand drawn with it.
-    fn sheathed(&self) -> SlotBits {
+    #[must_use]
+    pub fn sheathed(&self) -> SlotBits {
         SlotBits::of(
             std::iter::once(slot::GATHERABLE_HAND)
                 .chain(slot::MAIN_HAND_OPTION_1..=slot::OFF_HAND_OPTION_3)
@@ -296,7 +315,8 @@ impl Hands {
     }
 
     /// The attached map: the drawn weapon and the off-hand drawn with it, once in the hand.
-    fn attached(&self) -> SlotBits {
+    #[must_use]
+    pub fn attached(&self) -> SlotBits {
         SlotBits::of(
             [self.drawn, self.off_hand]
                 .into_iter()
@@ -307,7 +327,8 @@ impl Hands {
 
     /// The active map: the selected main-hand option (else the drawn one, else the first) and
     /// the first off-hand.
-    fn active(&self) -> SlotBits {
+    #[must_use]
+    pub fn active(&self) -> SlotBits {
         SlotBits::of([
             self.active
                 .or(self.drawn)
@@ -387,11 +408,12 @@ impl PlayerGear {
     }
 
     /// The first states of a player who wears `equipped` (in that order) and has an empty bag.
-    pub fn first(equipped: &[EquippedItem]) -> Self {
+    #[cfg(test)]
+    pub(crate) fn first(equipped: &[EquippedItem]) -> Self {
         Self::of(
             equipped,
             &[None; STARTER_BAG_SLOTS],
-            FIRST_VERSION,
+            crate::items::FIRST_VERSION,
             Hands::default(),
         )
     }
@@ -471,11 +493,14 @@ impl PlayerGear {
                 hide_skins: (!extras.hidden_skins.is_empty())
                     .then(|| list(version, extras.hidden_skins.clone())),
             }),
-            public: Some(PaperdollPublic::of(
-                &equipped.iter().map(ShownItem::of).collect::<Vec<_>>(),
-                version,
-                hands,
-            )),
+            public: Some(PaperdollPublic {
+                loadout_swaps: loadout_swaps_sent(extras.loadout_swaps),
+                ..PaperdollPublic::of(
+                    &equipped.iter().map(ShownItem::of).collect::<Vec<_>>(),
+                    version,
+                    hands,
+                )
+            }),
         };
         let owned = equipped
             .iter()
@@ -566,6 +591,7 @@ impl PlayerGear {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::items::FIRST_VERSION;
 
     #[test]
     fn the_hands_give_the_retail_maps_of_a_drawn_second_weapon() {
@@ -943,6 +969,15 @@ pub(crate) mod tests {
             PaperdollState::read(&mut Reader::new(&bytes)),
             Ok(gear.paperdoll)
         );
+    }
+
+    #[test]
+    fn the_mount_attachments_are_visible_and_the_mount_buffs_hidden() {
+        /// `MOUNT_BUFF_1` and `MOUNT_BUFF_2`.
+        const MOUNT_BUFFS: [u32; 2] = [46, 47];
+        assert!(is_visible_slot(slot::MOUNT_ATTACHMENT_1));
+        assert!(is_visible_slot(slot::MOUNT_ATTACHMENT_2));
+        assert!(MOUNT_BUFFS.iter().all(|buff| !is_visible_slot(*buff)));
     }
 
     #[test]

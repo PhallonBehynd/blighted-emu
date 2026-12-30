@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::id::BusId;
-use crate::message::{Point, StaffHolds};
+use crate::layer::LayerId;
+use crate::message::{CarriedItem, ItemPlace, Point, StaffHolds};
 
 /// Before a number in [`AdminAction::WearItem`]'s item: the number is a client item index.
 pub const ITEM_INDEX_PREFIX: char = '#';
@@ -31,6 +32,18 @@ pub enum AdminAction {
         entity: u64,
         /// Where to, in metres.
         to: Point,
+        /// The layer to move it to; `None` keeps it on its own.
+        #[serde(default)]
+        layer: Option<LayerId>,
+    },
+    /// A game master's chat line that names a player who is not on its sim, sent to every sim
+    /// ([`crate::subject::sims_admin`]): the sim that has the player runs it and answers
+    /// ([`AdminReply::Lines`], [`AdminReply::Place`]); the others do not answer.
+    ChatLine {
+        /// The player's name.
+        player: String,
+        /// The line.
+        line: String,
     },
     /// Saves the player and closes its connection.
     Kick {
@@ -95,12 +108,20 @@ pub enum AdminAction {
         /// The player.
         entity: u64,
     },
-    /// Takes every stack of an item from the player.
+    /// Takes an item from the player: from one stack, or every stack of it.
     TakeItem {
         /// The player.
         entity: u64,
         /// The item id.
         item: String,
+        /// The one stack to take from; `None`: every stack of the item.
+        #[serde(default)]
+        stack: Option<StackTake>,
+    },
+    /// Lists what the player wears and carries in its bag ([`AdminReply::Items`]).
+    ListItems {
+        /// The player.
+        entity: u64,
     },
     /// Spawns `count` GM mobs of a mob type around a point.
     SpawnMobs {
@@ -244,6 +265,16 @@ pub enum AdminAction {
     /// Ends the director's maintenance: [`AdminReply::Done`] when one ran,
     /// [`AdminReply::NotMine`] when none did.
     CancelMaintenance,
+    /// The director gives a block of a layer to another sim of the layer while the world runs:
+    /// [`AdminReply::Done`]; the players in it go with it and nobody logs out.
+    MoveBlock {
+        /// The layer.
+        layer: LayerId,
+        /// The block.
+        block: u16,
+        /// The sim that takes it.
+        to: BusId,
+    },
 }
 
 /// One running event of a sim.
@@ -285,8 +316,20 @@ pub struct ScriptLog {
     pub lines: Vec<ScriptLogLine>,
 }
 
+/// The answer for a [`StackTake`] that the items do not match any more.
+pub const STACK_CHANGED: &str = "the items changed: load them again";
+
+/// A part of one stack that a player holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackTake {
+    /// Where the stack is.
+    pub place: ItemPlace,
+    /// How many to take, 1 or more.
+    pub quantity: u32,
+}
+
 /// The sim's answer to an [`AdminCommand`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AdminReply {
     /// Done.
     Done,
@@ -307,12 +350,29 @@ pub enum AdminReply {
         /// The events.
         running: Vec<RunningEvent>,
     },
+    /// What the player of an [`AdminAction::ListItems`] wears and carries.
+    Items {
+        /// The stacks.
+        items: Vec<CarriedItem>,
+    },
+    /// The answer lines of an [`AdminAction::ChatLine`].
+    Lines {
+        /// The lines.
+        lines: Vec<String>,
+    },
+    /// Where the player of an [`AdminAction::ChatLine`] is that wants to go to it.
+    Place {
+        /// Where it stands.
+        at: Point,
+        /// Its layer; `None` on a sim that all layers share.
+        layer: Option<LayerId>,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::{decode, encode};
+    use crate::message::{ItemState, decode, encode};
 
     #[test]
     fn commands_and_replies_round_trip() {
@@ -326,6 +386,7 @@ mod tests {
                     y: 2.0,
                     z: 3.0,
                 },
+                layer: Some(LayerId::FIRST),
             },
         };
         assert_eq!(
@@ -381,6 +442,20 @@ mod tests {
             },
             AdminAction::StartMaintenance { countdown_s: 300 },
             AdminAction::CancelMaintenance,
+            AdminAction::ListItems { entity: 7 },
+            AdminAction::TakeItem {
+                entity: 7,
+                item: "OreT1".to_owned(),
+                stack: Some(StackTake {
+                    place: ItemPlace::Worn(24),
+                    quantity: 1,
+                }),
+            },
+            AdminAction::MoveBlock {
+                layer: LayerId::FIRST,
+                block: 4,
+                to: BusId::try_from("sim-2".to_owned()).expect("id"),
+            },
         ] {
             let command = AdminCommand {
                 action,
@@ -407,6 +482,14 @@ mod tests {
             AdminReply::NotMine,
             AdminReply::Failed {
                 reason: "off the level".to_owned(),
+            },
+            AdminReply::Items {
+                items: vec![CarriedItem {
+                    item_id: "OreT1".to_owned(),
+                    quantity: 4,
+                    place: ItemPlace::Bag(2),
+                    state: ItemState::default(),
+                }],
             },
         ] {
             assert_eq!(

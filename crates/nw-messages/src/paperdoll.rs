@@ -30,9 +30,8 @@ pub mod slot {
     pub const FEET: u32 = 4;
     /// `GATHERABLE_HAND`.
     pub const GATHERABLE_HAND: u32 = 9;
-    /// `ePaperDollSlotTypes_HeartGem`: the heart rune (its place in the client's slot names,
-    /// whose order gives `Head` 0 and `GatherableHand` 9 as above).
-    pub const HEART_GEM: u32 = 41;
+    /// `HEART_GEM_SLOT`: the heart rune (client enum `PaperdollSlotTypes`, `FUN_145d1af70`).
+    pub const HEART_GEM: u32 = 45;
     /// `QUICK_SLOT_1` (paperdoll note, the slot table).
     pub const QUICK_SLOT_1: u32 = 14;
     /// `QUICK_SLOT_1` to `QUICK_SLOT_4`, the slots of the quick slot keys 1 to 4
@@ -50,6 +49,10 @@ pub mod slot {
     pub const OFF_HAND_OPTION_1: u32 = 27;
     /// `OFF_HAND_OPTION_3`.
     pub const OFF_HAND_OPTION_3: u32 = 29;
+    /// `MOUNT_ATTACHMENT_1`.
+    pub const MOUNT_ATTACHMENT_1: u32 = 48;
+    /// `MOUNT_ATTACHMENT_2`.
+    pub const MOUNT_ATTACHMENT_2: u32 = 49;
 }
 
 /// Slot byte bit of slot 1 (owner).
@@ -87,6 +90,13 @@ impl SlotBits {
             }
         }
         Self(bits)
+    }
+
+    /// Whether slot `slot` is in the set.
+    pub fn holds(&self, slot: u32) -> bool {
+        self.0
+            .get((slot / u8::BITS) as usize)
+            .is_some_and(|byte| byte & (1 << (slot % u8::BITS)) != 0)
     }
 }
 

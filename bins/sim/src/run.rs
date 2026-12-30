@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `serve`: reads the configuration, the world file and the level collision file, connects to the
-//! world database and NATS, and runs the loop until Ctrl-C.
+//! databases and NATS, and runs the worlds of the process until Ctrl-C ([`crate::worlds`]).
 
+use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder};
 use nw_ai::AiData;
 use nw_bus::{Bus, BusError};
 use nw_common::config::ConfigError;
@@ -14,29 +16,29 @@ use nw_content::ContentBundle;
 use nw_content::client_build::load_client_build;
 use nw_content::combat::{CombatData, CombatDataError};
 use nw_content::container::ContainerError;
-use nw_content::creature_animations::CreatureAnimations;
+use nw_content::creature_animations::{CreatureAnimations, CreatureAnimationsError};
 use nw_content::datatable_overrides::{self, DatatableOverrideError};
-use nw_content::fragment_states::FragmentStates;
-use nw_content::ftue_entities::FtueLevel;
 use nw_content::gameplay_config::GameplayConfig;
 use nw_content::layout::{ContentLayout, LayoutError, is_missing_file};
-use nw_content::mob_prefabs::MobPrefabs;
+use nw_content::level_scripts::LevelScripts;
+use nw_content::mob_prefabs::{MobPrefabs, minion_vitals};
 use nw_content::music_charts::MusicCharts;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::PlayerAttacks;
-use nw_content::player_cage::PlayerCage;
-use nw_content::player_sequences::PlayerSequences;
 use nw_content::player_slayer::PlayerSlayer;
 use nw_content::store::store_table;
 use nw_db::{DbError, GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_sim_core::slayer_script::components::ComponentTables;
 use nw_sim_core::walk_map::{MOB_BODY, WalkMapGround};
-use nw_sim_core::{LevelGround, level_bounds};
+use nw_sim_core::way_search::pool_threads;
+use nw_sim_core::{LevelGround, StandingGround, StandingSolids, StatedGround, level_bounds};
 use nw_world::WorldFile;
 use nw_world::alias_spawners::{AliasSpawners, SpawnLooks, other_row_spawns};
 use nw_world::camps::CampSlices;
 use nw_world::catacomb_tiles::{CatacombSolids, CatacombTiles};
 use nw_world::claim_plots::ClaimPlots;
+use nw_world::cocoons::{cocoon_spawns, cocoons_of};
 use nw_world::collision::{LevelCollision, QueryFilter};
 use nw_world::collision_index::{CollisionIndex, NavMarkIndex};
 use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
@@ -47,23 +49,29 @@ use nw_world::random_encounters::{EncounterSpawns, RandomEncounters, master_plac
 use nw_world::records::VitalsSpawn;
 use nw_world::roads::RoadMap;
 use nw_world::script::{DesignData, LevelDesign};
+use nw_world::spawner_buckets::{self, SpawnBuckets};
 use nw_world::territory_areas::LevelTerritoryAreas;
+use nw_world::tutorial_level::TutorialLevel;
 use nw_world::water::WaterMap;
 
 use crate::asset_solids::{AssetSolids, SliceSolids};
-use crate::combat::CombatSettings;
+use crate::combat::{CombatSettings, ScriptSpawn};
 use crate::config::{SimConfig, SimConfigError, SimRole, load_sim_config};
-use crate::gameplay::{GameplayError, load_gameplay, load_shop};
-use crate::mob_ai::{LookAssets, MobAi, SliceVitals, SpawnAi, resolve_ai};
+use crate::gameplay::{GameplayError, load_key_stack, load_shop};
+use crate::mob_ai::{LookAssets, MobAi, SliceVitals, SpawnAi, resolve_ai, resolve_spawn_ai};
 use crate::mobs::{SpawnFilter, sim_spawns, spawns_of_level};
-use crate::player_content::{MobLooks, PlayerContent};
+use crate::player_content::{LevelCocoon, MobLooks, PlayerContent};
+use crate::player_scripts::{PlayerScripts, ScriptSource};
 use crate::random_encounters::{day_seed, keep_picked_choices};
 use crate::server::{
     Databases, LATENCY_BUCKETS_SECONDS, LoopSettings, METRIC_HANDOFF_TAKE_SECONDS,
-    METRIC_SNAPSHOT_SECONDS, METRIC_TICK_PART_SECONDS, ServeError, serve as serve_loop,
+    METRIC_SNAPSHOT_SECONDS, METRIC_TICK_PART_SECONDS, ServeError,
 };
 use crate::world::WorldSettings;
+use crate::world_scope::MetricsPage;
+use crate::worlds::{Shared, WorldGround, serve_worlds};
 use nw_common::sim_metrics::{METRIC_HANDOFF_SECONDS, METRIC_TICK_SECONDS};
+use tokio::sync::watch;
 
 /// Failure while starting or running `sim`.
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +115,9 @@ pub enum RunError {
     /// The quest walk's bus id is not valid.
     #[error("quest walk id: {0}")]
     WalkId(#[source] nw_bus::BusIdError),
+    /// The loop benchmark cannot run.
+    #[error("loop benchmark: {0}")]
+    Bench(String),
     /// The world ids cannot be made.
     #[error("world ids: {0}")]
     WorldIds(#[source] getrandom::Error),
@@ -125,12 +136,21 @@ pub enum RunError {
     /// The loop failed.
     #[error(transparent)]
     Serve(#[from] ServeError),
+    /// The thread of a world ended without a result (a panic; the log has it).
+    #[error("the thread of the world ended")]
+    WorldEnded,
+    /// The bus id of a layer's world is not valid.
+    #[error("id of a layer: {0}")]
+    WorldId(#[source] nw_bus::BusIdError),
     /// The kept thread pool of the tick could not start.
     #[error("tick thread pool: {0}")]
     TickPool(#[source] rayon::ThreadPoolBuildError),
     /// The Prometheus listener could not start.
     #[error("metrics listener failed: {0}")]
     Metrics(String),
+    /// The poses of the mobs' hit parts cannot be read: without them no mob has a hit part.
+    #[error(transparent)]
+    CreaturePoses(CreatureAnimationsError),
     /// A table of the player script runner cannot be read: the sim runs every player's input
     /// through the runner, so it does not start without them.
     #[error("player script runner table: {0}")]
@@ -173,12 +193,45 @@ pub struct LoadedLevel {
     pub mob_ground: Arc<LevelGround<Arc<WorldFile>>>,
     /// The combat rows of the configured mobs and the player attack tables.
     pub combat: Arc<CombatData>,
+    /// The script of every player.
+    pub scripts: Arc<PlayerScripts>,
     /// The player content: kits, quests, items, places and rewards.
     pub content: Arc<PlayerContent>,
     /// The scripts and events of the level.
     pub design: LevelDesign,
     /// The mob AI data.
     pub mob_ai: Arc<MobAi>,
+}
+
+impl LoadedLevel {
+    /// The ground of one world on the level, the mobs' with their walk map when `walk_map` is
+    /// on. The solids are shared; the states they stand in, and the walk map over them, are
+    /// this world's own (live 2026-12-23: a cannon fired on one layer opened its wall on the
+    /// other layers of the process too).
+    #[must_use]
+    pub fn world_ground(&self, walk_map: bool) -> WorldGround {
+        let entity_states = Arc::new(self.ground.collision().entity_states().fresh());
+        let over_own_states = |ground: &Arc<LevelGround<Arc<WorldFile>>>| {
+            Arc::new(
+                (**ground)
+                    .clone()
+                    .with_entity_states(Arc::clone(&entity_states)),
+            )
+        };
+        let ground = over_own_states(&self.ground);
+        let mob_solids = Arc::<StandingSolids>::default();
+        WorldGround {
+            stated_ground: Some(Arc::clone(&ground) as Arc<dyn StatedGround + Send + Sync>),
+            ground,
+            mob_ground: Arc::new(WalkMapGround::new(
+                StandingGround::new(over_own_states(&self.mob_ground), Arc::clone(&mob_solids)),
+                MOB_BODY,
+                walk_map,
+            )),
+            mob_solids,
+            entity_states,
+        }
+    }
 }
 
 /// Reads the world file, the level collision, the content bundle and the side tables of the
@@ -192,24 +245,11 @@ pub struct LoadedLevel {
 pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel, RunError> {
     let build = load_client_build(&config.client_build_config).map_err(RunError::ClientBuild)?;
     let layout = ContentLayout::open(content_dir, &build)?;
-    let mut world_file = WorldFile::load(&layout, &config.level)?;
-    let random_encounters = match RandomEncounters::load(&layout) {
-        Ok(encounters) => {
-            let added = encounters.add_unlisted_spawns(&mut world_file);
-            tracing::info!(
-                added_spawns = added,
-                "random encounters: the scene mobs the level does not list"
-            );
-            Some(encounters)
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "no random encounters: such a master stands the mobs of all its listed scenes; make the file with `content-tool random-encounters`"
-            );
-            None
-        }
-    };
+    let SpawnedWorld {
+        world_file,
+        random_encounters,
+        alias_spawners,
+    } = world_with_encounters(&layout, &config.level)?;
     let world_file = Arc::new(world_file);
     let level_collision =
         LevelCollision::load(&layout, &config.level).map_err(RunError::Collision)?;
@@ -222,14 +262,14 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     let mob_only_bodies = level_collision.ai_bodies.len();
     let player_only_bodies = level_collision.player_only.len();
     let mob_bodies = (mob_only_bodies + player_only_bodies > 0)
-        .then(|| level_collision.bodies_for(QueryFilter::Ai));
+        .then(|| level_collision.stated_bodies_for(QueryFilter::Ai));
     let nav_marks = level_collision.nav_marks.clone();
     let collision = Arc::new(CollisionIndex::new(LevelCollision {
         deferred: Vec::new(),
         ..level_collision
     }));
     let mob_collision = match mob_bodies {
-        Some(bodies) => Arc::new(collision.with_bodies(bodies)),
+        Some(bodies) => Arc::new(collision.with_stated_bodies(bodies)),
         None => Arc::clone(&collision),
     };
     let marks = Arc::new(NavMarkIndex::of(&collision, &nav_marks));
@@ -282,65 +322,40 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     let ground = ground_over(Arc::clone(&collision));
     let mob_ground = ground_over(mob_collision).with_marks(marks);
     log_memory("collision indexes and ground");
-    let gameplay = load_gameplay(&config.edge_config, config.world_id)?;
+    let key_stack = load_key_stack(&config.edge_config, config.world_id)?;
+    let gameplay = GameplayConfig::from_stack(&key_stack).map_err(GameplayError::from)?;
     let mut bundle = ContentBundle::load(&layout).map_err(RunError::Bundle)?;
     datatable_overrides::apply(&mut bundle.tables, &gameplay.datatable_overrides)?;
     log_gameplay(&gameplay);
     log_memory("content bundle");
-    let player_attacks = match PlayerAttacks::load(&layout) {
-        Ok(table) => {
-            tracing::info!(stances = table.len(), "player attack table");
-            table
-        }
-        Err(error) => {
-            tracing::warn!(%error, "no player attack table: players cannot attack");
-            PlayerAttacks::default()
-        }
-    };
     let runner_table = |error: &dyn std::error::Error| RunError::RunnerTable(error.to_string());
+    let player_attacks = PlayerAttacks::load(&layout).map_err(|error| runner_table(&error))?;
+    tracing::info!(stances = player_attacks.len(), "player attack table");
     let player_abilities = PlayerAbilities::load(&layout).map_err(|error| runner_table(&error))?;
-    tracing::info!(inputs = player_abilities.inputs.len(), "player input names");
-    let player_cage = PlayerCage::load(&layout).map_err(|error| runner_table(&error))?;
-    let fragment_states = FragmentStates::load(&layout).map_err(|error| runner_table(&error))?;
     tracing::info!(
-        lists = player_cage.lists.len(),
-        "player script runner: the action lists give the players' slayer layers"
+        inputs = player_abilities.inputs.len(),
+        hits = player_abilities.hits.len(),
+        spells = player_abilities.spells.len(),
+        "player ability table"
     );
-    let player_sequences = match PlayerSequences::load(&layout) {
-        Ok(table) => {
-            tracing::info!(stances = table.len(), "player sequence table");
-            table
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "no player sequence table: a bow or gun key starts attacks, not the shots of its \
-                 script, and no retail follow-up names a chained charge"
-            );
-            PlayerSequences::default()
-        }
-    };
-    let player_sequences = player_sequences.with_slayer(Arc::new(
-        PlayerSlayer::load(&layout).map_err(|error| runner_table(&error))?,
-    ));
+    let player_slayer =
+        Arc::new(PlayerSlayer::load(&layout).map_err(|error| runner_table(&error))?);
+    let scripts = Arc::new(PlayerScripts::new(ScriptSource {
+        layout: layout.clone(),
+        inputs: player_abilities.inputs.clone(),
+        stack_config: key_stack,
+        tables: Arc::new(ComponentTables::from_tables(&bundle.tables)),
+    }));
+    // The sim does not start without the script: it runs every input of a player.
+    scripts.template().map_err(|error| runner_table(error))?;
+    log_memory("player script template");
     // Only the combat rows and the player content stay; the rest of the bundle is dropped here.
     let combat = Arc::new(
         CombatData::from_tables(&bundle.tables, &config.combat.rows())?
             .with_player_attacks(player_attacks)
             .with_player_abilities(player_abilities)
-            .with_player_cage(Arc::new(player_cage), Arc::new(fragment_states))
-            .with_player_sequences(player_sequences),
+            .with_player_slayer(player_slayer),
     );
-    let creature_animations = match CreatureAnimations::load(&layout) {
-        Ok(table) => {
-            tracing::info!(creatures = table.len(), "creature animation table");
-            table
-        }
-        Err(error) => {
-            tracing::warn!(%error, "no creature animation table: mobs move without animations");
-            CreatureAnimations::default()
-        }
-    };
     let dungeon_scripts = match DungeonScripts::load(&layout) {
         Ok(scripts) => {
             tracing::info!(game_modes = scripts.game_modes.len(), "dungeon scripts");
@@ -351,6 +366,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             DungeonScripts::default()
         }
     };
+    let creature_animations = creature_table(&layout)?;
     let (mob_looks, look_assets, slice_vitals, standing) = match MobPrefabs::load(&layout) {
         Ok(prefabs) => {
             let (looks, skipped) = MobLooks::of(&prefabs);
@@ -380,11 +396,18 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
                 looks,
                 assets,
                 // A summon of an object's slice spawns no mob.
-                prefabs
-                    .iter()
-                    .filter(|(_, prefab)| !prefab.is_object())
-                    .map(|((vitals_id, asset), _)| (asset, vitals_id))
-                    .collect::<SliceVitals>(),
+                SliceVitals::of(
+                    prefabs
+                        .iter()
+                        .filter(|(_, prefab)| !prefab.object)
+                        .map(|((vitals_id, asset), prefab)| (vitals_id, asset, prefab.own_row)),
+                    minion_vitals(&bundle.tables)
+                        .into_iter()
+                        .map(|(caster, minion)| {
+                            (caster, nw_formats::objectstream::lowercase_crc32(minion))
+                        })
+                        .collect(),
+                ),
                 prefabs
                     .iter()
                     .filter(|(_, prefab)| prefab.stands())
@@ -397,7 +420,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             (
                 MobLooks::default(),
                 LookAssets::new(),
-                SliceVitals::new(),
+                SliceVitals::default(),
                 Vec::new(),
             )
         }
@@ -435,22 +458,22 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     .with_standing(standing)
     .with_tag_groups(&creature_animations);
     log_memory("AI data");
-    let tutorial_level = match FtueLevel::load(&layout) {
+    let tutorial_level = match TutorialLevel::load(&layout) {
         Ok(level) => {
             tracing::info!(
-                statics = level.statics.entities.len(),
-                assets = level.assets.len(),
-                "tutorial level entities"
+                entities = level.entities.len(),
+                creatures = level.creatures.len(),
+                "tutorial level"
             );
             level
         }
         Err(error) if is_missing_file(&error) => {
             tracing::debug!(%error, "no tutorial level entity table: the tutorial's level entities are not sent");
-            FtueLevel::default()
+            TutorialLevel::default()
         }
         Err(error) => {
-            tracing::warn!(%error, "no tutorial level entity table: the tutorial's level entities are not sent");
-            FtueLevel::default()
+            tracing::warn!(%error, "no tutorial level table: the tutorial has no fights and its level entities are not sent");
+            TutorialLevel::default()
         }
     };
     let mut content = PlayerContent::new(
@@ -462,8 +485,11 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         gameplay,
         config.resets,
     );
-    content.asset_solids =
-        AssetSolids::of(&deferred_level, &collision, &content.tutorial_level.assets);
+    content.asset_solids = AssetSolids::of(
+        &deferred_level,
+        &collision,
+        &content.tutorial_level.entities,
+    );
     content.slice_solids = SliceSolids::of(&deferred_level, &collision);
     content.trading_post = config.trading_post.clone();
     content.store = store_table(&bundle.tables, &bundle.text);
@@ -526,58 +552,43 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         objects = content.interaction_animations.len(),
         "interaction animations: the beds, chairs, rugs and pets a player can use"
     );
-    let mut spawn_looks = match AliasSpawners::load(&layout) {
-        Ok(spawners) => {
-            let mut looks = SpawnLooks::of(&spawners, &world_file.level.name, &world_file.vitals);
-            tracing::info!(
-                spawners = looks.merged(),
-                extra_spawns = looks.dropped(),
-                unmatched = looks.unmatched(),
-                "alias spawners: one mob each, of a look picked at each spawn"
-            );
-            let other_rows =
-                other_row_spawns(&spawners, &world_file.level.name, &world_file.vitals);
-            tracing::info!(
-                spawners = spawners.row_spawners.len(),
-                dropped_spawns = other_rows.len(),
-                "point spawners: another row the level lists beside a spawner's own row on its place does not stand"
-            );
-            looks.drop_spawns(other_rows);
-            looks
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "no alias spawners: such a spawner spawns one mob per alias entry, all of one look; make the file with `content-tool alias-spawners`"
-            );
-            SpawnLooks::default()
-        }
-    };
+    let mut spawn_looks = level_spawn_looks(
+        alias_spawners.as_ref(),
+        &world_file,
+        random_encounters.as_ref(),
+        &content.mob_looks,
+    );
     if let Some(encounters) = &random_encounters {
-        let (masters, unmatched) =
-            EncounterSpawns::of(encounters, &world_file.level.name, &world_file.vitals);
-        let dropped = keep_picked_choices(&mut spawn_looks, &masters, day_seed());
+        let indexes: Vec<usize> = (0..world_file.vitals.len()).collect();
+        let stand: HashSet<usize> = spawn_looks.kept(&indexes).into_iter().collect();
+        content.waiting_scenes =
+            encounters.waiting_scenes(&world_file.level.name, &world_file.vitals, &stand);
         tracing::info!(
-            masters = masters.len(),
-            dropped_spawns = dropped,
-            unmatched_choices = unmatched,
-            "random encounters: one scene each, picked by weight"
+            scenes = content.waiting_scenes.len(),
+            "random encounter scenes that wait for a player"
         );
-        let held = encounters.held_spawns(&world_file.level.name, &world_file.vitals);
+        let cocoons = cocoons_of(encounters, &world_file, &stand);
+        let dropped = cocoon_spawns(&cocoons, &world_file.vitals);
         tracing::info!(
-            spawners = encounters.held.len(),
-            dropped_spawns = held.len(),
-            "spawners held at load (inactive, behind a schedule or of a random encounter scene): their mobs do not stand from the start"
+            cocoons = cocoons.len(),
+            dropped_spawns = dropped.len(),
+            "spider cocoons and scorpion nests: objects that players break, not mobs"
         );
-        spawn_looks.drop_spawns(held);
-        let on_master_places = master_place_spawns(&world_file, &masters);
-        tracing::info!(
-            dropped_spawns = on_master_places.len(),
-            "random encounter masters: the spawns the level lists on a master's own place do not stand"
-        );
-        spawn_looks.drop_spawns(on_master_places);
+        spawn_looks.drop_spawns(dropped);
+        content.cocoons = cocoons
+            .into_iter()
+            .map(|cocoon| LevelCocoon {
+                mob_ai: resolve_spawn_ai(&world_file, &cocoon.ai, &mob_ai),
+                cocoon,
+            })
+            .collect();
     }
     content.spawn_looks = Arc::new(spawn_looks);
+    content.mob_groups = alias_spawners.as_ref().map_or_else(Vec::new, |spawners| {
+        spawners.groups_in(&world_file.level.name).to_vec()
+    });
+    content.spawn_buckets = Arc::new(level_spawn_buckets(&layout, &world_file));
+    content.refresh_zones = Arc::from(world_file.refresh_zones.as_slice());
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
         Ok(spawns) => {
             tracing::info!(groups = spawns.groups.len(), "seasonal spawn groups");
@@ -632,13 +643,14 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     content.town_props =
         match nw_content::town_props::TownProps::load(&layout, nw_content::layout::TOWN_PROPS) {
             Ok(props) => {
-                tracing::info!(props = props.len(), "town props");
+                let props = props.of_level(&config.level);
+                tracing::info!(props = props.len(), "town props of the level");
                 props
             }
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    "no town props: station buildings, lights and house plots do not show"
+                    "no town props: lights, armories and house plots do not show"
                 );
                 nw_content::town_props::TownProps::default()
             }
@@ -668,9 +680,22 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         Err(error) => {
             tracing::warn!(
                 %error,
-                "no town stations: the settlements have no crafting or refining station"
+                "no town stations: the settlements have no station and no trading post"
             );
             nw_content::town_stations::TownStations::default()
+        }
+    };
+    content.station_buildings = match nw_world::station_buildings::StationBuildings::load(&layout) {
+        Ok(buildings) => {
+            tracing::info!(buildings = buildings.len(), "station buildings");
+            buildings
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no station buildings: the settlements' stations stand without their buildings"
+            );
+            nw_world::station_buildings::StationBuildings::default()
         }
     };
     content.encounter_roots =
@@ -745,6 +770,20 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     };
     content.level_door_frames =
         nw_world::door_frames::DoorFrames::of_level(&content.level_doors, &world_file.capitals);
+    content.loot_locks = match nw_content::loot_locks::LootLocks::load(&layout, &config.level) {
+        Ok(locks) => {
+            tracing::info!(
+                locks = locks.locks.len(),
+                kinds = locks.kinds.len(),
+                "loot locks"
+            );
+            locks
+        }
+        Err(error) => {
+            tracing::info!(%error, "no loot locks: no locked chest of this level is shown");
+            nw_content::loot_locks::LootLocks::default()
+        }
+    };
     content.war_forts = match nw_content::war_forts::WarForts::load(&layout) {
         Ok(forts) => {
             tracing::info!(forts = forts.len(), "war forts");
@@ -852,19 +891,58 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             added += 1;
         }
     }
+    content.expedition_chests =
+        match crate::world::expedition_chests::ExpeditionChests::load(layout.build_dir()) {
+            Ok(chests) => chests,
+            Err(error) => {
+                tracing::warn!(%error, "no expedition chests: no expedition has a loot chest");
+                crate::world::expedition_chests::ExpeditionChests::default()
+            }
+        };
+    let points = &mut content.gather_points;
+    let chests = crate::world::expedition_chests::add_gather_points(
+        &content.expedition_chests,
+        &config.level,
+        |kind, at| points.add_missing(kind, at, CONTAINER_ON_POINT_M),
+    );
+    added += u32::try_from(chests).unwrap_or(u32::MAX);
+    // Each fishing hotspot is a node too: it is empty after some catches and comes back later.
+    tracing::info!(
+        hotspots = content.fishing.hotspot_places().len(),
+        level = %config.level,
+        "fishing hotspots"
+    );
+    for place in content.fishing.hotspot_places() {
+        let [x, y, z] = place.position;
+        let kind = nw_formats::objectstream::lowercase_crc32(&place.gatherable);
+        if points.add_missing(
+            kind,
+            nw_sim_core::Position { x, y, z },
+            crate::world::HOTSPOT_ON_POINT_M,
+        ) {
+            added += 1;
+        }
+    }
     if added > 0 {
         tracing::info!(added, level = %config.level, "gather points of script containers");
     }
-    content.dungeon_gate_rules = match nw_content::dungeon_gates::GateRules::load(&layout) {
-        Ok(rules) => {
-            tracing::info!(levels = rules.levels.len(), "dungeon gate rules");
-            rules
-        }
-        Err(error) => {
-            tracing::warn!(%error, "no dungeon gate rules: every gate is open from the start");
-            nw_content::dungeon_gates::GateRules::default()
-        }
-    };
+    if config.role == SimRole::Instance {
+        let player_script = scripts
+            .template()
+            .map_err(|error| runner_table(error))?
+            .script();
+        content.level_scripts = match LevelScripts::load(&layout, player_script) {
+            Ok(table) => {
+                tracing::info!(modules = table.modules.len(), "level scripts");
+                // The runners of every instance read it for the life of the process.
+                Some(Box::leak(Box::new(table)))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "no level scripts: every gate is open from the start");
+                None
+            }
+        };
+    }
     tracing::info!(
         tradable_items = content.trading.len(),
         trading_tax = content.trading_post.trading_tax,
@@ -943,6 +1021,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         ground: Arc::new(ground),
         mob_ground: Arc::new(mob_ground),
         combat,
+        scripts,
         content,
         design,
         mob_ai: Arc::new(mob_ai),
@@ -961,7 +1040,7 @@ fn log_memory(step: &str) {
 }
 
 /// The resident memory of this process in MB (`VmRSS` of `/proc/self/status`).
-fn resident_mb() -> Option<u64> {
+pub(crate) fn resident_mb() -> Option<u64> {
     const FIELD: &str = "VmRSS:";
     const KB_PER_MB: u64 = 1024;
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -1026,46 +1105,30 @@ pub type WorldParts = (WorldSettings, CombatSettings, Arc<[Option<SpawnAi>]>);
 pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts, RunError> {
     let world_file = level.ground.terrain();
     let spawn_looks = &level.content.spawn_looks;
-    let level_spawns = spawns_of_level(&config.level, &spawn_looks.kept(&world_file.vitals));
-    let scripted_at = if config.role == SimRole::OpenMap {
-        script_encounter_places(&level.content.dungeon_scripts, &config.level)
-    } else {
-        Vec::new()
-    };
-    let scripted =
-        config.role == SimRole::Instance && level.content.dungeon_scripts.has_level(&config.level);
-    let all_ai = spawn_looks.kept(&resolve_ai(world_file, &level.mob_ai)[..]);
-    let (script_spawns, script_ai) = if scripted {
-        without_script_mob_copies(
-            &level_spawns,
-            &all_ai,
-            level
-                .content
-                .dungeon_scripts
-                .game_modes
-                .values()
-                .filter(|script| script.level == config.level)
-                .flat_map(|script| &script.encounters),
-        )
-    } else {
-        (level_spawns.to_vec(), all_ai.to_vec())
-    };
-    let (spawns, spawn_ai) = sim_spawns(
-        &script_spawns,
-        &script_ai,
-        SpawnFilter {
-            scripted,
-            open_map: config.role == SimRole::OpenMap,
-            kill_types: &level.content.kill_types,
-            scripted_at: &scripted_at,
-        },
+    let SimSpawns {
+        spawns,
+        ai: spawn_ai,
+        script,
+        of_level: level_spawns,
+    } = level_sim_spawns(
+        &config.level,
+        config.role,
+        world_file,
+        spawn_looks,
+        &level.content,
+        &resolve_ai(world_file, &level.mob_ai),
     );
     tracing::info!(
         spawns = spawns.len(),
-        left_out = level_spawns.len() - spawns.len(),
+        left_out = level_spawns - spawns.len(),
+        script = script.len(),
         "mob spawns; the encounter spawns the open map does not run are left out"
     );
-    for (vitals_id, (count, at)) in level.content.mob_looks.without_look(spawns.iter()) {
+    for (vitals_id, (count, at)) in level
+        .content
+        .mob_looks
+        .without_look(spawns.iter(), spawn_looks)
+    {
         tracing::info!(
             vitals_id,
             spawns = count,
@@ -1084,8 +1147,13 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
         world_file.level.ocean_level,
         &level.content.instances,
     )?;
-    let mut combat =
-        config.combat_settings(Arc::clone(&level.combat), spawns, Arc::clone(&level.mob_ai));
+    let mut combat = config.combat_settings(
+        Arc::clone(&level.combat),
+        spawns,
+        Arc::clone(&level.mob_ai),
+        Arc::clone(&level.scripts),
+    );
+    combat.script_spawns = script;
     combat.world_mobs_respawn = config.world_mobs_respawn(&level.content.instances);
     Ok((world, combat, spawn_ai))
 }
@@ -1132,6 +1200,283 @@ fn fight_looks(
         }
     }
     looks
+}
+
+/// The world file of a level with the mobs that other tables add to it, and those tables.
+pub(crate) struct SpawnedWorld {
+    /// The world file.
+    pub(crate) world_file: WorldFile,
+    /// The random encounters; `None` when their file is missing.
+    pub(crate) random_encounters: Option<RandomEncounters>,
+    /// The alias spawners; `None` when their file is missing.
+    pub(crate) alias_spawners: Option<AliasSpawners>,
+}
+
+/// The world file of `level` with the mobs that its creatures keep around them
+/// ([`AliasSpawners::stand_groups_in`]) and the random encounter scene mobs it does not list.
+///
+/// # Errors
+///
+/// Returns [`RunError`] when the world file is missing or not valid.
+pub(crate) fn world_with_encounters(
+    layout: &ContentLayout,
+    level: &str,
+) -> Result<SpawnedWorld, RunError> {
+    let mut world_file = WorldFile::load(layout, level)?;
+    let alias_spawners = match AliasSpawners::load(layout) {
+        Ok(spawners) => {
+            let added = spawners.stand_groups_in(&mut world_file);
+            tracing::info!(
+                groups = spawners.groups.len(),
+                added_spawns = added,
+                "alias spawners: the mobs that a creature keeps around it"
+            );
+            Some(spawners)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no alias spawners: such a spawner spawns one mob per alias entry, all of one look; make the file with `content-tool alias-spawners`"
+            );
+            None
+        }
+    };
+    let random_encounters = match RandomEncounters::load(layout) {
+        Ok(encounters) => {
+            let added = encounters.add_unlisted_spawns(&mut world_file);
+            tracing::info!(
+                added_spawns = added,
+                "random encounters: the scene mobs the level does not list"
+            );
+            Some(encounters)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no random encounters: such a master stands the mobs of all its listed scenes; make the file with `content-tool random-encounters`"
+            );
+            None
+        }
+    };
+    Ok(SpawnedWorld {
+        world_file,
+        random_encounters,
+        alias_spawners,
+    })
+}
+
+/// The buff buckets that the point spawners of `world_file` give its vitals spawns; none, with a
+/// warning, without the spawner bucket file.
+fn level_spawn_buckets(layout: &ContentLayout, world_file: &WorldFile) -> SpawnBuckets {
+    match spawner_buckets::load(layout) {
+        Ok(spawners) => {
+            let buckets = SpawnBuckets::of(
+                &spawners,
+                &world_file.vitals,
+                &world_file.capitals,
+                &world_file.child_slices,
+            );
+            tracing::info!(
+                spawners = spawners.len(),
+                spawns = buckets.len(),
+                "spawner buff buckets"
+            );
+            buckets
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no spawner buff buckets: a mob gets the buffs of its vitals row alone; make the file with `content-tool spawner-buckets`"
+            );
+            SpawnBuckets::default()
+        }
+    }
+}
+
+/// The looks of the vitals spawns of `world_file` and the spawns that do not stand: the alias
+/// spawners, the other rows on a spawner's place, the random encounter scenes not picked today
+/// (of `random_encounters`) and held at load, the slices placed on a spawn that `mob_looks`
+/// shows, and the objects that no slice of their own shows ([`MobLooks::is_lone_object`]).
+pub(crate) fn level_spawn_looks(
+    alias_spawners: Option<&AliasSpawners>,
+    world_file: &WorldFile,
+    random_encounters: Option<&RandomEncounters>,
+    mob_looks: &MobLooks,
+) -> SpawnLooks {
+    let mut spawn_looks = match alias_spawners {
+        Some(spawners) => {
+            let mut looks = SpawnLooks::of(spawners, &world_file.level.name, &world_file.vitals);
+            tracing::info!(
+                spawners = looks.merged(),
+                extra_spawns = looks.dropped(),
+                unmatched = looks.unmatched(),
+                "alias spawners: one mob each, of a look picked at each spawn"
+            );
+            let other_rows = other_row_spawns(spawners, &world_file.level.name, &world_file.vitals);
+            tracing::info!(
+                spawners = spawners.row_spawners.len(),
+                dropped_spawns = other_rows.len(),
+                "point spawners: another row the level lists beside a spawner's own row on its place does not stand"
+            );
+            looks.drop_spawns(other_rows);
+            looks
+        }
+        None => SpawnLooks::default(),
+    };
+    if let Some(encounters) = random_encounters {
+        let (masters, unmatched) =
+            EncounterSpawns::of(encounters, &world_file.level.name, &world_file.vitals);
+        let dropped = keep_picked_choices(&mut spawn_looks, &masters, day_seed());
+        tracing::info!(
+            masters = masters.len(),
+            dropped_spawns = dropped,
+            unmatched_choices = unmatched,
+            "random encounters: one scene each, picked by weight"
+        );
+        let held = encounters.held_spawns(&world_file.level.name, &world_file.vitals);
+        tracing::info!(
+            spawners = encounters.held.len(),
+            dropped_spawns = held.len(),
+            "spawners held at load (inactive, behind a schedule or of a random encounter scene): their mobs do not stand from the start"
+        );
+        spawn_looks.drop_spawns(held);
+        let on_master_places = master_place_spawns(world_file, &masters);
+        tracing::info!(
+            dropped_spawns = on_master_places.len(),
+            "random encounter masters: the spawns the level lists on a master's own place do not stand"
+        );
+        spawn_looks.drop_spawns(on_master_places);
+    }
+    let placed_looks = spawn_looks.add_placed_looks(
+        &world_file.vitals,
+        &world_file.capitals,
+        &world_file.child_slices,
+        |vitals_id, asset| mob_looks.shows(vitals_id, asset),
+    );
+    tracing::info!(
+        spawns = placed_looks,
+        "placed slices: a spawn on a capital's slice, or on a slice it places, shows that slice"
+    );
+    let lone_objects: Vec<usize> = world_file
+        .vitals
+        .iter()
+        .enumerate()
+        .filter(|(_, spawn)| mob_looks.is_lone_object(spawn, &spawn_looks))
+        .map(|(index, _)| index)
+        .collect();
+    tracing::info!(
+        dropped_spawns = lone_objects.len(),
+        "objects without a slice of their own: retail stands no such object"
+    );
+    spawn_looks.drop_spawns(lone_objects);
+    spawn_looks
+}
+
+/// The vitals spawns of a sim ([`level_sim_spawns`]).
+pub(crate) struct SimSpawns {
+    /// Those it stands.
+    pub(crate) spawns: Arc<[VitalsSpawn]>,
+    /// The AI of each.
+    pub(crate) ai: Arc<[Option<SpawnAi>]>,
+    /// Those the level script makes itself.
+    pub(crate) script: Arc<[ScriptSpawn]>,
+    /// The number of the level's spawns before any is left out.
+    pub(crate) of_level: usize,
+}
+
+/// How near a level spawn stands to the gate of the level script that is its creature, metres
+/// (our engineering limit for the rounding of the level file).
+const SCRIPT_SPAWN_M: f32 = 1.0;
+
+/// Takes the spawns that a gate of a script on `level` makes itself
+/// ([`nw_content::dungeon_gates::Gate::vitals`]) out of `spawns` and their overrides `ai`; gives
+/// them. Observed (build 25810808): the level file lists the three void destroyers of
+/// `DungeonShatterMtn00` and the five levers players strike in `DungeonCutlassKeys00`, which
+/// their scripts spawn in the course of the run.
+fn take_script_spawns(
+    gates: &nw_content::dungeon_gates::DungeonGates,
+    level: &str,
+    spawns: &mut Vec<VitalsSpawn>,
+    ai: &mut Vec<Option<SpawnAi>>,
+) -> Arc<[ScriptSpawn]> {
+    let made: Vec<(u32, [f32; 3])> = gates
+        .levels
+        .iter()
+        .filter(|gates| gates.level.eq_ignore_ascii_case(level))
+        .flat_map(|gates| &gates.gates)
+        .filter_map(|gate| Some((lowercase_crc32(gate.vitals()?), gate.position)))
+        .collect();
+    let held = std::mem::take(spawns).into_iter().zip(std::mem::take(ai));
+    let (script, rest): (Vec<_>, Vec<_>) = held.partition(|(spawn, _)| {
+        let near = |at: &[f32; 3]| {
+            let away = spawn.position.iter().zip(at).map(|(a, b)| (a - b).powi(2));
+            away.sum::<f32>().sqrt() <= SCRIPT_SPAWN_M
+        };
+        made.iter()
+            .any(|(vitals, at)| *vitals == spawn.vitals_id && near(at))
+    });
+    (*spawns, *ai) = rest.into_iter().unzip();
+    script.into()
+}
+
+/// The spawns that a sim of role `role` on level `level` stands ([`SimSpawns`]), of
+/// `world_file` laid over by `spawn_looks`, with `ai` one per vitals spawn of `world_file`.
+pub(crate) fn level_sim_spawns(
+    level: &str,
+    role: SimRole,
+    world_file: &WorldFile,
+    spawn_looks: &SpawnLooks,
+    content: &PlayerContent,
+    ai: &[Option<SpawnAi>],
+) -> SimSpawns {
+    let level_spawns = spawns_of_level(level, &spawn_looks.kept(&world_file.vitals));
+    let scripted_at = if role == SimRole::OpenMap {
+        script_encounter_places(&content.dungeon_scripts, level)
+    } else {
+        Vec::new()
+    };
+    let scripted = role == SimRole::Instance && content.dungeon_scripts.has_level(level);
+    let all_ai = spawn_looks.kept(ai);
+    let (mut script_spawns, mut script_ai) = if scripted {
+        without_script_mob_copies(
+            &level_spawns,
+            &all_ai,
+            content
+                .dungeon_scripts
+                .game_modes
+                .values()
+                .filter(|script| script.level == level)
+                .flat_map(|script| &script.encounters),
+        )
+    } else {
+        (level_spawns.to_vec(), all_ai)
+    };
+    let script = if role == SimRole::Instance {
+        take_script_spawns(
+            &content.dungeon_gates,
+            level,
+            &mut script_spawns,
+            &mut script_ai,
+        )
+    } else {
+        Arc::default()
+    };
+    let (spawns, spawn_ai) = sim_spawns(
+        &script_spawns,
+        &script_ai,
+        SpawnFilter {
+            scripted,
+            open_map: role == SimRole::OpenMap,
+            kill_types: &content.kill_types,
+            scripted_at: &scripted_at,
+        },
+    );
+    SimSpawns {
+        spawns,
+        ai: spawn_ai,
+        script,
+        of_level: level_spawns.len(),
+    }
 }
 
 /// The places of the encounters of every script on `level`: the level's own script (the open
@@ -1211,45 +1556,29 @@ async fn serve_async(
         .map_err(RunError::Database)?;
     check_schema(&global, &GLOBAL_MIGRATOR).await?;
     let bus = Bus::connect(&config.nats_url).await?;
-    PrometheusBuilder::new()
-        .with_http_listener(config.metrics_listen)
-        .set_buckets_for_metric(
-            Matcher::Full(METRIC_HANDOFF_SECONDS.to_owned()),
-            &LATENCY_BUCKETS_SECONDS,
-        )
-        .and_then(|builder| {
-            builder.set_buckets_for_metric(
-                Matcher::Full(METRIC_HANDOFF_TAKE_SECONDS.to_owned()),
-                &LATENCY_BUCKETS_SECONDS,
-            )
-        })
-        .and_then(|builder| {
-            builder.set_buckets_for_metric(
-                Matcher::Full(METRIC_TICK_SECONDS.to_owned()),
-                &LATENCY_BUCKETS_SECONDS,
-            )
-        })
-        .and_then(|builder| {
-            builder.set_buckets_for_metric(
-                Matcher::Full(METRIC_TICK_PART_SECONDS.to_owned()),
-                &LATENCY_BUCKETS_SECONDS,
-            )
-        })
-        .and_then(|builder| {
-            builder.set_buckets_for_metric(
-                Matcher::Full(METRIC_SNAPSHOT_SECONDS.to_owned()),
-                &LATENCY_BUCKETS_SECONDS,
-            )
-        })
-        .and_then(PrometheusBuilder::install)
-        .map_err(|error| RunError::Metrics(error.to_string()))?;
-    tracing::info!(sim = %config.sim_id, world = %config.world_id, level = %config.level, "serving");
+    let page = metrics_page(config.metrics_listen)?;
+    let worlds = config.worlds().map_err(RunError::WorldId)?;
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(async move {
+        match nw_common::shutdown::stop_signal().await {
+            Ok(()) => stop.send_replace(true),
+            Err(error) => {
+                tracing::error!(%error, "no stop signal: the sim runs until it is killed");
+                false
+            }
+        }
+    });
+    for world in &worlds {
+        tracing::info!(sim = %world.sim_id, world = %world.world_id, level = %world.level, "serving");
+    }
+    tracing::info!(on = config.mob_walk_map, "mob walk map");
     let (world, combat, spawn_ai) = world_parts(&config, &level)?;
     let settings = LoopSettings {
         sim_id: config.sim_id.clone(),
         world_id: config.world_id,
         level: config.level.clone(),
         world,
+        load_gate: config.load_gate,
         handoff_timeout: std::time::Duration::from_millis(config.handoff_timeout_ms),
         forward_ttl_ms: config.forward_ttl_ms,
         save_interval: std::time::Duration::from_millis(config.save_interval_ms),
@@ -1257,33 +1586,66 @@ async fn serve_async(
         heartbeat_misses: config.heartbeat_misses,
         mob_ai: spawn_ai,
         combat,
-        design: Arc::new(level.design),
+        design: Arc::new(level.design.clone()),
         leaderboard_calendar: config.leaderboard_calendar()?,
-        content: level.content,
+        content: Arc::clone(&level.content),
         snapshot_interval: (config.admin.snapshot_interval_ms != 0)
             .then(|| std::time::Duration::from_millis(config.admin.snapshot_interval_ms)),
         tail_trace: config.tail_trace.clone(),
         maintenance_marks_s: config.maintenance_marks_s.clone(),
+        path_threads: pool_threads(config.tick_threads(), worlds.len()),
     };
-    let shutdown = async {
-        // A failed signal handler means sim runs until killed.
-        let _ = nw_common::shutdown::stop_signal().await;
-    };
-    let databases = Databases { world: db, global };
-    tracing::info!(on = config.mob_walk_map, "mob walk map");
-    Ok(serve_loop(
-        settings,
-        level.ground,
-        Arc::new(WalkMapGround::new(
-            level.mob_ground,
-            MOB_BODY,
-            config.mob_walk_map,
-        )),
+    let shared = Shared {
+        databases: Databases { world: db, global },
         bus,
-        databases,
-        shutdown,
-    )
-    .await?)
+        page,
+        settings,
+        ground: Box::new(move || level.world_ground(config.mob_walk_map)),
+    };
+    serve_worlds(worlds, shared, &stopped).await
+}
+
+/// Starts the metrics page of the process on `listen`: every world's lines go there, each with
+/// its layer ([`crate::world_scope`]).
+fn metrics_page(listen: SocketAddr) -> Result<MetricsPage, RunError> {
+    let failed = |error: BuildError| RunError::Metrics(error.to_string());
+    let mut builder = PrometheusBuilder::new().with_http_listener(listen);
+    for metric in [
+        METRIC_HANDOFF_SECONDS,
+        METRIC_HANDOFF_TAKE_SECONDS,
+        METRIC_TICK_SECONDS,
+        METRIC_TICK_PART_SECONDS,
+        METRIC_SNAPSHOT_SECONDS,
+    ] {
+        builder = builder
+            .set_buckets_for_metric(Matcher::Full(metric.to_owned()), &LATENCY_BUCKETS_SECONDS)
+            .map_err(failed)?;
+    }
+    let (recorder, exporter) = builder.build().map_err(failed)?;
+    tokio::spawn(exporter);
+    let page: MetricsPage = Arc::new(recorder);
+    metrics::set_global_recorder(Arc::clone(&page))
+        .map_err(|error| RunError::Metrics(error.to_string()))?;
+    Ok(page)
+}
+
+/// The creature animation table of `layout`; an empty one when it has none.
+///
+/// # Errors
+///
+/// Returns [`RunError::CreaturePoses`] when the pose table of its hit parts is missing or old.
+fn creature_table(layout: &ContentLayout) -> Result<CreatureAnimations, RunError> {
+    match CreatureAnimations::load(layout) {
+        Ok(table) => {
+            tracing::info!(creatures = table.len(), "creature animation table");
+            Ok(table)
+        }
+        Err(error @ CreatureAnimationsError::Poses(_)) => Err(RunError::CreaturePoses(error)),
+        Err(error) => {
+            tracing::warn!(%error, "no creature animation table: mobs move without animations");
+            Ok(CreatureAnimations::default())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1325,11 +1687,9 @@ mod tests {
             let id = nw_formats::objectstream::lowercase_crc32(&format!(
                 "Ghost_Starved_Named_99A_Enc_Torment{ghost}"
             ));
-            assert!(before.look(id, None).is_none(), "{ghost}: the fault");
             assert!(after.look(id, None).is_some(), "{ghost}");
-            assert!(after.spawned_assets().any(|(known, _)| known == id));
         }
-        assert!(lost(&after) < lost(&before) / 4);
+        assert_eq!(lost(&after), 0, "a fight mob stands unseen");
     }
 
     /// The quest enemies that stood unseen (audit 2026-12-25) show their nearest relative.
@@ -1360,7 +1720,6 @@ mod tests {
             "Ghost_Plagued_Named_03",
         ] {
             let id = nw_formats::objectstream::lowercase_crc32(enemy);
-            assert!(looks.look(id, None).is_none(), "{enemy}: the fault");
             assert!(
                 after.look(id, None).is_some_and(|look| !look.object),
                 "{enemy}"
@@ -1368,6 +1727,48 @@ mod tests {
         }
         // A barrel is no creature: no relative stands for it.
         assert!(!relatives.contains_key("explosive_barrel_10_12mb06"));
+    }
+
+    #[test]
+    fn the_sim_does_not_start_without_the_poses_of_the_hit_parts() {
+        use nw_content::creature_animations::{CreatureRow, HitVolume, VolumeForm};
+        use nw_content::layout::{CREATURE_ANIMATIONS, CREATURE_POSES};
+
+        /// a table of the format before this one
+        const OLD_POSES: &[u8] = b"NWPOSE02";
+        let folder = std::env::temp_dir().join(format!("sim-poses-{}", uuid::Uuid::new_v4()));
+        let layout = ContentLayout::new(&folder, "1");
+        assert_eq!(creature_table(&layout).expect("no table").len(), 0);
+        let row = CreatureRow {
+            asset: "db96d765b50459d98c9e04adaa9c9485".to_owned(),
+            hit_volumes: vec![HitVolume {
+                name: "Head".to_owned(),
+                from_mm: [0; 3],
+                to_mm: [0; 3],
+                radius_mm: 1,
+                form: VolumeForm::Round,
+                headshot: true,
+                legshot: false,
+            }],
+            ..CreatureRow::default()
+        };
+        let table = layout.file(CREATURE_ANIMATIONS);
+        std::fs::create_dir_all(table.parent().expect("a folder")).expect("folder");
+        std::fs::write(table, serde_json::to_string(&[row]).expect("rows")).expect("table");
+        for poses in [None, Some(OLD_POSES)] {
+            if let Some(poses) = poses {
+                std::fs::write(layout.file(CREATURE_POSES), poses).expect("poses");
+            }
+            let error = creature_table(&layout).expect_err("the sim does not start");
+            assert!(matches!(error, RunError::CreaturePoses(_)), "{error:?}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("content-tool creature-animations"),
+                "{error}"
+            );
+        }
+        std::fs::remove_dir_all(folder).expect("the test folder");
     }
 
     /// Retail `12a_msq_24_defeatgawain` (see [`script_encounter_places`]): the open map leaves

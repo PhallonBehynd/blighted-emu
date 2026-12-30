@@ -204,7 +204,7 @@ impl CampHealth {
 }
 
 /// A delayed event member of component `component` with delay `delay_s` (and `completed`).
-fn delayed_event(component: u8, delay_s: f32, completed: Option<bool>) -> BundleMember {
+pub(super) fn delayed_event(component: u8, delay_s: f32, completed: Option<bool>) -> BundleMember {
     BundleMember {
         component: u64::from(component),
         state: MemberState::DelayedEvent(DelayedEventState {
@@ -425,7 +425,7 @@ impl SimWorld {
     /// resources, its vitals dead, its own delayed event runs; its owner's save forgets it.
     fn fell_camp(&mut self, owner: Entity, camp: &CampEntity, components: RaidComponents) {
         if let Some(mut player) = self.world.get_mut::<Player>(owner) {
-            player.travel.camp_fell();
+            player.travel.forget_placed_camp();
         }
         let version = self.stations.members(camp.number).and_then(|members| {
             members.iter().find_map(|member| match &member.state {

@@ -1,0 +1,9 @@
+schema = 1
+kind = "item"
+action = "add"
+id = "PW_RuneglassCache"
+base = "ReekwaterRandPerkItemCache"
+notes = "@place-of:WorkOrder_1303_1311_Shoes_ProtectiveWyrd_v2"
+name = "@RGCache"
+description = "@RGCacheD"
+repair_recipe = "[LTID]PW_RuneglassTen"

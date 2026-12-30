@@ -117,6 +117,18 @@ pub fn territory_experience_share(points: u16) -> f64 {
 /// The territory standing bonus that lowers the station fees in its territory
 /// (`ProgressionPointData` `TerritoryBonusCategory` `StationTax`).
 pub const STATION_FEE_BONUS: &str = "TB_TaxStations";
+/// The territory standing bonus that lowers the trading tax in its territory
+/// (`TerritoryBonusCategory` `TradingTax`).
+pub const TRADING_TAX_BONUS: &str = "TB_TaxTradingPost";
+/// The territory standing bonus that lowers the weekly tax of a house in its territory
+/// (`TerritoryBonusCategory` `PropertyTax`).
+pub const PROPERTY_TAX_BONUS: &str = "TB_TaxProperty";
+/// The territory standing bonus that speeds up gathering in its territory
+/// (`TerritoryBonusCategory` `GainGatherRate`).
+pub const GATHER_SPEED_BONUS: &str = "TB_GainGatherRate";
+/// The territory standing bonus that raises the standing gained in its territory
+/// (`TerritoryBonusCategory` `GainStanding`).
+pub const STANDING_GAIN_BONUS: &str = "TB_GainStanding";
 /// The share the first [`STATION_FEE_BONUS`] point takes off (Observed with
 /// [`station_fee_discount`]).
 const FIRST_FEE_POINT_SHARE: f64 = 0.05;
@@ -129,6 +141,15 @@ const FIRST_FEE_POINT_SHARE: f64 = 0.05;
 pub fn station_fee_discount(points: u16) -> f64 {
     let kept = NEXT_EXPERIENCE_POINT_WORTH.powi(i32::from(points));
     FIRST_FEE_POINT_SHARE * (1.0 - kept) / (1.0 - NEXT_EXPERIENCE_POINT_WORTH)
+}
+
+/// The share that `points` points of [`TRADING_TAX_BONUS`], [`GATHER_SPEED_BONUS`] or
+/// [`STANDING_GAIN_BONUS`] take off or add in their territory. The first point's 5 % is the
+/// game's (a player wiki names 5 % for each of the three, and the 5 % and 3 % measured for the
+/// station fee and the experience); how the later ones fall is Inferred: as
+/// [`station_fee_discount`]. At most 50 %.
+pub fn standing_bonus_share(points: u16) -> f64 {
+    station_fee_discount(points)
 }
 
 /// The values one attribute may take: the `Level` rows of its `AttributeDefinition` table.
@@ -644,6 +665,10 @@ pub(crate) mod tests {
             (0.102_56, 0.103_45),
             (0.120_00, 0.125_00),
         ];
+        assert!(standing_bonus_share(0).abs() < f64::EPSILON);
+        assert!((standing_bonus_share(1) - 0.05).abs() < 1e-9);
+        assert!((standing_bonus_share(2) - 0.095).abs() < 1e-9);
+        assert!(standing_bonus_share(300) <= 0.5);
         assert!(territory_experience_share(0).abs() < f64::EPSILON);
         for (points, (low, high)) in (1..).zip(INTERVALS) {
             let share = territory_experience_share(points);

@@ -52,6 +52,7 @@ use nw_messages::{
     MemberState, NS_PER_MS, RAW_ID_LEN, ReplicatedList, as_dynamic_raw_id,
 };
 use nw_sim_core::Position;
+use nw_world::settlements::settlement_storage;
 use uuid::Uuid;
 
 use crate::travel_rules::{HousingRules, TravelRules};
@@ -66,6 +67,8 @@ use super::{Player, SimWorld, unix_ns};
 const HOUSE_DATA_ASSET: [u8; RAW_ID_LEN] = [
     0x90, 0x1e, 0x86, 0xd0, 0x93, 0xa2, 0x5f, 0x4b, 0xbf, 0xe7, 0x6f, 0x0b, 0x3c, 0xef, 0x35, 0x4b,
 ];
+/// The interaction kind of a piece of furniture (`InteractWithHousingItem`).
+pub(super) const HOUSING_ITEM_KIND: u8 = 69;
 /// The components of a house data entity's furniture list and position (Observed: 330 and 283
 /// retail members).
 const HOUSE_DATA_COMPONENT: u64 = 1;
@@ -417,7 +420,14 @@ impl SimWorld {
             if overdue_changed {
                 travel.mark_housing_due();
             }
-            let trophies = trophy_effects(player.travel.homes(), travel_rules, effects, unix_ms);
+            let mut trophies =
+                trophy_effects(player.travel.homes(), travel_rules, effects, unix_ms);
+            super::veteran::add_combat_bonus(
+                &mut trophies,
+                &content.progression,
+                effects,
+                player.experience,
+            );
             let number = player.number;
             player
                 .status_effects
@@ -473,11 +483,36 @@ impl SimWorld {
     }
 
     /// Player `entity` uses the piece of furniture `index` of the house it is in (3730), or
-    /// stops (695, `None`).
+    /// stops (695, `None`). A storage chest shows the town's storage in the second container
+    /// until the 2473 that comes with the 695 (Observed: `3v3_arena_group` 25.071 s, item 0,
+    /// 186 ms after the call; `Hive_Container` 198.659 s, item 47, 259 ms after it).
     pub(super) fn use_housing_item(&mut self, entity: Entity, index: Option<u16>) {
+        let storage = index.and_then(|index| self.house_chest_storage(entity, index));
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.travel.houses.in_use = index;
+            if let Some(storage) = storage
+                && let Some(gear) = player.gear.as_mut()
+            {
+                gear.open_storage(storage, true);
+            }
         }
+    }
+
+    /// The storage that item `index` of the house of player `entity` opens: that of the
+    /// settlement nearest to the house (Inferred: its town), when the player is inside its own
+    /// house and the item is a storage chest. Unknown: what another player's chest does for a
+    /// guest; no capture holds one.
+    fn house_chest_storage(&self, entity: Entity, index: u16) -> Option<[u8; RAW_ID_LEN]> {
+        let plot = self.owned_home_inside(entity)?;
+        let player = self.world.get::<Player>(entity)?;
+        let home = player.travel.home(&plot)?;
+        let item = home.items.iter().find(|item| item.index == index)?.item;
+        if !self.content.travel.furniture(item)?.storage {
+            return None;
+        }
+        let at = home.position.point();
+        let (settlement, _) = self.content.settlements.closest(at.x, at.y)?;
+        Some(settlement_storage(settlement))
     }
 
     /// The houses of the plot of player `entity`'s last housing interaction go to the plot
@@ -588,6 +623,7 @@ mod tests {
                         ranking_points: CHAIR_POINTS,
                         duplicate_limit: Some(2),
                         trophy_effect: None,
+                        storage: false,
                     },
                 ),
                 (
@@ -597,6 +633,7 @@ mod tests {
                         ranking_points: TROPHY_POINTS,
                         duplicate_limit: Some(1),
                         trophy_effect: Some(TROPHY_EFFECT.to_owned()),
+                        storage: false,
                     },
                 ),
             ]),
@@ -786,5 +823,100 @@ mod tests {
         assert_eq!(id, house_data_id(character, &plot));
         assert_ne!(id, house_data_id(character, &[0x33; RAW_ID_LEN]));
         assert_eq!(id, as_dynamic_raw_id(id));
+    }
+
+    /// Every trophy of the game's own tables, placed in a paid house, gives what its text says
+    /// (user 2026-12-29: the Ultimate Combat Trophy did nothing).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_real_trophy_gives_its_bonus() {
+        use crate::world::status_effects::{GainKind, StatusEffects};
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let kits = nw_content::starter::StarterKits::from_tables(tables);
+        let furniture = crate::travel_rules::furniture(tables, &kits);
+        let mut trophies: Vec<(u32, String)> = furniture
+            .iter()
+            .filter_map(|(item, furniture)| Some((*item, furniture.trophy_effect.clone()?)))
+            .collect();
+        trophies.sort_unstable();
+        let travel = TravelRules::default().with_housing(Vec::new(), &[], furniture);
+        let effects = StatusEffectRules::from_tables(tables);
+        let (mut checked, mut dead) = (0, Vec::new());
+        for (item, effect) in trophies {
+            let item_id = travel.furniture(item).expect("furniture").item_id.clone();
+            checked += 1;
+            let homes = [home(vec![placed(0, item)], NOW_MS + DAY_MS)];
+            let mut held = StatusEffects::default();
+            held.set_trophy_effects(
+                &effects,
+                trophy_effects(&homes, &travel, &effects, NOW_MS),
+                1,
+                0,
+            );
+            let damage = |family: &str| held.family_shares(&effects, &[family.to_owned()]).0;
+            let luck = |skill| held.luck(&effects, skill);
+            let score = |skill| held.craft_gear_score(&effects, skill).1;
+            let gain = |id| held.gain_scale(&effects, id, GainKind::Progression) - 1.0;
+            let mut given: Vec<(&str, f64)> = Vec::new();
+            for family in [
+                "Ancient",
+                "AngryEarth",
+                "Beast",
+                "Corrupted",
+                "Lost",
+                "Human",
+            ] {
+                given.push((family, damage(family)));
+            }
+            for skill in [
+                "Mining",
+                "Logging",
+                "Harvesting",
+                "Skinning",
+                "Fishing",
+                "Cooking",
+            ] {
+                given.push((skill, f64::from(luck(Some(skill)))));
+            }
+            given.push(("luck", f64::from(luck(None))));
+            for skill in [
+                "Arcana",
+                "Weaponsmithing",
+                "Armoring",
+                "Engineering",
+                "Jewelcrafting",
+            ] {
+                given.push((skill, score(skill)));
+            }
+            for id in [
+                "PvP_XP",
+                "SeasonPass",
+                "2",
+                "16",
+                "Fishing",
+                "Fishing_PostCap",
+            ] {
+                given.push((id, gain(id)));
+            }
+            // A real meal (one hour) lasts longer with the trophy.
+            let meal = effects.by_id("FoodMAGT5").expect("a meal");
+            let hour = 3_600_000;
+            // Hours in milliseconds are exact in f64.
+            let longer =
+                held.scaled_duration(&effects, meal, (hour, 0.0)) as f64 / hour as f64 - 1.0;
+            given.push(("food time", longer));
+            given.retain(|(_, value)| value.abs() > 1e-9);
+            println!("trophy {item} {item_id} {effect} {given:?}");
+            // The tables lack the effects of the season trophies (they come with the season
+            // track, user 2026-12-29).
+            if given.is_empty() && !effect.ends_with("_TrophySeasonXPBonus") {
+                dead.push(item_id);
+            }
+        }
+        println!("trophies checked {checked}, dead {dead:?}");
+        assert!(checked > 60, "{checked}");
+        assert!(dead.is_empty(), "{dead:?}");
     }
 }

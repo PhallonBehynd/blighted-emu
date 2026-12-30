@@ -72,8 +72,16 @@ own_state_lead = 0
 # Each mark must be above 0. An empty list: only the line at the start. Left out, these marks.
 # Our own choice: the retail warning is Unknown.
 maintenance_marks_s = [1800, 900, 600, 300, 120, 60, 30, 10]
-# The most players this sim takes. The world director puts the free places into the login
-# queue.
+# The layers this sim runs. A layer is a whole copy of the open world with its own players and
+# mobs. Left out, the sim runs layer 1, and the world has one layer. With more than one number,
+# this one program runs a world for each layer: they share the game data and the helper threads,
+# and each has its own name on the bus ("sim-1-l1", "sim-1-l2"). Each layer needs sims for the
+# whole map: one sim runs all of it, more sims share the blocks of the map cut between them (see
+# config/world-director.toml). To run a layer on its own sims, or on another machine, give each
+# sim one number. Instance sims and the tutorial sim leave this out: all layers share them.
+# layers = [1, 2]
+# The most players this sim takes on each of its layers. The world director puts the free places
+# into the login queue.
 max_players = 2000
 # How far a player sees other players and mobs, in metres. This is our own value; the retail
 # value is Unknown.
@@ -81,11 +89,9 @@ interest_radius_m = 100.0
 # The most other players one player sees. Players who fight that player come first, then the
 # nearest ones. At most 500. A retail war of 45 against 45 showed one client 180 other players.
 max_visible_players = 200
-# How far below the ground a player's position may be, in metres, before the sim refuses it.
+# How far below the floor (the terrain or a building's floor) a player's position may be, in
+# metres, before the sim refuses it.
 ground_tolerance_m = 2.0
-# How far above the ground a player's position may be, in metres. It is above the longest
-# fall seen on retail (128.6 m).
-max_height_above_ground_m = 150.0
 # The movement check. The sim refuses a move that is faster than
 # run_speed_mps x (1 + speed_margin) metres a second: 3.25 x 4 = 13 m/s with these values.
 # run_speed_mps is the run speed of the game data. The margin lets dodges through: the fastest
@@ -110,8 +116,8 @@ forward_ttl_ms = 10000
 # A copy of a player or mob of a neighbour sim goes away when the neighbour has not renewed it
 # for this many milliseconds.
 ghost_ttl_ms = 1000
-# The threads that build the network updates. 0 uses every CPU core. Give each sim fewer
-# threads when several sims share one machine.
+# The threads that move the players, run the mobs and build the network updates. 0 uses every
+# CPU core. Give each sim fewer threads when several sims share one machine.
 tick_threads = 0
 # How often, in milliseconds, the sim saves its players to the world database.
 save_interval_ms = 10000
@@ -164,6 +170,18 @@ season = 11
 [resets]
 region = "us-east"
 
+# The load limit. When this sim's ticks run late, it takes no new players until they run on time
+# again; players who log in go to another layer or wait in the queue. Players who are in the
+# world still walk over its borders. The sim looks at the late ticks of the last window_s
+# seconds: it closes when more than close_permille of each 1000 ticks ran late, and opens again
+# when at most open_permille did. close_permille = 1000 turns the limit off; max_players then is
+# the only one. Left out, these values.
+[load_gate]
+window_s = 10
+# PhallonWorld: off, so a slow moment never keeps players out.
+close_permille = 1000
+open_permille = 10
+
 # Mobs and combat. Every key in this section has a default, so you can leave out any of them.
 [combat]
 # The game data entries of the player: its vitals, its first weapon and its damage table.
@@ -184,10 +202,11 @@ reach_margin_m = 1.0
 # The shortest time between two attacks of a player, in milliseconds. The retail sword, the
 # fastest tutorial weapon, hits every 400 ms.
 min_attack_interval_ms = 400
-# How long a killed mob stays away before it comes back, in milliseconds. 129 s is the middle
-# value of retail (most spawns took 90 s or more; one beach boss took 62 s). The game data says
-# 360 s; the rule that gives each spawn its own time is Unknown.
-mob_respawn_ms = 129000
+# How long no player may be near a killed mob, or near its dead camp, before it comes back, in
+# milliseconds. Retail: 120 s. If a player stays, it comes back 2.5 times as long after the kill,
+# 300 s. Only for a mob whose spawner has no comeback time, and for a normal mob in the refresh
+# zones where play does not show the game's time (`comeback.rs`). All others use the game's times.
+mob_respawn_ms = 120000
 # The shortest time from a player's death to its respawn request, in milliseconds.
 min_respawn_ms = 2000
 # A fixed seed for the dice (critical hits, loot, crafting and gathering), to replay a test the
@@ -197,10 +216,12 @@ min_respawn_ms = 2000
 asset_sub_id = 2
 # Multiplies the chance that a killed mob drops loot. 1.0 is the game data (retail). 2.0 gives
 # loot from twice as many kills. The chance never goes above a sure drop.
-loot_drop_multiplier = 10.0
+loot_drop_multiplier = 1.0
 # Whether entering an expedition or a trial (solo or group) starts a wait for the next one (true: the
 # game data's wait, false: none; local add-on).
 expedition_wait = false
+# true: a fast travel plays the game's own travel animation; false: the unstuck's kneel.
+travel_animation = false
 # The share of dropped gear items that keep the rarity their gear score gives them, one key per
 # rarity. 1.0 is the game data (retail). 0.5 keeps half of them; the rest drop one rarity lower,
 # where that rarity's share applies again. Each value is from 0.0 to 1.0: a share never raises a
@@ -262,6 +283,8 @@ delivery_poll_ms = 2000
 enabled = true
 player_damage_power = 1.0
 enemy_damage_power = 1.5
+# How long an enemy's stun lasts for a player alone (0.5 = half); whole in a full party.
+solo_stun_share = 0.5
 
 # World bosses (local add-on): one boss a week, one site at a time. The site moves after each win
 # and opens after reopen_minutes. Only players of scaling_level or above count for the scaling.

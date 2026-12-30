@@ -492,6 +492,18 @@ impl Recipes {
             .find(|recipe| recipe.item.eq_ignore_ascii_case(item))
     }
 
+    /// The recipe that makes one of item `item` (any case) from the fewest ingredients, the
+    /// lowest id of several: a charm has one for a low rank and one of half the cost.
+    pub fn cheapest_making(&self, item: &str) -> Option<&Recipe> {
+        self.by_crc
+            .values()
+            .filter(|recipe| recipe.quantity == 1 && recipe.item.eq_ignore_ascii_case(item))
+            .min_by_key(|recipe| {
+                let units = recipe.ingredients.iter().map(|part| part.quantity);
+                (units.sum::<u32>(), &recipe.id)
+            })
+    }
+
     /// The recipe whose craft sets achievement `achievement` (any case,
     /// [`RecipeDetails::craft_achievements`]): `Artifact_Set1_1hFlail` sets its
     /// `FirstCraftAchievementId` `FC_Artifact_Set1_1hFlail`. Of several, the lowest id.

@@ -27,10 +27,12 @@ use nw_messages::{
 };
 use nw_sim_core::Position;
 
+use super::attack::SpreadReach;
+use super::bag_gather::object_gathered_whole;
 use super::crafting::CARD_COMPONENT;
+use super::game_event_log::GrantedEvent;
 use super::gear::ItemReason;
 use super::slots::Slot;
-use super::statics::object_gathered_whole;
 use super::wallet::CoinReason;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -212,7 +214,13 @@ pub(super) fn with_coins(coins: u64, gained: u64, cap: Option<u64>) -> u64 {
 /// ([`super::rested::RestedPool::take_bonus`]; Observed, retail `Playthrough_Part_02`: every gain
 /// doubled, kills and quests and `Chart_Location`, and the last one +588 = 314 + 274). Every
 /// gain here is a game event's, and no game event that gives experience has `UseRestedExp` 0.
+///
+/// While the player is flagged for PvP, the `points` count toward its azoth salt as they are,
+/// without any multiplier or bonus (user 2026-12-29; [`SimWorld::give_flagged_salt`]).
 pub(super) fn gain_experience(player: &mut Player, points: u32, xp: &XpMultipliers) {
+    if player.pvp_flagged || player.ffa.flagged() {
+        player.masteries.count_flagged_experience(points);
+    }
     let mut gained = xp.character_gain(points, player.territory_experience_share);
     if player.fort_experience_bonus {
         gained = u32::try_from(nw_db::with_bonus(
@@ -336,11 +344,12 @@ impl SimWorld {
     /// Player `number` (`entity`) reads the lore note of interaction `request` (kind 47, or kind 50
     /// when it is added to the journal unread: retail answers both the same), whose title the
     /// client names `name`: the read is accepted (3743 of its kind, status 1, with the title, as
-    /// retail) and the note's achievement ([`crate::player_content::LoreNote::achievement`]) is
+    /// retail) and the note's achievement ([`nw_content::lore::LoreNote::achievement`]) is
     /// set, an event of its quest; the first read also
     /// fires the achievement's game event. A title that is no
-    /// `LoreData` title, or whose lore point is not within reach of the player, is refused
-    /// (status 2, Inferred as for a busy gather): a client cannot read lore from anywhere.
+    /// `LoreData` title, or whose note is not within reach of the player, on the level or on an
+    /// encounter's object, is refused (status 2, Inferred as for a busy gather): a client cannot
+    /// read lore from anywhere.
     pub(super) fn read_lore(
         &mut self,
         entity: Entity,
@@ -361,6 +370,9 @@ impl SimWorld {
                     .lore_points
                     .within(note.id, at, LORE_REACH_M)
                     .is_empty()
+                    || self
+                        .encounter_objects
+                        .has_lore(&note.title, at, LORE_REACH_M)
             })
         });
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
@@ -400,7 +412,12 @@ impl SimWorld {
     /// its coins, experience, territory standing and item go to the player, its status effect
     /// goes on the player ([`Self::add_event_effect`]), it counts on the leaderboards it feeds,
     /// and it is an event of the quest.
-    pub(super) fn fire_game_event(&mut self, number: u64, event: &str, now_ms: u64) {
+    pub(super) fn fire_game_event(
+        &mut self,
+        number: u64,
+        event: &str,
+        now_ms: u64,
+    ) -> GrantedEvent {
         let dice = &mut self.dice;
         let reward = self
             .content
@@ -426,15 +443,21 @@ impl SimWorld {
             );
         }
         tracing::info!(player = number, event, whisper = ?reward.whisper, "game event");
-        self.grant_event_standing(number, event);
+        let standing = self.grant_event_standing(number, event);
         self.add_event_effect(number, event);
-        self.give_loot(
+        let items = self.give_loot_listed(
             number,
             reward.item.into_iter().collect(),
             ItemReason::GameEvent,
             now_ms,
         );
         self.quest_event(number, Event::GameEvent(event), now_ms);
+        GrantedEvent {
+            coins: reward.coins,
+            standing,
+            items,
+            ..GrantedEvent::of(event)
+        }
     }
 
     /// Player `number`'s client plays whisper `whisper` (5070 `StartWhisper`, the whisper's
@@ -533,28 +556,21 @@ impl SimWorld {
     }
 
     /// The quest objects of player `entity` that the pellets of its spread shot `request` name
-    /// by their capitals' ids, within `range_m` of it, by their slot keys, each once (Observed:
+    /// by their capitals' ids and can meet ([`SpreadReach`]), by their slot keys, each once (Observed:
     /// retail newchar 2026-09-18 1059.215 s, the 2719 pellets named the growth
     /// `03a797e418179389` from 10.9 m; 2071 and 2724 on it at 1059.245 s).
     pub(super) fn quest_objects_of_pellets(
         &self,
         entity: Entity,
         request: &SpreadshotRequestMsg,
-        range_m: f32,
+        reach: &SpreadReach,
     ) -> Vec<u64> {
-        let Some(from) = self
-            .world
-            .get::<Body>(entity)
-            .map(|body| body.motion.position())
-        else {
-            return Vec::new();
-        };
         let named: Vec<u64> = request.pellet_hits().map(|hit| hit.facet_entity).collect();
         let objects = &self.content.quest_objects;
         self.quest_object_places(entity)
             .into_iter()
-            .filter(|(number, at, _)| {
-                at.horizontal_distance(from) <= range_m
+            .filter(|(number, at, body)| {
+                reach.meets(&*self.ground, *at, *body)
                     && quest_object_index(*number)
                         .and_then(|index| objects.get(index)?.id)
                         .is_some_and(|id| named.contains(&id))
@@ -684,15 +700,14 @@ impl SimWorld {
     /// how long the lock lasts, ms; `None` for a shared object, an object whose capital is not
     /// known, or a world without a reset clock.
     ///
-    /// Observed (finding D11, the retail states of children 4, 7 and 8 of
-    /// `local-data/scratch-work/d10-tracker/states-478.tsv`): 265 whole gathers of
-    /// `Master_Quest_Proximity_Instanced` (`m_instancedLootType` 4, `m_aoiRadius` 100) and 179
-    /// of `Master_Quest_Damageable_Instanced` and the Monarch's Bluffs crates sent the tracker
-    /// entry in the same record as the state (235 of 236 proximity ones), type 4; the entry's
-    /// position is where the player stood (the 99C coffins 9.8 to 10.2 m from their capitals of
-    /// a 10 m sphere, damageable breaks up to 48 m away by ranged hits); 402 of shared objects
-    /// (`IO_World_Damageable_CollisionVines`, `Master_Quest_Proximity`, the fire droppers) sent
-    /// no entry.
+    /// Observed (finding D11, the retail states of children 4, 7 and 8): 265 whole gathers of
+    /// `Master_Quest_Proximity_Instanced` (`m_instancedLootType` 4, `m_aoiRadius` 100) and 179 of
+    /// `Master_Quest_Damageable_Instanced` and the Monarch's Bluffs crates sent the tracker entry
+    /// in the same record as the state (235 of 236 proximity ones), type 4; the entry's position is
+    /// where the player stood (the 99C coffins 9.8 to 10.2 m from their capitals of a 10 m sphere,
+    /// damageable breaks up to 48 m away by ranged hits); 402 of shared objects
+    /// (`IO_World_Damageable_CollisionVines`, `Master_Quest_Proximity`, the fire droppers) sent no
+    /// entry.
     fn quest_object_gathered(&mut self, entity: Entity, index: usize, at: Position) -> Option<u64> {
         let object = self.content.quest_objects.get(index)?;
         let id = object.id?;
@@ -717,7 +732,7 @@ impl SimWorld {
     /// Player `number` stands in the detection spheres of the quest objects `inside`: each start
     /// object of a fight that stands on one of them is used, while a quest of the player owes
     /// that fight. Such an object has no prompt (`Gatherable_Quest_Proximity`): coming near is
-    /// its use. player report, 2026-12-26: `99B_MSQ_05_findingfort` waited for
+    /// its use. a player, 2026-12-26: `99B_MSQ_05_findingfort` waited for
     /// `99B_MSQ_05_YonasRetreat_WaveComplete`, and `WorldEvent_Enc_99B_MSQ_YonasRetreat` for a
     /// use of its object that no client can send.
     fn start_fights_at(&mut self, number: u64, inside: &[usize], now_ms: u64) {
@@ -764,18 +779,17 @@ impl SimWorld {
     /// of the object ([`Self::quest_object_gathered`]), and an instanced object whose lock is in
     /// the player's loot tracker sets off nothing until its reset.
     ///
-    /// Observed (finding D11, `local-data/scratch-work/d11-quest-objects/prox-states.tsv`): the
-    /// tracker entries of 184 of 232 retail proximity gathers lie within 0.5 m of their
-    /// variant's `DetectionVolumeSphereRadius` around the capital (3D; the 99C coffins of 10 m at
-    /// 9.8 to 10.2 m, the `99a_MSQ_05_PopClot` clots of 0.75 m at 0.4 to 1.2 m); no instanced
-    /// proximity object of the base slice (257 states in 49 ledgers) gathered twice in a ledger,
-    /// while shared ones did on each way in (`99f_msq_er_fightliang`: the same objects about
-    /// 20 s apart). The sphere takes its capital's scale ([`crate::player_content::QuestObject::
-    /// detection_m`]): the 23 entries of the `17_MSQ_GothicTorch` torches (radius 7, capitals of
-    /// scale 1.5 in `17dw_lore.capitals.json`) lie at 9.1 to 11.4 m, about the 10.5 m of the
-    /// scaled sphere, and the 6 of `1432_0103_DogPrintTrail` (radius 3, scale 2) at 5.1 to
-    /// 6.3 m; the 18 other entries beyond their sphere (scale 1) lie 0.5 to 1.4 m out, where a
-    /// running player gets in one server tick.
+    /// Observed (finding D11): the tracker entries of 184 of 232 retail proximity gathers lie
+    /// within 0.5 m of their variant's `DetectionVolumeSphereRadius` around the capital (3D; the
+    /// 99C coffins of 10 m at 9.8 to 10.2 m, the `99a_MSQ_05_PopClot` clots of 0.75 m at 0.4 to 1.2
+    /// m); no instanced proximity object of the base slice (257 states in 49 ledgers) gathered
+    /// twice in a ledger, while shared ones did on each way in (`99f_msq_er_fightliang`: the same
+    /// objects about 20 s apart). The sphere takes its capital's scale
+    /// ([`crate::player_content::QuestObject::detection_m`]): the 23 entries of the
+    /// `17_MSQ_GothicTorch` torches (radius 7, capitals of scale 1.5 in `17dw_lore.capitals.json`)
+    /// lie at 9.1 to 11.4 m, about the 10.5 m of the scaled sphere, and the 6 of
+    /// `1432_0103_DogPrintTrail` (radius 3, scale 2) at 5.1 to 6.3 m; the 18 other entries beyond
+    /// their sphere (scale 1) lie 0.5 to 1.4 m out, where a running player gets in one server tick.
     pub(super) fn detect_quest_objects(&mut self, now_ms: u64) {
         let numbers: Vec<u64> = self.quests.keys().copied().collect();
         for number in numbers {
@@ -856,12 +870,13 @@ mod tests {
 
     use super::*;
     use crate::placed_points::PlacedPoints;
-    use crate::player_content::{LoreNote, LoreNotes, PlayerContent};
+    use crate::player_content::{LoreNotes, PlayerContent};
     use crate::world::gathering::tests::with_resets;
     use crate::world::level_flow::AchievementRules;
     use crate::world::tests::{
         NOW, SERVER_TIME, admit_at, connection, messages_for, world_with_spawns,
     };
+    use nw_content::lore::LoreNote;
 
     const PLAYER: u64 = 4;
 
@@ -968,7 +983,7 @@ mod tests {
             loot_container: false,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(CANNON_EVENT.to_owned()),
             action: None,
             fragment: None,
@@ -1080,7 +1095,7 @@ mod tests {
             loot_container: true,
             tradeskill: Some("None".to_owned()),
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(TABLET_EVENT.to_owned()),
             action: None,
             fragment: None,
@@ -1240,7 +1255,7 @@ mod tests {
             loot_container: true,
             tradeskill: Some("None".to_owned()),
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(VINES_EVENT.to_owned()),
             action: None,
             fragment: None,
@@ -1380,7 +1395,7 @@ mod tests {
             loot_container: true,
             tradeskill: Some("None".to_owned()),
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(COFFIN_EVENT.to_owned()),
             action: None,
             fragment: None,
@@ -1732,7 +1747,7 @@ mod tests {
             loot_container: false,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(GROWTH_EVENT.to_owned()),
             action: None,
             fragment: None,

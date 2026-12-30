@@ -3,6 +3,9 @@
 //! towers (findings `2026-11-12-wars-and-sieges.md`, "Control points and towers"; the shared
 //! state in the world database, [`nw_db::control_points`]).
 //!
+//! **Layers**: a point has one owner on every layer. A capture runs on the layer of its players,
+//! and only that layer shows it.
+//!
 //! **The claims' list** (Observed, every retail 3086): `replicatedFactionControlPointData` holds
 //! [`CONTROL_POINT_BYTES`] bytes, two four-bit entries each, the low one first; an entry's bit 0
 //! is contested, bit 1 active and bits 2 to 3 the owner faction. Entries 0 to 12 are the forts
@@ -179,25 +182,43 @@ const FORT_NAMESPACE: u64 = 0x6663_7066_6f72_7473;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ControlPointStore {
     points: BTreeMap<u8, ControlPoint>,
+    /// The faction of each capture that runs on this layer.
+    captures: BTreeMap<u8, u8>,
     /// The changes not yet given to a territory job.
-    writes: Vec<ControlPoint>,
+    writes: Vec<ControlChange>,
     data: Option<Vec<u8>>,
     locks: Option<Vec<u16>>,
     anchor_ms: Option<u64>,
 }
 
+/// A change of a control point that this sim stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControlChange {
+    /// A faction took the point.
+    Taken(ControlPoint),
+    /// The capture of `faction` runs at point `entry` of this layer; 0: none runs.
+    Capture { entry: u8, faction: u8 },
+}
+
 impl ControlPointStore {
-    /// Takes the rows a job read; the changes made since the job started stay.
-    pub(super) fn read(&mut self, rows: Vec<ControlPoint>) {
+    /// Takes the points and the captures of this layer a job read; the changes made since the
+    /// job started stay.
+    pub(super) fn read(&mut self, rows: Vec<ControlPoint>, captures: BTreeMap<u8, u8>) {
         self.points = rows.into_iter().map(|point| (point.index, point)).collect();
-        for point in &self.writes {
-            self.points.insert(point.index, *point);
+        self.captures = captures;
+        for change in std::mem::take(&mut self.writes) {
+            self.store(change);
         }
     }
 
     /// The changes to store with the next job.
-    pub(super) fn take_writes(&mut self) -> Vec<ControlPoint> {
+    pub(super) fn take_writes(&mut self) -> Vec<ControlChange> {
         std::mem::take(&mut self.writes)
+    }
+
+    /// The faction whose capture runs at point `entry` of this layer, 0 for none.
+    fn capturing(&self, entry: u8) -> u8 {
+        self.captures.get(&entry).copied().unwrap_or(NO_FACTION)
     }
 
     /// Whether changes wait for a job.
@@ -205,9 +226,16 @@ impl ControlPointStore {
         !self.writes.is_empty()
     }
 
-    fn store(&mut self, point: ControlPoint) {
-        self.points.insert(point.index, point);
-        self.writes.push(point);
+    fn store(&mut self, change: ControlChange) {
+        match change {
+            ControlChange::Taken(point) => {
+                self.points.insert(point.index, point);
+            }
+            ControlChange::Capture { entry, faction } => {
+                self.captures.insert(entry, faction);
+            }
+        }
+        self.writes.push(change);
     }
 
     /// The claims' list the clients get.
@@ -624,7 +652,7 @@ impl SimWorld {
         let (owner, active, _) = self.point_status(entry, territory, now_ms);
         if !active {
             self.faction_control.runs.remove(&entry);
-            self.store_capturing(entry, territory, owner, NO_FACTION);
+            self.store_capture(entry, NO_FACTION);
             return;
         }
         let mut counts = [0; 3];
@@ -652,14 +680,16 @@ impl SimWorld {
                 faction = run.faction,
                 "control point taken"
             );
-            self.territories.control_mut().store(ControlPoint {
+            self.store_capture(entry, NO_FACTION);
+            let point = ControlPoint {
                 index: entry,
                 territory,
                 owner: run.faction,
                 captured_ms: now_ms,
-                capturing: NO_FACTION,
                 locked_until_ms: now_ms + FORT_LOCK_MS,
-            });
+            };
+            let control = self.territories.control_mut();
+            control.store(ControlChange::Taken(point));
             self.keep_whole_territory(territory, run.faction, now_ms);
             let taken = Event::ControlPointTaken {
                 territory: u32::from(territory),
@@ -680,7 +710,7 @@ impl SimWorld {
             return;
         }
         self.faction_control.runs.insert(entry, run);
-        self.store_capturing(entry, territory, owner, run.faction);
+        self.store_capture(entry, run.faction);
     }
 
     /// Tells each living player in the shape of tower `entry` how its capture stands, when that
@@ -841,12 +871,13 @@ impl SimWorld {
                 faction = point.owner,
                 "control point free again"
             );
-            self.territories.control_mut().store(ControlPoint {
-                owner: NO_FACTION,
-                capturing: NO_FACTION,
-                locked_until_ms: 0,
-                ..point
-            });
+            self.territories
+                .control_mut()
+                .store(ControlChange::Taken(ControlPoint {
+                    owner: NO_FACTION,
+                    locked_until_ms: 0,
+                    ..point
+                }));
         }
     }
 
@@ -880,32 +911,31 @@ impl SimWorld {
             "whole territory held, kept past the hour"
         );
         for point in held {
-            self.territories.control_mut().store(ControlPoint {
-                locked_until_ms: point.locked_until_ms.max(reset_ms),
-                ..point
-            });
+            self.territories
+                .control_mut()
+                .store(ControlChange::Taken(ControlPoint {
+                    locked_until_ms: point.locked_until_ms.max(reset_ms),
+                    ..point
+                }));
         }
     }
 
-    /// Stores that `capturing` takes point `entry` of `owner` now, when that changed.
-    fn store_capturing(&mut self, entry: u8, territory: u16, owner: u8, capturing: u8) {
+    /// Stores that `faction` takes point `entry` on this layer now (0: nobody), when that
+    /// changed.
+    fn store_capture(&mut self, entry: u8, faction: u8) {
         let control = self.territories.control_mut();
-        let stored = control.points.get(&entry).copied();
-        if stored.map_or(NO_FACTION, |point| point.capturing) == capturing {
-            return;
+        if control.capturing(entry) != faction {
+            control.store(ControlChange::Capture { entry, faction });
         }
-        let point = stored.map_or(
-            ControlPoint {
-                index: entry,
-                territory,
-                owner,
-                captured_ms: 0,
-                capturing,
-                locked_until_ms: 0,
-            },
-            |point| ControlPoint { capturing, ..point },
-        );
-        control.store(point);
+    }
+
+    /// Where the forts and towers stand that players take on this sim now.
+    pub(super) fn capture_places(&self) -> impl Iterator<Item = Position> + '_ {
+        let runs = &self.faction_control.runs;
+        self.control_point_shapes()
+            .into_iter()
+            .filter(|(entry, _, _)| runs.get(entry).is_some_and(|run| run.faction != NO_FACTION))
+            .map(|(_, _, shape)| shape.place)
     }
 
     /// The fort entity of claim `entry` in this sim's cells, as the fort is now.
@@ -1041,13 +1071,11 @@ impl SimWorld {
         let mut lock_ends = Vec::new();
         for (entry, territory, _) in self.control_point_shapes() {
             let (owner, active, locked) = self.point_status(entry, territory, now_ms);
-            let capturing = self
-                .territories
-                .control()
-                .points
-                .get(&entry)
-                .map_or(NO_FACTION, |point| point.capturing);
-            let capturing = if active { capturing } else { NO_FACTION };
+            let capturing = if active {
+                self.territories.control().capturing(entry)
+            } else {
+                NO_FACTION
+            };
             if usize::from(entry) < ENTRIES {
                 set_entry(
                     &mut data,
@@ -1295,7 +1323,19 @@ mod tests {
             world.territories.control().anchor_ms(),
             Some(point.captured_ms)
         );
-        assert!(world.territories.control().has_writes());
+        let writes = world.territories.control_mut().take_writes();
+        let capture = |faction| ControlChange::Capture {
+            entry: CLAIM,
+            faction,
+        };
+        assert_eq!(
+            writes,
+            [
+                capture(CAPTURER),
+                capture(NO_FACTION),
+                ControlChange::Taken(point)
+            ]
+        );
         let fort = &world.faction_control.forts[&CLAIM];
         assert_eq!(fort.cold.kind, KIND_LOCKED);
     }
@@ -1453,6 +1493,57 @@ mod tests {
             world.quests_of_player(PLAYER)[0].run.is_done(STEP),
             "the take counted as the event for the capturer's quest"
         );
+    }
+
+    /// User 2026-12-29: 1,500 azoth salt for each 30,000 experience earned while flagged for
+    /// PvP, counted before the server's multiplier; the count lives through a save, and the
+    /// balance stops at the currency's cap.
+    #[test]
+    fn experience_earned_while_flagged_pays_azoth_salt() {
+        use nw_content::progression::{Progression, ProgressionSource};
+
+        use crate::player_content::PlayerContent;
+        use crate::world::progression::{FLAGGED_EXPERIENCE, Masteries};
+        use crate::world::quest_objects::gain_experience;
+        use crate::world::tradeskill::AZOTH_SALT_CURRENCY;
+        const CAP: i64 = 4_000;
+        let mut world = world_with_player_at(CLAIM_POSITIONS[usize::from(CLAIM)]);
+        world.content = Arc::new(PlayerContent {
+            progression: Progression::default().with_progressions([ProgressionSource {
+                id: AZOTH_SALT_CURRENCY.to_owned(),
+                max_level: 0,
+                auto_rank_up: false,
+                ranks: vec![(0, CAP)],
+            }]),
+            ..(*world.content).clone()
+        });
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let mut xp = world.content.gameplay.xp.clone();
+        xp.character = 3.0;
+        let earn = |world: &mut SimWorld, flagged: bool, points: u32| {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.pvp_flagged = flagged;
+            gain_experience(&mut player, points, &xp);
+            world.give_flagged_salt();
+            let player = world.world.get::<Player>(entity).expect("player");
+            let salt = world.content.progression.categorical(AZOTH_SALT_CURRENCY);
+            player.masteries.experience(salt.expect("salt"))
+        };
+        assert_eq!(earn(&mut world, false, 90_000), 0, "not flagged");
+        assert_eq!(earn(&mut world, true, 29_999), 0, "one point short, x3 or not");
+        // A log out and a log in: the count is saved with the masteries.
+        let content = Arc::clone(&world.content);
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        let saved = player.masteries.carried();
+        assert_eq!(saved.get(FLAGGED_EXPERIENCE), Some(&29_999));
+        player.masteries = Masteries::of(&saved, &content.progression, (0, 0));
+        assert_eq!(earn(&mut world, false, 30_000), 0, "flag off: the count waits");
+        assert_eq!(earn(&mut world, true, 1), 1_500);
+        assert_eq!(earn(&mut world, true, 29_999), 1_500, "a new count");
+        assert_eq!(earn(&mut world, true, 1), 3_000);
+        assert_eq!(earn(&mut world, true, 65_000), 4_000, "the currency's cap");
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(player.masteries.flagged_experience(), 5_000, "the rest");
     }
 
     #[test]
@@ -1691,14 +1782,15 @@ mod tests {
         let now_ms = world.unix_ms();
         let hour_ms = now_ms + FORT_LOCK_MS;
         let hold = |world: &mut SimWorld, index: u8, owner: u8| {
-            world.territories.control_mut().store(ControlPoint {
+            let point = ControlPoint {
                 index,
                 territory: TOWER_TERRITORY,
                 owner,
                 captured_ms: now_ms,
-                capturing: NO_FACTION,
                 locked_until_ms: hour_ms,
-            });
+            };
+            let control = world.territories.control_mut();
+            control.store(ControlChange::Taken(point));
             world.keep_whole_territory(TOWER_TERRITORY, CAPTURER, now_ms);
         };
         let ends = |world: &SimWorld| -> Vec<u64> {

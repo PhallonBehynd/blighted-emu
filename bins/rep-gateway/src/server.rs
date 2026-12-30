@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder};
-use nw_common::time::unix_seconds;
+use nw_bus::LayerWish;
+use nw_carrier::LinkCounts;
+use nw_common::time::{unix_ms, unix_seconds};
 use nw_dtls::{DtlsServerConfig, FirstDatagram};
 use nw_login::queue::{EntryRecord, QueueStore};
 use nw_login::secrets::SigningKey;
@@ -52,6 +54,17 @@ pub const METRIC_DROPPED: &str = "rep_gateway_dropped_total";
 pub const METRIC_DATAGRAMS_IN: &str = "rep_gateway_datagrams_in_total";
 /// Metric: sent datagrams.
 pub const METRIC_DATAGRAMS_OUT: &str = "rep_gateway_datagrams_out_total";
+/// Metric: connection warnings the clients raised.
+pub const METRIC_CONNECTION_WARNINGS: &str = "rep_gateway_client_connection_warnings_total";
+/// Metric: sent datagrams no client ack named in time: lost on the way there, or the ack on the
+/// way back.
+pub const METRIC_DATAGRAMS_LOST: &str = "rep_gateway_datagrams_lost_total";
+/// Metric: reliable frames sent again, one per expired datagram.
+pub const METRIC_DATAGRAMS_RESENT: &str = "rep_gateway_datagrams_resent_total";
+/// Metric: client datagram sequence numbers that did not come in turn.
+pub const METRIC_DATAGRAMS_SKIPPED: &str = "rep_gateway_datagrams_skipped_total";
+/// Metric: client datagrams that came after a newer one.
+pub const METRIC_DATAGRAMS_LATE: &str = "rep_gateway_datagrams_late_total";
 /// Metric: UDP payload bytes received.
 pub const METRIC_BYTES_IN: &str = "rep_gateway_bytes_in_total";
 /// Metric: UDP payload bytes sent.
@@ -206,6 +219,7 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
     async fn datagram(&mut self, address: SocketAddr, bytes: &[u8]) {
         count_in(bytes);
         let now = self.now_ms();
+        let received_unix_ms = unix_ms();
         let Some(peer) = self.peers.get_mut(&address) else {
             self.first_datagram(address, bytes, now).await;
             return;
@@ -219,12 +233,29 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
                             self.check(address, connection, claims);
                         }
                         PeerEvent::ClientMessage { envelope, reliable } => {
-                            self.gateway
-                                .world
-                                .client_message(connection, envelope, reliable);
+                            self.gateway.world.client_message(
+                                connection,
+                                envelope,
+                                reliable,
+                                received_unix_ms,
+                            );
                         }
                         PeerEvent::RoundTrip { ms } => {
                             metrics::histogram!(METRIC_ROUND_TRIP_MS).record(ms as f64);
+                            self.gateway.world.round_trip(connection, ms);
+                        }
+                        PeerEvent::ConnectionWarning { count, link } => {
+                            metrics::counter!(METRIC_CONNECTION_WARNINGS).increment(1);
+                            tracing::info!(
+                                %address,
+                                count,
+                                sent = link.send.sent,
+                                lost = link.send.lost,
+                                resent = link.send.resent,
+                                skipped = link.skipped,
+                                late = link.late,
+                                "client raised a connection warning"
+                            );
                         }
                     }
                 }
@@ -350,10 +381,19 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
         let results = self.results.clone();
         tokio::spawn(async move {
             let result = match check_ticket(&store, &key, world_id, &claims, unix_seconds()).await {
-                Ok(record) => world
-                    .join(connection, &record)
-                    .await
-                    .map(|admission| (record, admission)),
+                Ok(record) => {
+                    let wish = store
+                        .take_wish(world_id, record.account_id)
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, "layer wish not read; the world chooses");
+                            LayerWish::default()
+                        });
+                    world
+                        .join(connection, &record, wish)
+                        .await
+                        .map(|admission| (record, admission))
+                }
                 Err(refusal) => Err(refusal),
             };
             match &result {
@@ -418,6 +458,7 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
         };
         match peer.poll(now) {
             Ok(datagrams) => {
+                count_link(peer.take_link_change());
                 for datagram in datagrams {
                     send(&self.socket, address, &datagram).await;
                 }
@@ -440,6 +481,8 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
             // A player who hears "kicked" asks why (live 2026-12-26: two such drops showed only
             // in the counter).
             tracing::info!(%address, "connection dropped: nothing came from the client");
+        } else if self.peers.get(&address).is_some_and(Peer::is_registered) {
+            tracing::info!(%error, %address, "player connection dropped");
         } else {
             tracing::debug!(%error, %address, "connection dropped");
         }
@@ -548,6 +591,14 @@ fn percentile(mut values: Vec<u64>, percent: usize) -> Option<u64> {
 fn count_in(datagram: &[u8]) {
     metrics::counter!(METRIC_DATAGRAMS_IN).increment(1);
     metrics::counter!(METRIC_BYTES_IN).increment(datagram.len() as u64);
+}
+
+/// Counts what a link saw go wrong since its last report.
+fn count_link(change: LinkCounts) {
+    metrics::counter!(METRIC_DATAGRAMS_LOST).increment(change.send.lost);
+    metrics::counter!(METRIC_DATAGRAMS_RESENT).increment(change.send.resent);
+    metrics::counter!(METRIC_DATAGRAMS_SKIPPED).increment(change.skipped);
+    metrics::counter!(METRIC_DATAGRAMS_LATE).increment(change.late);
 }
 
 /// Counts one sent datagram and its bytes.
@@ -977,8 +1028,13 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(received, vec![(MESSAGE_CHANNEL, Some(LOGIN_TYPE_INDEX))]);
         let connection = first_join(&world).await;
-        wait_for(|| !sent(&world).is_empty()).await;
-        assert_eq!(sent(&world), vec![Sent::Left(connection)]);
+        wait_for(|| sent(&world).contains(&Sent::Left(connection))).await;
+        let sent = sent(&world);
+        let (last, before) = sent.split_last().expect("a departure");
+        assert_eq!(*last, Sent::Left(connection));
+        assert!(!before.is_empty(), "no round trip");
+        let measured = |sent: &Sent| matches!(sent, Sent::RoundTrip(of, _) if *of == connection);
+        assert!(before.iter().all(measured), "{before:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

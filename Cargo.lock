@@ -608,6 +608,7 @@ dependencies = [
  "png",
  "rep-gateway",
  "reqwest",
+ "retail-bot",
  "rustls",
  "serde",
  "serde_json",
@@ -921,9 +922,11 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
+ "uuid",
 ]
 
 [[package]]
@@ -993,6 +996,7 @@ dependencies = [
  "nw-sim-core",
  "nw-world",
  "png",
+ "postcard",
  "prettyplease",
  "proc-macro2",
  "quote",
@@ -1507,6 +1511,7 @@ dependencies = [
  "http-body-util",
  "metrics",
  "metrics-exporter-prometheus",
+ "nw-bus",
  "nw-common",
  "nw-content",
  "nw-db",
@@ -2338,6 +2343,9 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "hkdf"
@@ -3443,6 +3451,7 @@ dependencies = [
  "async-nats",
  "bytes",
  "futures-util",
+ "nw-formats",
  "nw-messages",
  "nw-sim-core",
  "postcard",
@@ -3576,6 +3585,7 @@ dependencies = [
  "httpdate",
  "md-5",
  "metrics",
+ "nw-bus",
  "nw-common",
  "nw-db",
  "nw-formats",
@@ -3609,7 +3619,6 @@ dependencies = [
  "nw-reflect",
  "proptest",
  "rustc-hash 2.1.3",
- "serde",
  "thiserror 2.0.21",
 ]
 
@@ -3664,6 +3673,8 @@ dependencies = [
 name = "nw-sim-core"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
+ "lz4_flex",
  "metrics",
  "nw-content",
  "nw-formats",
@@ -3671,7 +3682,9 @@ dependencies = [
  "nw-world",
  "postcard",
  "proptest",
+ "rustc-hash 2.1.3",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -3697,6 +3710,7 @@ dependencies = [
 name = "nw-world"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "nw-content",
  "nw-formats",
  "nw-messages",
@@ -4872,6 +4886,7 @@ dependencies = [
  "clap",
  "nw-capture",
  "nw-carrier",
+ "nw-messages",
  "nw-reflect",
  "nw-rep-client",
  "nw-sim-core",
@@ -5458,7 +5473,6 @@ dependencies = [
  "bevy_ecs",
  "clap",
  "data-encoding",
- "flate2",
  "getrandom 0.3.4",
  "hex",
  "metrics",
@@ -5870,7 +5884,6 @@ dependencies = [
  "sha2 0.11.1",
  "sim",
  "sqlx",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
@@ -7774,6 +7787,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "uuid",
 ]

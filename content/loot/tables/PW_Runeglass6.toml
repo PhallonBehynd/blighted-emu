@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_Runeglass6"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "Runeglass_Gem_Topaz_Nature", 2 = "Runeglass_Gem_Topaz_Arcane", 3 = "Runeglass_Gem_Topaz_Melee", 4 = "Runeglass_Gem_Topaz_Ranged" }

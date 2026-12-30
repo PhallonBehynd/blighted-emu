@@ -11,6 +11,7 @@ mod account;
 mod account_delete;
 mod account_totp;
 mod admin;
+mod admin_folders;
 mod analytics;
 mod arena;
 mod character;
@@ -28,7 +29,9 @@ mod error;
 mod faction;
 mod gather_nodes;
 mod invasions;
+mod issues;
 mod items;
+mod layer;
 mod log_out_state;
 mod login_ban;
 mod loot_tracker;
@@ -43,6 +46,7 @@ mod player_raids;
 mod position;
 mod privacy;
 mod progression;
+mod pvp_track;
 mod quests;
 mod recipe_cooldowns;
 mod rested;
@@ -67,9 +71,9 @@ mod world_map;
 pub mod test_db;
 
 pub use account::{
-    DiscordLogin, account_by_discord, account_by_id, account_by_login_name,
-    create_password_account, discord_account, discord_login, link_discord_login, password_login,
-    set_banned,
+    DiscordLogin, SteamIdBind, account_by_discord, account_by_id, account_by_login_name,
+    bind_steam_id, create_password_account, discord_account, discord_login, link_discord_login,
+    password_login, set_banned,
 };
 pub use account_delete::{
     RemovedFromWorld, WORLD_ACCOUNT_TABLES, delete_account_from_global, delete_account_from_world,
@@ -82,6 +86,7 @@ pub use admin::{
     AdminRank, AuditEntry, AuditRow, RankRow, admin_rank, admin_ranks, audit_rows, insert_audit,
     remove_admin_rank, set_admin_rank,
 };
+pub use admin_folders::{FolderKind, PickedFolder, pick_folder, picked_folders};
 pub use analytics::{AnalyticsRecord, delete_old_analytics_events, insert_analytics_events};
 pub use arena::{DUNGEON_ID_LEN, SavedArena, SavedStay};
 pub use character::{
@@ -105,8 +110,8 @@ pub use contact::{
 };
 pub use control_points::{
     ControlPoint, FIRST_TOWER_POINT, FORT_EXPERIENCE_BONUS_PERCENT, FORT_LOCK_MS, FORT_POINTS,
-    RACE_WINDOW_MS, TOWER_BONUS_PERCENT, TOWER_INFLUENCE_POINTS, TOWERS_PER_TERRITORY,
-    control_points, in_race_window, is_tower, store_control_point, with_bonus,
+    RACE_WINDOW_MS, TOWER_BONUS_PERCENT, TOWER_INFLUENCE_POINTS, control_points, in_race_window,
+    is_tower, running_captures, store_capture, store_control_point, with_bonus,
 };
 pub use economy_check::{
     ChangeKind, EconomyChange, EconomyDay, EconomyTotals, JumpRule, ReasonJump, check_economy_day,
@@ -116,21 +121,28 @@ pub use entitlements::{
     AccountConsumable, AccountEntitlement, Purchase, Wallet, account_consumables,
     account_entitlements, buy_consumable, buy_entitlement, give_marks, use_consumable, wallet,
 };
-pub use entity::{MAX_ENTITY_NUMBER, next_entity_number};
+pub use entity::next_entity_number;
 pub use error::DbError;
 pub use faction::SavedFaction;
-pub use gather_nodes::{NODE_ID_LEN, SavedGatherNode, level_gather_nodes, save_gather_node};
+pub use gather_nodes::{
+    NODE_ID_LEN, SHARED_LAYER, SavedGatherNode, level_gather_nodes, save_gather_node,
+};
 pub use invasions::{
     DARKNESS_INVASION_LEVEL, DarknessRow, DarknessStep, InvasionScheduled, TerritoryDarkness,
     TerritoryUpgrade, UPGRADE_TIER_MAX, apply_darkness, darkness_rows, fill_invasion_roster,
     lose_invasion, schedule_invasion, set_darkness, set_territory_upgrade, territory_darkness,
     territory_upgrades,
 };
+pub use issues::{
+    IssueFields, IssueRow, IssueSource, IssueStatus, create_issue, import_issue, issues,
+    update_issue,
+};
 pub use items::{
     AccountSkins, SavedInventory, SkinDye, SavedItem, SavedItemRolls, SavedLoadout, SavedPlace,
     SavedStoredItem, character_inventory, character_items, collect_account_skins,
-    save_character_items,
+    save_character_items, take_saved_stack,
 };
+pub use layer::{SavedLayer, character_layer, save_character_layer};
 pub use log_out_state::{
     ENDLESS_COOLDOWN_END_US, SavedAbilityCooldown, SavedLogOutState, SavedVitals,
 };
@@ -153,7 +165,7 @@ pub use password_recovery::{
 pub use player_raids::{PlayerRaidRecord, delete_player_raid, load_player_raids, save_player_raid};
 pub use position::{
     SaveOutcome, SavedCharacter, SavedPosition, character_position, save_character_position,
-    saved_characters,
+    saved_character_count, saved_characters,
 };
 pub use privacy::{
     AccountPrivacySetting, PRIVACY_EVERYONE, PRIVACY_FRIEND_REQUESTS, PRIVACY_FRIENDS,
@@ -173,7 +185,8 @@ pub use seasons::{
 };
 pub use session::{create_launcher_session, delete_launcher_session, launcher_session_account};
 pub use social::{
-    AccountTitle, StoredPlayer, clear_new_account_titles, earn_account_titles, stored_players,
+    AccountTitle, AccountTitles, StoredPlayer, clear_new_account_titles, earn_account_titles,
+    stored_players,
 };
 pub use social_graph::{
     CREST_LEN, CROSSPLAY_LEN, CoinReturn, Company, CompanyInvite, CompanyListing, CompanyMember,
@@ -259,6 +272,8 @@ pub struct Account {
     pub created_at_unix: i64,
     /// A banned account (for good, or until its temporary ban ends) cannot log in or play.
     pub banned: bool,
+    /// Its Steam id from the first checked Steam ticket ([`bind_steam_id`]); `None` before one.
+    pub steam_id: Option<u64>,
 }
 
 /// A character row in one world database.

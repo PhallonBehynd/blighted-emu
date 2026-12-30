@@ -96,10 +96,8 @@ impl SimWorld {
         let Some(health) = self.mobs.get(target).map(|mob| mob.health) else {
             return amount;
         };
-        let (current, max) = (health.current(), health.max());
-        let amount = self.stage_hit(target, (current, max), amount);
         self.health_floors
-            .hit(target, attacker, (current, max), amount)
+            .hit(target, attacker, (health.current(), health.max()), amount)
     }
 }
 

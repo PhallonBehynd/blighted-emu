@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use nw_bus::BusId;
+use nw_bus::{BusId, BusIdError, LayerId};
 use nw_common::config::{ConfigError, SECRET_ENV_PREFIX, load_config};
 use nw_db::DatabaseConfig;
 use std::sync::Arc;
@@ -22,8 +22,10 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::combat::CombatSettings;
+use crate::load_gate::LoadGateConfig;
 use crate::mob_ai::{AiRates, MobAi};
 use crate::mobs::VitalsSpawn;
+use crate::player_scripts::PlayerScripts;
 use crate::trading_post::TradingPostConfig;
 use crate::world::WorldSettings;
 
@@ -52,12 +54,9 @@ pub const DEFAULT_REACH_MARGIN_M: f32 = 1.0;
 /// Default shortest time between two attacks of a player: the retail sword's hit spacing, the
 /// fastest of the tutorial weapons (swing note: sword 400, axe 700, hammer 830 ms).
 pub const DEFAULT_MIN_ATTACK_INTERVAL_MS: u64 = 400;
-/// Default mob respawn: the median of retail (Observed, play test note of 2026-11-30: 105 kills
-/// at spawners whose slice says 360 s came back after a median of 128.8 s, 82 of them after 90 s
-/// or more, and one spawn after the same time in each ledger; the beach's first mate came back
-/// after 62.0 s). The rule that gives each spawn its own time is Unknown; one time for every
-/// spawn is the owner's choice until it is known.
-pub const DEFAULT_MOB_RESPAWN_MS: u64 = 129_000;
+/// default time with no player near its camp after which a normal dead mob comes back (Observed on
+/// the retail captures: 120 s; the rule and its counts: `mobs/comeback.rs`)
+pub const DEFAULT_MOB_RESPAWN_MS: u64 = 120_000;
 /// Default shortest time from a death to a respawn request: below the lowest captured gap
 /// (M6-B spec F7).
 pub const DEFAULT_MIN_RESPAWN_MS: u64 = 2_000;
@@ -88,7 +87,8 @@ pub struct CombatConfig {
     pub reach_margin_m: f32,
     /// Shortest time between two attacks of a player.
     pub min_attack_interval_ms: u64,
-    /// Time from a mob's death to its respawn.
+    /// How long no player is near its camp before a dead mob comes back that has no time from
+    /// its refresh zone or its spawner.
     pub mob_respawn_ms: u64,
     /// Shortest time from a player's death to a respawn on its request.
     pub min_respawn_ms: u64,
@@ -116,6 +116,10 @@ pub struct CombatConfig {
     /// The wait before the next expedition or trial (solo trials too), which starts when a player
     /// enters one (local add-on): `true` is the game data's, `false` is none.
     pub expedition_wait: bool,
+    /// A fast travel plays the game's own travel animation, as retail (its housing state alone
+    /// says so), instead of an unstuck's kneel. Which of the two shows on the client is still
+    /// to be tried (the user, 2026-12-28: no blue glow, and a sound like a machine gun).
+    pub travel_animation: bool,
     /// The rotating world bosses (local add-on).
     pub world_bosses: crate::world::world_bosses::WorldBossRules,
 }
@@ -134,6 +138,10 @@ pub struct PartyScaling {
     pub player_damage_power: f64,
     /// The power of the creatures' damage.
     pub enemy_damage_power: f64,
+    /// The share of its time that a creature's stun lasts on a player alone inside, 0 to 1; it
+    /// rises evenly to the whole time in a full party (user, 2026-12-28: Foreman Nakashima kept a
+    /// lone player stunned for about half the fight). 1: the game's own times.
+    pub solo_stun_share: f64,
 }
 
 impl Default for PartyScaling {
@@ -142,6 +150,7 @@ impl Default for PartyScaling {
             enabled: false,
             player_damage_power: 1.0,
             enemy_damage_power: 1.0,
+            solo_stun_share: 1.0,
         }
     }
 }
@@ -160,6 +169,16 @@ impl PartyScaling {
             share.powf(-self.player_damage_power),
             share.powf(self.enemy_damage_power),
         )
+    }
+
+    /// The share of its time that a creature's stun lasts with `inside` players in a mode made
+    /// for `full` ([`Self::solo_stun_share`]).
+    pub fn stun_share(self, inside: u32, full: u32) -> f64 {
+        if !self.enabled || full <= 1 {
+            return 1.0;
+        }
+        let others = f64::from(inside.max(1) - 1) / f64::from(full - 1);
+        self.solo_stun_share + (1.0 - self.solo_stun_share) * others.min(1.0)
     }
 }
 
@@ -187,6 +206,7 @@ impl Default for CombatConfig {
             loot_legendary_scale: RarityScales::GAME_DATA.legendary,
             party_scaling: PartyScaling::default(),
             expedition_wait: true,
+            travel_animation: false,
             world_bosses: crate::world::world_bosses::WorldBossRules::default(),
         }
     }
@@ -232,6 +252,9 @@ impl CombatConfig {
             .any(|power| !(0.0..=PartyScaling::MAX_POWER).contains(power))
         {
             return invalid("combat.party_scaling", "the powers must be 0 to 1.5");
+        }
+        if !(0.0..=1.0).contains(&self.party_scaling.solo_stun_share) {
+            return invalid("combat.party_scaling", "solo_stun_share must be 0 to 1");
         }
         if !self.world_bosses.valid() {
             return invalid("combat.world_bosses", "a value is out of its range");
@@ -303,6 +326,14 @@ pub struct SimConfig {
     pub resets: ResetClock,
     /// The open map level; the same as the director's.
     pub level: String,
+    /// The layers of the open world this process runs, each as a world of its own with its own
+    /// players and mobs ([`Self::worlds`]). An instance sim and a tutorial sim have none: players
+    /// of every layer meet there. Left out: the first layer.
+    #[serde(default = "default_layers")]
+    pub layers: Vec<LayerId>,
+    /// When this sim takes no new players because its ticks run late ([`crate::load_gate`]).
+    #[serde(default)]
+    pub load_gate: LoadGateConfig,
     /// Most players in this sim.
     pub max_players: u32,
     /// Players see each other inside this radius, in metres.
@@ -312,8 +343,6 @@ pub struct SimConfig {
     pub max_visible_players: usize,
     /// How far a position may be below the ground, in metres.
     pub ground_tolerance_m: f32,
-    /// How far a position may be above the ground, in metres.
-    pub max_height_above_ground_m: f32,
     /// The run speed of the datasheets (`ServerValidatedCanRun`), in metres per second.
     pub run_speed_mps: f32,
     /// How much faster than `run_speed_mps` a move may be, as a share (1.2 is 120 % more).
@@ -534,6 +563,10 @@ const fn default_mob_walk_map() -> bool {
 /// [`crate::maintenance`]): half an hour, then closer marks as the close comes near.
 pub const DEFAULT_MAINTENANCE_MARKS_S: [u64; 8] = [1800, 900, 600, 300, 120, 60, 30, 10];
 
+fn default_layers() -> Vec<LayerId> {
+    vec![LayerId::FIRST]
+}
+
 fn default_maintenance_marks_s() -> Vec<u64> {
     DEFAULT_MAINTENANCE_MARKS_S.to_vec()
 }
@@ -628,6 +661,21 @@ impl SimConfig {
         if self.level.is_empty() {
             return invalid("level", "must not be empty");
         }
+        if self.layers.is_empty() {
+            return invalid("layers", "must name at least one layer");
+        }
+        if (1..self.layers.len()).any(|index| self.layers[..index].contains(&self.layers[index])) {
+            return invalid("layers", "must name each layer once");
+        }
+        if self.worlds().is_err() {
+            return invalid("sim_id", "is too long for the ids of its layers");
+        }
+        if !self.load_gate.is_valid() {
+            return invalid(
+                "load_gate",
+                "window_s must be above 0, close_permille at most 1000 and above open_permille",
+            );
+        }
         if self.mob_id_block >= crate::mobs::MOB_ID_BLOCKS {
             return invalid("mob_id_block", "must be below 4080");
         }
@@ -680,12 +728,11 @@ impl SimConfig {
         if !(self.interest_radius_m.is_finite() && self.interest_radius_m > 0.0) {
             return invalid("interest_radius_m", "must be a finite number above 0");
         }
-        let band = [self.ground_tolerance_m, self.max_height_above_ground_m];
-        if band
-            .iter()
-            .any(|value| !(value.is_finite() && *value >= 0.0))
-        {
-            return invalid("ground", "tolerances must be finite numbers of at least 0");
+        if !(self.ground_tolerance_m.is_finite() && self.ground_tolerance_m >= 0.0) {
+            return invalid(
+                "ground_tolerance_m",
+                "must be a finite number of at least 0",
+            );
         }
         if self.save_interval_ms == 0 || self.heartbeat_interval_ms == 0 {
             return invalid("intervals", "must be above 0");
@@ -705,6 +752,48 @@ impl SimConfig {
                 reason: error.rule,
             })?;
         Ok(())
+    }
+
+    /// The layer of a sim with this configuration, the first of [`Self::layers`]; `None` for one
+    /// that all layers share: an instance sim, or a level that is not the open world (the
+    /// tutorial).
+    #[must_use]
+    pub fn layer(&self) -> Option<LayerId> {
+        let shared = self.role == SimRole::Instance
+            || self.level != nw_world::dungeon_scripts::OPEN_WORLD_LEVEL;
+        if shared {
+            None
+        } else {
+            self.layers.first().copied()
+        }
+    }
+
+    /// The configuration of each world this process runs: one for each layer, with an id of its
+    /// own on the bus (`sim-1-l2`) and a trace file of its own when there is more than one. A sim
+    /// that all layers share is one world.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BusIdError`] when the id with its layer is too long.
+    pub fn worlds(&self) -> Result<Vec<Self>, BusIdError> {
+        if self.layer().is_none() || self.layers.len() == 1 {
+            return Ok(vec![self.clone()]);
+        }
+        self.layers
+            .iter()
+            .map(|layer| {
+                Ok(Self {
+                    sim_id: BusId::try_from(format!("{}-l{layer}", self.sim_id))?,
+                    layers: vec![*layer],
+                    tail_trace: self.tail_trace.as_deref().map(|file| {
+                        let mut file = file.as_os_str().to_owned();
+                        file.push(format!(".l{layer}"));
+                        file.into()
+                    }),
+                    ..self.clone()
+                })
+            })
+            .collect()
     }
 
     /// The leaderboard rotation calendar of `[leaderboards]`: the rotation keys the config
@@ -743,6 +832,7 @@ impl SimConfig {
                 reason: error.rule,
             })?;
         Ok(WorldSettings {
+            layer: self.layer(),
             interest_radius_m: self.interest_radius_m,
             max_visible_players: self.max_visible_players,
             max_players: self.max_players,
@@ -822,19 +912,22 @@ impl SimConfig {
                 .any(|mode| mode.kind == InstanceKind::Expedition)
     }
 
-    /// The combat settings on the rows of `data` with the vitals `spawns` of the level and the
-    /// mob AI `ai`.
+    /// The combat settings on the rows of `data` with the vitals `spawns` of the level, the mob
+    /// AI `ai` and the players' script `scripts`.
     pub fn combat_settings(
         &self,
         data: Arc<CombatData>,
         spawns: Arc<[VitalsSpawn]>,
         ai: Arc<MobAi>,
+        scripts: Arc<PlayerScripts>,
     ) -> CombatSettings {
         let combat = &self.combat;
         CombatSettings {
             data,
             spawns,
+            script_spawns: Arc::default(),
             ai,
+            scripts,
             wake_radius_m: combat.wake_radius_m.unwrap_or(self.interest_radius_m),
             sleep_after_ms: combat.sleep_after_ms,
             attack_reach_m: combat.attack_reach_m,
@@ -844,19 +937,26 @@ impl SimConfig {
             reach_margin_m: combat.reach_margin_m,
             min_attack_interval_ms: combat.min_attack_interval_ms,
             min_respawn_ms: combat.min_respawn_ms,
-            seed: combat.seed.unwrap_or_else(random_seed),
+            seed: self.dice_seed(),
             asset_sub_id: combat.asset_sub_id,
             loot_drop_multiplier: combat.loot_drop_multiplier,
             loot_rarity_scales: combat.rarity_scales(),
             party_scaling: combat.party_scaling,
             expedition_wait: combat.expedition_wait,
+            travel_animation: combat.travel_animation,
             world_bosses: combat.world_bosses,
             mob_id_block: self.mob_id_block,
         }
     }
 
-    /// Threads of the kept tick pool (mob trees and bundles): `tick_threads`, or every core when it
-    /// is 0.
+    /// The dice seed of a world with this configuration: `[combat] seed`, or a new one each time.
+    #[must_use]
+    pub fn dice_seed(&self) -> u64 {
+        self.combat.seed.unwrap_or_else(random_seed)
+    }
+
+    /// Threads of the kept tick pool (player inputs, mob trees and bundles): `tick_threads`, or
+    /// every core when it is 0.
     pub fn tick_threads(&self) -> usize {
         if self.tick_threads == ALL_CORES {
             std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
@@ -876,7 +976,6 @@ impl SimConfig {
             self.speed_margin,
             self.burst_seconds,
             self.ground_tolerance_m,
-            self.max_height_above_ground_m,
         )
     }
 }
@@ -900,8 +999,6 @@ pub(crate) mod tests {
     const BOOSTED_SPRINT_MPS: f32 = 6.325;
     /// The longest gap between two captured movement messages (movement numbers note, section 3).
     const LONGEST_HONEST_GAP_S: f32 = 2.5;
-    /// The largest captured fall (movement numbers note, Check section).
-    const LARGEST_CAPTURED_FALL_M: f32 = 128.6;
     /// The committed view: more players than retail's 45-vs-45 war showed one client (180).
     const COMMITTED_VISIBLE_PLAYERS: usize = 200;
 
@@ -916,6 +1013,35 @@ pub(crate) mod tests {
 
     /// The fixed dice seed of the tests.
     const TEST_SEED: u64 = 1;
+
+    /// A process has a world for each of its layers; with one layer the world is the config
+    /// itself, so a setup of before the layers keeps its id.
+    #[test]
+    fn a_config_gives_a_world_for_each_of_its_layers() {
+        let one = committed();
+        let worlds = one.worlds().expect("worlds");
+        assert_eq!(worlds.len(), 1);
+        assert_eq!(worlds[0].sim_id, one.sim_id);
+        let layers = [1, 2].map(|number| LayerId::try_from(number).expect("a layer number"));
+        let two = SimConfig {
+            layers: layers.to_vec(),
+            tail_trace: Some("trace.jsonl".into()),
+            ..one
+        };
+        let worlds = two.worlds().expect("worlds");
+        assert_eq!(worlds.len(), layers.len());
+        for (world, layer) in worlds.iter().zip(layers) {
+            assert_eq!(world.layer(), Some(layer));
+            assert_eq!(
+                world.sim_id.as_str(),
+                format!("{}-l{layer}", two.sim_id.as_str())
+            );
+            assert_eq!(
+                world.tail_trace.as_deref(),
+                Some(Path::new(&format!("trace.jsonl.l{layer}")))
+            );
+        }
+    }
 
     /// The play log is on in the committed config, in the stack's log folder.
     #[test]
@@ -1145,7 +1271,6 @@ pub(crate) mod tests {
         let config = committed();
         assert_eq!(config.level, "newworld_vitaeeterna");
         assert_eq!(config.max_visible_players, COMMITTED_VISIBLE_PLAYERS);
-        assert!(config.max_height_above_ground_m > LARGEST_CAPTURED_FALL_M);
     }
 
     #[test]
@@ -1332,6 +1457,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_stun_is_short_alone_and_whole_in_a_full_party() {
+        let on = PartyScaling {
+            enabled: true,
+            solo_stun_share: 0.5,
+            ..PartyScaling::default()
+        };
+        let shares = [1, 2, 3, 4, 5, 9].map(|inside| on.stun_share(inside, 5));
+        assert_eq!(shares, [0.5, 0.625, 0.75, 0.875, 1.0, 1.0]);
+        let off = PartyScaling {
+            enabled: false,
+            ..on
+        };
+        assert!((off.stun_share(1, 5) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn the_combat_section_has_its_defaults() {
         let config = committed();
         assert_eq!(
@@ -1340,12 +1481,14 @@ pub(crate) mod tests {
                 seed: Some(TEST_SEED),
                 // PhallonWorld: the owner's loot rate, no wait between expeditions and the scaling
                 // of small expedition parties.
-                loot_drop_multiplier: 10.0,
+                loot_drop_multiplier: 1.0,
                 expedition_wait: false,
+                travel_animation: false,
                 party_scaling: PartyScaling {
                     enabled: true,
                     player_damage_power: 1.0,
                     enemy_damage_power: 1.5,
+                    solo_stun_share: 0.5,
                 },
                 world_bosses: crate::world::world_bosses::WorldBossRules {
                     enabled: true,
@@ -1362,7 +1505,12 @@ pub(crate) mod tests {
         );
         let ai = || Arc::new(MobAi::empty());
         let data = || Arc::new(crate::combat::test_support::test_data());
-        let combat = config.combat_settings(data(), Arc::from([]), ai());
+        let combat = config.combat_settings(
+            data(),
+            Arc::from([]),
+            ai(),
+            crate::combat::test_support::test_scripts(),
+        );
         assert_eq!(
             combat.wake_radius_m, config.interest_radius_m,
             "wake defaults to interest"
@@ -1370,8 +1518,13 @@ pub(crate) mod tests {
         let mut set = committed();
         set.combat.wake_radius_m = Some(config.interest_radius_m * 2.0);
         assert_eq!(
-            set.combat_settings(data(), Arc::from([]), ai())
-                .wake_radius_m,
+            set.combat_settings(
+                data(),
+                Arc::from([]),
+                ai(),
+                crate::combat::test_support::test_scripts()
+            )
+            .wake_radius_m,
             config.interest_radius_m * 2.0
         );
         assert_eq!(

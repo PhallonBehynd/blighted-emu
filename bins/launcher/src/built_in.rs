@@ -9,6 +9,7 @@
 //! - `NW_LAUNCHER_BUILT_IN_NEWS`: the news feed shown when the server names none;
 //! - `NW_LAUNCHER_BUILT_IN_REPORTS`: the page where players report a problem; the launcher shows
 //!   a button that opens it in the browser;
+//! - `NW_LAUNCHER_BUILT_IN_DATABASE`: the community's item database, with a button of its own;
 //! - `NW_LAUNCHER_BUILT_IN_VERSION`: the version the launcher shows, as in its package;
 //! - `NW_LAUNCHER_BUILT_IN_UPDATES`: set when the package's `tauri.conf.json` names the
 //!   community's own update address and key.
@@ -28,6 +29,8 @@ pub const INVITE_CODE: Option<&str> = option_env!("NW_LAUNCHER_BUILT_IN_INVITE")
 pub const NEWS: Option<&str> = option_env!("NW_LAUNCHER_BUILT_IN_NEWS");
 /// The page where players report a problem.
 pub const REPORTS: Option<&str> = option_env!("NW_LAUNCHER_BUILT_IN_REPORTS");
+/// The community's item database.
+pub const DATABASE: Option<&str> = option_env!("NW_LAUNCHER_BUILT_IN_DATABASE");
 /// The version of the package.
 pub const VERSION: Option<&str> = option_env!("NW_LAUNCHER_BUILT_IN_VERSION");
 /// Whether the package has an update address of its own.

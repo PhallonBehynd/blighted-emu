@@ -1,0 +1,5 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_RuneglassTen_Probs"
+base = "ReekwaterRandPerkItem_Probs"

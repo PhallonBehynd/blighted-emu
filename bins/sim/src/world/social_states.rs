@@ -21,7 +21,9 @@ use nw_messages::social::group_data::{
 use nw_messages::social::group_finder::{
     GROUP_FINDER_DATA_TYPE_INDEX, GroupFinderGroupDataState, group_finder_entity_members,
 };
-use nw_messages::social::raid_data::{RAID_DATA_TYPE_INDEX, RaidDataState, raid_entity_members};
+use nw_messages::social::raid_data::{
+    RAID_DATA_TYPE_INDEX, RAID_TYPE_PLAYER, RaidDataState, raid_entity_members,
+};
 use nw_messages::social::states::{
     CHAT_STATE_COMPONENT, CHAT_STATE_TYPE_INDEX, GROUPS_STATE_COMPONENT, GROUPS_STATE_TYPE_INDEX,
     GUILDS_STATE_COMPONENT, GUILDS_STATE_TYPE_INDEX,
@@ -40,6 +42,8 @@ use bevy_ecs::entity::Entity;
 pub(super) const GROUP_ENTITY_BASE: u64 = 1 << 35;
 /// Percent of a full bar.
 const PERCENT: u64 = 100;
+/// The member count of a raid of one.
+const ALONE: u8 = 1;
 /// The `guildId` of no company.
 const NO_COMPANY: [u8; RAW_ID_LEN] = [0; RAW_ID_LEN];
 /// The least time between two places of a player told to the social service, milliseconds
@@ -224,6 +228,14 @@ impl PlayerSocial {
         self.group_entity.as_ref().map(|entity| entity.group)
     }
 
+    /// How many members the player's group has; `None` in no group.
+    pub(super) fn group_size(&self) -> Option<usize> {
+        let entity = self.group_entity.as_ref()?;
+        let members = entity.state.members.iter();
+        let cards = members.filter_map(|member| member.card.as_ref());
+        Some(cards.filter(|card| card.character.0.is_some()).count())
+    }
+
     /// The raid entity id of the raid the player is in; `None` when it is in none.
     pub(super) fn raid(&self) -> Option<[u8; RAW_ID_LEN]> {
         self.raid.as_ref().map(|raid| raid.entity)
@@ -232,6 +244,16 @@ impl PlayerSocial {
     /// The raid id of the raid the player is in; `None` when it is in none.
     pub(super) fn raid_id(&self) -> Option<u64> {
         self.raid.as_ref().and_then(|raid| raid.state.raid_id)
+    }
+
+    /// The raid entity id of the players' raid that the player is alone in. Only a raid made for a
+    /// solo entry is one: every other players' raid ends with its last but one member
+    /// (`nw_social` player raids).
+    pub(super) fn solo_raid(&self) -> Option<[u8; RAW_ID_LEN]> {
+        let raid = self.raid.as_ref()?;
+        let alone =
+            raid.state.raid_type == Some(RAID_TYPE_PLAYER) && raid.state.members == Some(ALONE);
+        alone.then_some(raid.entity)
     }
 
     /// The company the player is in; `None` when it is in none.
@@ -397,8 +419,9 @@ impl SimWorld {
     /// the next own bundle, the group entities into the players' entities, and the paid territory
     /// upkeep answers into the claims and the desks ([`SimWorld::upkeep_answered`]), the town
     /// project answers into the boards ([`SimWorld::project_answered`]), and the raid
-    /// invite answers into the war moves ([`SimWorld::raid_invites_answered`]). A player that is
-    /// not here is skipped.
+    /// invite answers into the war moves ([`SimWorld::raid_invites_answered`]); a run whose
+    /// players voted to leave it is to close ([`SimWorld::run_abandoned`]). A player that is not
+    /// here is skipped.
     pub fn apply_social_states(&mut self, deliveries: &SocialDeliveries) {
         if !deliveries.upkeep_answers.is_empty() {
             self.upkeep_answered(&deliveries.upkeep_answers);
@@ -411,6 +434,9 @@ impl SimWorld {
         }
         if !deliveries.raid_invite_answers.is_empty() {
             self.raid_invites_answered(&deliveries.raid_invite_answers);
+        }
+        for raid in &deliveries.abandoned_runs {
+            self.run_abandoned(*raid);
         }
         for delivery in &deliveries.own_states {
             self.apply_own_state(delivery);
@@ -453,13 +479,18 @@ impl SimWorld {
         let Some(entity) = self.player_of_character(delivery.character) else {
             return;
         };
+        let mut joined = None;
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             if let MemberState::Guilds(guilds) = &state
                 && let Some(company) = guilds.guild_id
             {
-                player.social.company = (company != NO_COMPANY).then_some(company);
+                joined = (company != NO_COMPANY).then_some(company);
+                player.social.company = joined;
             }
             player.extra_members.push(BundleMember { component, state });
+        }
+        if let Some(company) = joined {
+            self.read_company(Uuid::from_bytes(company));
         }
     }
 
@@ -669,6 +700,12 @@ pub(super) mod tests {
             ..SocialDeliveries::default()
         });
         assert!(!world.group_mates(player, stranger), "in another group");
+        let size = |entity| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.social.group_size()
+        };
+        // the view of a delivery names its own player alone
+        assert_eq!(size(player), Some(1));
     }
 
     #[test]

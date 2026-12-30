@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Mutated expeditions in the sim (run 15 dungeon study, `local-data/scratch-work/run15/
-//! dungeon2/REPORT-mutations.md`; rules in [`nw_content::mutations`]):
+//! Mutated expeditions in the sim (run 15 dungeon study, rules in [`nw_content::mutations`]):
 //!
 //! - Every player's client gets the week's mutations once it spawned, and again when the week
 //!   turns: `GameModeMutationSchedulerReplicatedState` (2201) as component 6 of entity slot 2
@@ -22,18 +21,19 @@
 //!   ([`SimWorld::mutation_kill_loot`]); a completed run grants the difficulty's completion event
 //!   and raises the players' rank ([`SimWorld::complete_mutated_instance`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
 use std::sync::Arc;
 
 use nw_bus::InstanceStay;
+use nw_content::buff_buckets::AppliedEffect;
 use nw_content::instances::InstanceMode;
 use nw_content::loot::DropGearScore;
-use nw_content::mutations::{AppliedEffect, MutationCatalog, MutationContext, MutationWeek};
+use nw_content::mutations::{MutationCatalog, MutationContext, MutationWeek};
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::{
     ActivateResponse, BundleGroup, MessageError, MutationSchedulerState, MutationSetEntry,
 };
-use nw_sim_core::Health;
 
 use super::gear::ItemReason;
 use super::quest_objects::grant;
@@ -73,9 +73,6 @@ pub(crate) struct InstanceMutation {
     /// The set's slot among the sets of the week of the activation: the rank a completion
     /// raises, also when the run ends in the next week.
     slot: Option<usize>,
-    /// The scaled maximum health of each mutated mob, by entity: a mob whose maximum differs
-    /// (it respawned) is mutated again.
-    mutated: HashMap<u64, u32>,
     /// Status effects for the status effect runtime: (entity number, effect).
     effects: Vec<(u64, AppliedEffect)>,
 }
@@ -86,22 +83,9 @@ impl InstanceMutation {
         Self {
             context,
             slot,
-            mutated: HashMap::new(),
             effects: Vec::new(),
         }
     }
-}
-
-/// `value` times `factor`, rounded, at least 1.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "clamped to the u32 range first"
-)]
-fn scaled(value: u32, factor: f64) -> u32 {
-    (f64::from(value) * factor)
-        .round()
-        .clamp(1.0, f64::from(u32::MAX)) as u32
 }
 
 /// The scheduler state of `week` at list version `version`.
@@ -270,15 +254,7 @@ impl SimWorld {
         let Some(context) = self.instance_mutation().cloned() else {
             return;
         };
-        let Some(max) = self.mobs.get(entity).map(|mob| mob.health.max()) else {
-            return;
-        };
-        let already = self
-            .instance_run
-            .as_ref()
-            .and_then(|run| run.mutation())
-            .and_then(|mutation| mutation.mutated.get(&entity).copied());
-        if already == Some(max) {
+        if self.mobs.get(entity).is_none() || self.mobs.is_mutated(entity) {
             return;
         }
         let creature = self
@@ -289,17 +265,13 @@ impl SimWorld {
         let change = content
             .mutations
             .mob_mutation(&context, creature, &mut |below| dice.below(below));
-        let scaled_max = scaled(max, change.health_factor);
-        if let Some(mob) = self.mobs.get_mut(entity) {
-            mob.health = Health::full(scaled_max);
-            mob.attack.damage_mod *= change.damage_factor;
-        }
+        self.mobs
+            .mutate(entity, change.health_share, change.damage_factor);
         if let Some(mutation) = self
             .instance_run
             .as_mut()
             .and_then(|run| run.mutation_mut())
         {
-            mutation.mutated.insert(entity, scaled_max);
             mutation
                 .effects
                 .extend(change.effects.into_iter().map(|effect| (entity, effect)));
@@ -328,12 +300,21 @@ impl SimWorld {
             .unwrap_or_default()
     }
 
-    /// The mutation's loot tags, appended to `tags` (a mob's own `LootTags`); `tags` alone
-    /// outside a mutated instance.
-    pub(super) fn mutation_loot_tags(&self, tags: &[String]) -> Vec<String> {
+    /// The loot tags of this sim's instance, appended to `tags` (a mob's own `LootTags`): the
+    /// mutation's in a mutated run, the game mode's own `LootTags` in a normal one
+    /// (`DungeonAmrine`: `Amrine,Lost,Dungeon`, which the expedition's gear and materials need;
+    /// before 2026-12-30 a normal run held none, so they dropped in mutated runs only); `tags`
+    /// alone outside an instance.
+    pub(super) fn instance_loot_tags(&self, tags: &[String]) -> Vec<String> {
         let mut all = tags.to_vec();
         if let Some(context) = self.instance_mutation() {
             all.extend(self.content.mutations.loot(context).tags);
+        } else if let Some(mode) = self
+            .instance_run
+            .as_ref()
+            .and_then(|run| self.content.instances.by_id(run.game_mode()))
+        {
+            all.extend(mode.loot_tags.iter().cloned());
         }
         all
     }
@@ -477,12 +458,9 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_byte_is_a_normal_run_and_health_scales_rounded() {
+    fn a_zero_byte_is_a_normal_run() {
         assert_eq!(difficulty_of_request(0), None);
         assert_eq!(difficulty_of_request(3), Some(3));
-        assert_eq!(scaled(1_000, 3.2), 3_200);
-        assert_eq!(scaled(3, 1.5), 5);
-        assert_eq!(scaled(0, 2.0), 1);
     }
 
     /// The first player who arrives with a mutated stay brings the mutation (the week's set and
@@ -528,6 +506,33 @@ mod tests {
             "the first player's mutation stays"
         );
         assert!(world.take_mutation_effects().contains(&major(SECOND)));
+    }
+
+    /// A kill and a chest in a normal expedition hold its game mode's loot tags, which its own
+    /// gear needs; outside an instance only the mob's own.
+    #[test]
+    fn a_normal_expedition_holds_its_own_loot_tags() {
+        let mut world = crate::world::tests::world_with_spawns(Vec::new());
+        let own = ["Named".to_owned()];
+        assert_eq!(world.instance_loot_tags(&own), own, "no instance");
+        let mode = nw_content::instances::InstanceMode {
+            loot_tags: ["Amrine", "Lost", "Dungeon"].map(str::to_owned).to_vec(),
+            ..crate::world::instances::tests::mode(
+                "DungeonAmrine",
+                "nw_dungeon_windsward_00",
+                nw_content::instances::InstanceKind::Expedition,
+            )
+        };
+        std::sync::Arc::make_mut(&mut world.content).instances =
+            nw_content::instances::InstanceCatalog::build([mode]);
+        world.instance_run = Some(crate::world::instances::InstanceRun::of_mode(
+            "DungeonAmrine",
+            Vec::new(),
+        ));
+        assert_eq!(
+            world.instance_loot_tags(&own),
+            ["Named", "Amrine", "Lost", "Dungeon"]
+        );
     }
 
     #[test]

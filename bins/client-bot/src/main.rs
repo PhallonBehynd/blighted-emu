@@ -10,15 +10,16 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use client_bot::answers::{differences, server_answers};
-use client_bot::bot::{BotReport, Kit};
+use client_bot::boards::read_board;
+use client_bot::bot::{BotReport, Kit, Outings};
 use client_bot::brain::ACTIVITIES;
 use client_bot::config::{BotConfig, DEFAULT_CONFIG, PASSWORD_ENV, load_bot_config};
 use client_bot::fleet::{
-    FleetRun, FleetSettings, MAX_BOTS, NewClient, ProcessUse, error_kinds, run_fleet,
+    Check, FleetRun, FleetSettings, MAX_BOTS, NewClient, ProcessUse, error_kinds, run_fleet,
 };
 use client_bot::recipe::{
-    Played, RECIPES_DIR, Recipe, RecipeStatus, check_against_capture, draft, find_played,
-    read_recipes, retail_stretch,
+    NOT_FROM_RETAIL, Played, RECIPES_DIR, Recipe, RecipeStatus, check_against_capture, draft,
+    find_played, read_recipes, retail_stretch,
 };
 use client_bot::sends::PreparedSends;
 use nw_capture::{ConnectionId, connections, is_retail_capture_path};
@@ -27,6 +28,7 @@ use nw_rep_client::creation::bot_creation_params;
 use nw_rep_client::login::host_overrides;
 use nw_rep_client::rep::RepClient;
 
+const SECONDS_PER_MINUTE: u64 = 60;
 /// The captures folder when `NW_CAPTURES_DIR` is not set.
 const DEFAULT_CAPTURES_DIR: &str = "local-data/captures";
 /// The environment variable of the captures folder.
@@ -186,6 +188,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 pad: reads
                     .first()
                     .is_some_and(|read| read.controls.device == nw_messages::InputDevice::Pad),
+                held: Vec::new(),
                 proof: client_bot::recipe::Proof {
                     ledger,
                     connection: format!("{}:{}", connection.context, connection.number),
@@ -231,13 +234,28 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
         config.fleet.partner_course.clone(),
         then,
     )?;
-    let kit = kit.with_group_size(config.fleet.group_size);
+    let kit = kit
+        .with_group_size(config.fleet.group_size)
+        .with_tutorial_skip(config.fleet.skip_tutorial)
+        .with_tour(config.fleet.tour)
+        .with_dungeon_vote(config.fleet.dungeon_vote)
+        .with_duet(config.fleet.together)?
+        .with_games(
+            config.fleet.match_kinds()?,
+            config.fleet.visits.clone(),
+            Outings {
+                world_events: config.fleet.world_events,
+                elite_chests: config.fleet.elite_chests,
+            },
+            config.fleet.war,
+        );
     let kit = match config.fleet.dungeon_run()? {
         Some((game_mode, scripts, walk)) => kit.with_dungeon(
             game_mode,
             scripts,
             &config.captures_dir.join(walk),
             config.fleet.dungeon_runs,
+            config.fleet.dungeon_difficulty,
         )?,
         None => kit,
     };
@@ -245,9 +263,22 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
         Some((guide, pick)) => kit.with_quests(guide, &pick)?,
         None => kit,
     };
+    let kit = match &config.fleet.hit_volumes_file {
+        Some(path) => kit.with_hit_volumes(path)?,
+        None => kit,
+    };
+    let kit = match &config.fleet.territory_plots_file {
+        Some(path) => kit.with_territory_plots(path)?,
+        None => kit,
+    };
     let kit = Arc::new(
         match &config.fleet.builds_file {
-            Some(path) => kit.with_builds(path, config.fleet.build_seed, settings.bots)?,
+            Some(path) => kit.with_builds(
+                path,
+                config.fleet.build_source,
+                config.fleet.build_seed,
+                settings.bots,
+            )?,
             None => kit,
         }
         .with_start(config.fleet.start_at),
@@ -274,8 +305,9 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     let run = runtime.block_on(async {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         if settings.duration.is_none() {
-            tokio::spawn(stop_when_stdin_closes(stop));
+            tokio::spawn(stop_when_stdin_closes(stop.clone()));
         }
+        tokio::spawn(stop_on_signal(stop));
         let before = ProcessUse::now();
         let started = Instant::now();
         let run = run_fleet(
@@ -287,9 +319,16 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
             |line| println!("{line}"),
         )
         .await;
-        (run, before, ProcessUse::now(), started.elapsed())
+        let (after, took) = (ProcessUse::now(), started.elapsed());
+        let mut checks = run.sim_checks(&settings.metrics_urls);
+        for board in &config.fleet.leaderboards {
+            checks.extend(read_board(&http, &settings.game_url, board).await);
+        }
+        (run, checks, before, after, took)
     });
-    print_run(&run.0, &settings.metrics_urls, run.1, run.2, run.3)
+    // A read of an open standard input would hold the end of the program.
+    runtime.shutdown_background();
+    print_run(&run.0, &run.1, run.2, run.3, run.4)
 }
 
 /// The fleet settings of `config`, with `bots` in place of its count when given.
@@ -317,6 +356,10 @@ fn fleet_settings(
         metrics_urls: config.fleet.metrics_urls.clone(),
         udp_buffer_bytes: config.fleet.udp_buffer_bytes,
         reconnect: config.fleet.reconnect,
+        relog_after: config
+            .fleet
+            .relog_minutes
+            .map(|minutes| Duration::from_secs(minutes * SECONDS_PER_MINUTE)),
     })
 }
 
@@ -328,11 +371,23 @@ async fn stop_when_stdin_closes(stop: tokio::sync::watch::Sender<bool>) {
     let _ = stop.send(true);
 }
 
+/// Sets `stop` on Ctrl-C or SIGTERM, also in a timed run: every bot logs out and reports.
+async fn stop_on_signal(stop: tokio::sync::watch::Sender<bool>) {
+    match nw_common::shutdown::stop_signal().await {
+        Ok(()) => {
+            println!("stopping: every bot logs out");
+            // The receivers live as long as the run.
+            let _ = stop.send(true);
+        }
+        Err(error) => println!("no stop signal: {error}"),
+    }
+}
+
 /// Prints each bot's errors, the sim checks and the process use; fails when a bot did not
 /// finish or a check failed.
 fn print_run(
     run: &FleetRun<BotReport>,
-    metrics_urls: &[String],
+    checks: &[Check],
     before: Option<ProcessUse>,
     after: Option<ProcessUse>,
     took: Duration,
@@ -356,6 +411,12 @@ fn print_run(
         if let Some(refused) = &bot.dress_refused {
             println!("bot {seat} build step refused: {refused}");
         }
+        for stop in &bot.tour {
+            println!("bot {seat} tour {stop}");
+        }
+        for game in &bot.games {
+            println!("bot {seat} game: {game}");
+        }
         for dungeon in &bot.dungeon {
             println!("bot {seat} dungeon: {dungeon}");
         }
@@ -364,6 +425,24 @@ fn print_run(
         }
         for quest in &bot.quests {
             println!("bot {seat} quest {quest}");
+        }
+        for step in &bot.diary {
+            println!("bot {seat} step {step}");
+        }
+        for seen in &bot.sight {
+            println!("bot {seat} saw {seen}");
+        }
+        for area in &bot.areas {
+            println!("bot {seat} reported {area}");
+        }
+        for lead in &bot.ways {
+            println!("bot {seat} way lead: {lead}");
+        }
+        for grown in &bot.growth {
+            println!("bot {seat} grew: {grown}");
+        }
+        for verdict in &bot.verdicts {
+            println!("bot {seat} result {verdict}");
         }
         let played: Vec<String> = error_kinds(bot.played.iter().map(String::as_str))
             .into_iter()
@@ -390,15 +469,18 @@ fn print_run(
             .sum::<usize>(),
     );
     if let (Some(before), Some(after)) = (before, after) {
+        let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
         println!(
-            "process: {:.1} MiB resident, {:.1} s CPU in {:.1} s",
-            after.resident_bytes as f64 / f64::from(1 << 20),
+            "process: {:.1} MiB resident before the first bot, {:.1} MiB after the run, {:.1} s \
+             CPU in {:.1} s",
+            mib(before.resident_bytes),
+            mib(after.resident_bytes),
             after.cpu_seconds - before.cpu_seconds,
             took.as_secs_f64()
         );
     }
     let mut failed = errors.values().sum::<usize>() + run.bots.len() - count(|bot| bot.done);
-    for check in run.sims.checks(run.unread_metrics, metrics_urls) {
+    for check in checks {
         println!(
             "{}: {}",
             check.name,
@@ -443,6 +525,7 @@ fn read_retail(path: &Path) -> Result<Vec<u8>, String> {
 fn check(dir: &Path) -> Result<(), String> {
     let recipes = read_recipes(dir).map_err(|error| error.to_string())?;
     let mut failed = 0_usize;
+    let mut catalog = 0_usize;
     for recipe in &recipes {
         if recipe.status == RecipeStatus::Unknown {
             println!(
@@ -453,7 +536,10 @@ fn check(dir: &Path) -> Result<(), String> {
             continue;
         }
         let mismatches = check_against_capture(recipe, &captures_dir())?;
-        if mismatches.is_empty() {
+        if mismatches.is_empty() && recipe.status == RecipeStatus::Catalog {
+            catalog += 1;
+            println!("{}\tpassed\t{NOT_FROM_RETAIL}", recipe.name);
+        } else if mismatches.is_empty() {
             println!("{}\tpassed", recipe.name);
         } else {
             failed += 1;
@@ -468,6 +554,7 @@ fn check(dir: &Path) -> Result<(), String> {
     }
     PreparedSends::prepare(&recipes, &captures_dir())?;
     println!("every message of the built recipes has known fields");
+    println!("{catalog} of the passed recipes: {NOT_FROM_RETAIL}");
     Ok(())
 }
 
@@ -578,7 +665,13 @@ fn played(
             for (recipe, played) in courses[index].iter().zip(best) {
                 match played {
                     Played::At { time_ms } => {
-                        let differ = if answers {
+                        let differ = if answers && recipe.status == RecipeStatus::Catalog {
+                            lines.push(format!(
+                                "\t{}\tanswer not judged: {NOT_FROM_RETAIL}",
+                                recipe.name
+                            ));
+                            Vec::new()
+                        } else if answers {
                             answer_differences(recipe, *time_ms, &messages, &mut retail_ledgers)?
                         } else {
                             Vec::new()

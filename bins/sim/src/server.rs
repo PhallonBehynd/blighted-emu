@@ -8,6 +8,7 @@
 //! Gateway outputs and forwarded inputs wait in batches and go out once per tick, one batch per
 //! receiver (split at [`nw_bus::MAX_BATCH_BYTES`]).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use nw_common::logging::PLAY_TARGET;
 
+use crate::wire_counts::Way;
 use crate::world::day_night::ClockDone;
 use crate::world::land_claims::TerritoryDone;
 use crate::world::store_purchase::{GrantAnswer, StoreGrant};
@@ -22,11 +24,12 @@ use crate::world::transmog::SkinJob;
 use crate::world::world_map::MapDone;
 use nw_bus::InstanceCommand;
 use nw_bus::{
-    AdminAction, AdminCommand, AdminReply, Admit, AdmitReply, Bus, BusError, BusId, CarriedItem,
-    CellTable, ConnectionRef, GatewayOutput, Ghost, Ghosts, HandoffMessage, HandoffReply,
-    Heartbeat, Hit, Incoming, InputBatch, ItemPlace, KillCredit, OutputBatch, PlayerInventory,
-    PlayerProgression, PlayerQuests, Point, Publisher, Release, ReleaseReply, ScriptLog,
-    SimHeartbeat, SimInput, SimSlot, SimSnapshot, snapshot_parts, split_batches, subject,
+    AdminAction, AdminCommand, AdminReply, Admit, AdmitReply, BlockHandover, Bus, BusError, BusId,
+    CarriedItem, CellTable, ConnectionRef, GatewayOutput, Ghost, Ghosts, HandoffMessage,
+    HandoffOffer, HandoffReply, Heartbeat, Hit, Incoming, InputBatch, ItemPlace, KillCredit,
+    LayerId, NodeNews, OutputBatch, PlayerInventory, PlayerProgression, PlayerQuests, Point,
+    Publisher, Release, ReleaseReply, ScriptLog, SimHeartbeat, SimInput, SimSlot, SimSnapshot,
+    snapshot_parts, split_batches, subject,
 };
 use nw_bus::{CoinTransfer, LeaveReason, SocialBatch, SocialDeliveries, SocialInput};
 use nw_bus::{GhostAssembly, ghost_parts};
@@ -39,6 +42,7 @@ use nw_common::sim_metrics::{
 };
 use nw_common::time::{unix_ms, unix_seconds};
 use nw_content::leaderboards::RotationCalendar;
+use nw_content::status_effects::RowKey;
 use nw_db::{AccountSkins, collect_account_skins};
 use nw_db::{
     CompanyListing, clear_new_account_titles, company_listings, earn_account_titles,
@@ -52,14 +56,17 @@ use nw_db::{
     save_character_quests, save_published_look, submit_stats,
 };
 use nw_db::{
-    SavedGatherNode, insert_world_audit, level_gather_nodes, save_gather_node, world_clock_start,
+    SHARED_LAYER, SavedGatherNode, SavedLayer, insert_world_audit, level_gather_nodes,
+    save_character_layer, save_gather_node, world_clock_start,
 };
 use nw_messages::ArenaClientMsg;
 use nw_messages::EconomyCall;
 use nw_messages::TransmogClientMsg;
 use nw_messages::facet::TIME_SYNC_REQUEST_TYPE_INDEX;
 use nw_messages::guild_lookup::REQUEST_GET_GUILDS_TYPE_INDEX;
+use nw_messages::social::group_calls::START_ABANDON_VOTE_TYPE_INDEX;
 use nw_messages::social::{PlayerCall, SOCIAL_CHILD, SOCIAL_COMPONENT, SocialCall};
+use nw_messages::titles::TITLES_UNLOCK_TYPE_INDEX;
 use nw_messages::{
     BodyCodec, ClientFacetMsg, ClientInputMsg, ConversationClientMsg, GmClientMsg, LookupRequest,
     MetaAchievementRequest, MountClientMsg, NS_PER_MS, ObjectiveInteractorClientMsg,
@@ -73,12 +80,11 @@ use nw_messages::{
 };
 use nw_messages::{FishingClientMsg, MusicClientMsg};
 use nw_messages::{
-    GameModeClientMsg, PayUpkeepCostMsg, TitlesUnlockMsg, TownProjectCallMsg, WarClientMsg,
-    WarSignupClientMsg,
+    GameModeClientMsg, PayUpkeepCostMsg, TownProjectCallMsg, WarClientMsg, WarSignupClientMsg,
     turrets::{BuildDefensiveStructureMsg, TurretClientMsg},
 };
 use nw_reflect::Envelope;
-use nw_sim_core::{Ground, GroundCheck, Position, TickClock};
+use nw_sim_core::{GroundCheck, Position, TickClock};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -87,6 +93,7 @@ use crate::combat::{AttackOutcome, AttackRefusal, CombatSettings, RemoteHit};
 use crate::forward::{Forward, ForwardTable};
 use crate::gateways::GatewayTracker;
 use crate::instance_link::InstanceLink;
+use crate::load_gate::{LoadGate, LoadGateConfig};
 use crate::login::WorldIds;
 use crate::loop_clock::{LoopClock, LoopPart};
 use crate::maintenance::{CANCELLED_LINE, Maintenance, notice_line, seconds_left};
@@ -103,16 +110,17 @@ use crate::tail_trace::{
     BundleEntity, BundlePart, InputPart, InsideTick, JoinSite, MobPart, PlayGroup, TailTrace,
     TickFacts, input_part,
 };
+use crate::turn_queue::TurnQueue;
 use crate::world::economy::{EconomyResult, run_job};
 use crate::world::send_now;
 use crate::world::{
-    Departure, DepletedNode, GmChat, HandoffEnd, HandoffStart, MoveError, Outgoing, SimWorld,
-    WorldSettings, answer_lines,
+    Departure, DepletedNode, Elsewhere, GmChat, HandoffEnd, HandoffStart, MoveError, Outgoing,
+    SimWorld, WorldError, WorldSettings, answer_lines,
 };
+use crate::world_scope;
+use crate::worlds::WorldGround;
 use nw_world::script::LevelDesign;
 
-/// Time between checks of the tick clock.
-pub const POLL: Duration = Duration::from_millis(5);
 pub use nw_messages::SERVER_EPOCH_UNIX_MS;
 /// Handoff answers that may wait for the loop.
 const RESULT_QUEUE: usize = 1024;
@@ -125,10 +133,12 @@ const HANDOFF_BURST: usize = 16;
 /// Most input batches the loop takes before one wait ([`waiting_inputs`]). The gateways send a
 /// batch each 10 ms and a long tick (over 33 ms, half the ticks of the VM bot run of
 /// 2026-11-30) gave the loop one batch a round, about one a tick: the inputs waited up to 30
-/// minutes behind each other, and a player's leave behind its old inputs. A record takes some
-/// 10 us (the real-level measure `input_records_cost_on_the_real_open_world`), so a burst of
-/// batches is a few milliseconds of a tick.
+/// minutes behind each other, and a player's leave behind its old inputs. The batches go to the
+/// clients' own queues, which the loop works off for [`INPUT_SHARE`] a round.
 const INPUT_BURST: usize = 64;
+/// How long the loop works on inputs before a due tick gets its turn: one more batch
+/// ([`SimWorld::client_inputs`]) still leaves room in a 33 ms tick.
+const INPUT_SHARE: Duration = Duration::from_millis(10);
 /// Output batches that may wait for NATS (one per gateway per tick); more are dropped and
 /// counted, so a NATS outage never sends minutes of old bundles.
 pub const OUTPUT_QUEUE: usize = 256;
@@ -138,7 +148,7 @@ const SIM_QUEUE: usize = 256;
 const HEARTBEAT_QUEUE: usize = 16;
 
 /// When the next heartbeat is due. The loop asks it before each wait, not as one more branch of
-/// its `select!`: under load the tick ([`POLL`]) and the input branches are ready every round, and
+/// its `select!`: under load the tick and the input branches are ready every round, and
 /// the random first branch of `select!` reached the beat about once in 30 rounds, so a beat
 /// left up to 2.7 s after the one before (bus listener, 2026-11-15, 110 bots on one sim) and the
 /// director took the sim for silent after 3 s and moved its cells.
@@ -249,6 +259,8 @@ pub const METRIC_MOBS_UNSPAWNED: &str = "sim_mobs_unspawned_total";
 pub const METRIC_MOB_BRAIN_RUNS: &str = "sim_mob_brain_runs_total";
 /// Metric: player scans for mobs to wake.
 pub const METRIC_MOB_WAKE_SCANS: &str = "sim_mob_wake_scans_total";
+/// How long a game master waits for the sim of a named player: far above one loop round.
+const ASKED_SIMS_TIMEOUT: Duration = Duration::from_secs(1);
 /// Metric: time to build and queue one admin snapshot.
 pub const METRIC_SNAPSHOT_SECONDS: &str = "sim_snapshot_seconds";
 /// Metric: members put in bundles: each player's own member and every other entity.
@@ -279,8 +291,6 @@ const REFUSED: &str = "refused";
 const HANDOFF_GONE: &str = "gone";
 /// The type index of a player data request, for the logs of its look-up.
 const PLAYER_DATA_CALL: u64 = nw_messages::player_data::REQUEST_GET_PLAYERS_TYPE_INDEX;
-/// Yaw of a saved position; the sim has no facing yet.
-const NO_YAW: f32 = 0.0;
 
 /// What the loop needs from the configuration.
 #[derive(Debug, Clone)]
@@ -293,6 +303,8 @@ pub struct LoopSettings {
     pub level: String,
     /// The world state settings.
     pub world: WorldSettings,
+    /// When this sim takes no new players because its ticks run late.
+    pub load_gate: LoadGateConfig,
     /// Longest wait for the answer to a handoff.
     pub handoff_timeout: Duration,
     /// How long inputs of a handed-off connection go on to the new sim, in milliseconds.
@@ -319,6 +331,8 @@ pub struct LoopSettings {
     pub leaderboard_calendar: RotationCalendar,
     /// The seconds before a maintenance close at which the players hear the time left.
     pub maintenance_marks_s: Vec<u64>,
+    /// The threads of this world's own that search the mobs' ways off the tick.
+    pub path_threads: usize,
 }
 
 /// The databases of the loop.
@@ -441,6 +455,9 @@ fn arrivals(mut handoffs: nw_bus::Subscription<HandoffMessage>) -> mpsc::Receive
     queue
 }
 
+/// Most gateway heartbeats the loop takes at the start of a round.
+const BEAT_BURST: usize = 16;
+
 /// The messages that wait in `queue` now, at most `most` of them, in their order.
 fn waiting<T>(queue: &mut mpsc::Receiver<T>, most: usize) -> impl Iterator<Item = T> + '_ {
     std::iter::from_fn(|| queue.try_recv().ok()).take(most)
@@ -451,6 +468,17 @@ fn waiting_inputs(
     inputs: &mut nw_bus::Subscription<InputBatch>,
 ) -> impl Iterator<Item = Result<nw_bus::Incoming<InputBatch>, nw_bus::BusError>> + '_ {
     std::iter::from_fn(|| inputs.try_next()).take(INPUT_BURST)
+}
+
+/// Client work that waits for its turn.
+enum WaitingInput {
+    /// An input as it came.
+    Whole(SimInput),
+    /// One whose older records run before it ([`SimWorld::older_inputs`]).
+    Cut(SimInput),
+    /// Older records of the next [`Self::Cut`], and when their message came (ms since the Unix
+    /// epoch).
+    Records(ClientInputMsg, u64),
 }
 
 /// The subscriptions of one sim.
@@ -466,6 +494,8 @@ struct Inbox {
     tables: nw_bus::Subscription<CellTable>,
     beats: nw_bus::Subscription<Heartbeat>,
     admin: nw_bus::Subscription<AdminCommand>,
+    /// GM chat lines of other sims for a player who may be here.
+    sims_admin: nw_bus::Subscription<AdminCommand>,
     /// The director's requests to end and save a character's old session before its login.
     releases: nw_bus::Subscription<Release>,
     /// The social service's messages for this sim's players.
@@ -482,6 +512,10 @@ struct Inbox {
     war_instances: nw_bus::Subscription<nw_bus::WarInstanceNews>,
     /// The runs that start and end at the dungeon entrances (every sim).
     entrance_runs: nw_bus::Subscription<nw_bus::EntranceRunNews>,
+    /// What the blocks that come to this sim hold.
+    blocks: nw_bus::Subscription<BlockHandover>,
+    /// How the neighbours' gather nodes near this sim stand.
+    nodes: nw_bus::Subscription<NodeNews>,
 }
 
 impl Inbox {
@@ -500,6 +534,7 @@ impl Inbox {
                 .subscribe(subject::all_gateway_heartbeats(world_id))
                 .await?,
             admin: bus.subscribe(subject::sim_admin(world_id, sim)).await?,
+            sims_admin: bus.subscribe(subject::sims_admin(world_id)).await?,
             releases: bus.subscribe(subject::sim_release(world_id, sim)).await?,
             social: bus.subscribe(subject::sim_social(world_id, sim)).await?,
             coins: bus.subscribe(subject::sim_coins(world_id, sim)).await?,
@@ -510,11 +545,16 @@ impl Inbox {
             queue: bus.subscribe(subject::sim_queue(world_id, sim)).await?,
             war_instances: bus.subscribe(subject::sims_war(world_id)).await?,
             entrance_runs: bus.subscribe(subject::sims_entrance_runs(world_id)).await?,
+            blocks: bus.subscribe(subject::sim_block(world_id, sim)).await?,
+            nodes: bus.subscribe(subject::sim_nodes(world_id, sim)).await?,
         };
         bus.flush().await?;
         Ok(inbox)
     }
 }
+
+/// The depleted gather nodes of a level as the world database gave them.
+type SavedNodes = Result<Vec<SavedGatherNode>, nw_db::DbError>;
 
 struct Loop {
     settings: LoopSettings,
@@ -527,6 +567,8 @@ struct Loop {
     last_tick_us: u64,
     /// Inputs to send on, per sim, in order.
     pending_forwards: BTreeMap<BusId, Vec<SimInput>>,
+    /// The inputs that wait for the loop.
+    waiting_inputs: TurnQueue<ConnectionRef, WaitingInput>,
     /// Connections with a direct input since they came here.
     direct: HashSet<ConnectionRef>,
     ghosts: Publisher<Ghosts>,
@@ -547,6 +589,9 @@ struct Loop {
     queue_calls: Publisher<QueueCall>,
     /// The runs this sim's players start at the dungeon entrances, to every sim.
     entrance_runs: Publisher<nw_bus::EntranceRunNews>,
+    /// What the blocks that leave this sim hold, to their new owners.
+    blocks: Publisher<BlockHandover>,
+    nodes: Publisher<NodeNews>,
     /// The social inputs of this tick, in order.
     pending_social: Vec<SocialInput>,
     db: PgPool,
@@ -566,8 +611,12 @@ struct Loop {
     node_saves: JoinSet<(DepletedNode, bool)>,
     /// The depleted gather nodes whose save failed: the next save round tries them again.
     node_retries: Vec<DepletedNode>,
+    /// The reads of the depleted gather nodes of blocks that came here.
+    node_reads: JoinSet<SavedNodes>,
     /// The database look-ups of client calls.
     lookups: JoinSet<LookupAnswer>,
+    /// GM chat lines that wait for the sim of the player they name.
+    asked_sims: JoinSet<(ConnectionRef, Option<AdminReply>)>,
     /// The trading post jobs that run (economy module).
     economy_jobs: JoinSet<Option<EconomyResult>>,
     /// The skin collection jobs that run (transmog module).
@@ -586,6 +635,8 @@ struct Loop {
     handoff_results: mpsc::Sender<HandoffResult>,
     started: Instant,
     started_at_ms: u64,
+    /// Whether this sim takes new players, by its late ticks.
+    gate: LoadGate,
     /// The maintenance countdown the director's table carries, from its start until a cancel or
     /// the sim's stop.
     maintenance: Option<Maintenance>,
@@ -595,7 +646,7 @@ struct Loop {
 }
 
 /// Serves admits, inputs, handoffs, ghosts, the cell table, ticks, saves and heartbeats on the
-/// ground of `ground` (the mobs on `mob_ground`) until `shutdown` finishes; then saves every player once more and waits at
+/// ground of `ground` until `shutdown` finishes; then saves every player once more and waits at
 /// most [`SHUTDOWN_SAVE_WAIT`] for the saves.
 ///
 /// # Errors
@@ -603,8 +654,7 @@ struct Loop {
 /// Returns [`ServeError`] when a subscription cannot start.
 pub async fn serve(
     settings: LoopSettings,
-    ground: Arc<dyn Ground + Send + Sync>,
-    mob_ground: Arc<dyn Ground + Send + Sync>,
+    ground: WorldGround,
     bus: Bus,
     databases: Databases,
     shutdown: impl Future<Output = ()>,
@@ -617,6 +667,7 @@ pub async fn serve(
     };
     let mob_ai = Arc::clone(&settings.mob_ai);
     let design = Arc::clone(&settings.design);
+    let gate = LoadGate::new(settings.load_gate);
     let (handoff_results, mut answers) = mpsc::channel(RESULT_QUEUE);
     // The world's clock anchor, kept over restarts and the same on every sim (world migration
     // 0035); this start when the database cannot give it.
@@ -634,7 +685,7 @@ pub async fn serve(
         world: SimWorld::new(
             settings.world,
             WorldIds::random(clock_ns / NS_PER_MS)?,
-            ground,
+            ground.ground,
             me,
             settings.combat.clone(),
             Arc::clone(&settings.content),
@@ -647,6 +698,7 @@ pub async fn serve(
         pending_outputs: BTreeMap::new(),
         last_tick_us: 0,
         pending_forwards: BTreeMap::new(),
+        waiting_inputs: TurnQueue::default(),
         direct: HashSet::new(),
         ghosts: Publisher::start(bus.clone(), SIM_QUEUE),
         ghost_round: 0,
@@ -660,6 +712,8 @@ pub async fn serve(
         social: Publisher::start(bus.clone(), SIM_QUEUE),
         queue_calls: Publisher::start(bus.clone(), SIM_QUEUE),
         entrance_runs: Publisher::start(bus.clone(), SIM_QUEUE),
+        blocks: Publisher::start(bus.clone(), SIM_QUEUE),
+        nodes: Publisher::start(bus.clone(), SIM_QUEUE),
         pending_social: Vec::new(),
         settings,
         bus,
@@ -672,7 +726,9 @@ pub async fn serve(
         saves: JoinSet::new(),
         node_saves: JoinSet::new(),
         node_retries: Vec::new(),
+        node_reads: JoinSet::new(),
         lookups: JoinSet::new(),
+        asked_sims: JoinSet::new(),
         economy_jobs: JoinSet::new(),
         skin_jobs: JoinSet::new(),
         store_grants: JoinSet::new(),
@@ -684,18 +740,27 @@ pub async fn serve(
         handoff_results,
         started: Instant::now(),
         started_at_ms,
+        gate,
         maintenance: None,
         releases: Vec::new(),
     };
     state.world.set_mob_ai(mob_ai);
-    state.world.set_mob_ground(mob_ground);
-    if let Err(error) = state.world.search_paths_off_tick() {
+    state
+        .world
+        .set_entity_states(ground.entity_states, ground.stated_ground);
+    state
+        .world
+        .set_mob_ground(ground.mob_ground, ground.mob_solids);
+    if let Err(error) = state
+        .world
+        .search_paths_off_tick(state.settings.path_threads)
+    {
         tracing::warn!(%error, "mob path searches stay in the tick");
     }
     state.world.set_design(&design);
-    state.load_depleted_nodes().await;
+    let nodes = state.read_nodes().await;
+    state.hold_nodes(nodes);
     let mut clock = TickClock::new(0);
-    let mut poll = tokio::time::interval(POLL);
     let mut save_timer = tokio::time::interval(state.settings.save_interval);
     let mut beats = BeatClock::new(Instant::now(), state.settings.heartbeat_interval);
     let mut snapshot_timer = state.settings.snapshot_interval.map(tokio::time::interval);
@@ -707,6 +772,17 @@ pub async fn serve(
     let mut tail = TailTrace::new(state.settings.tail_trace.as_deref());
     loop {
         tail.round();
+        // The gateways' heartbeats go first: among the branches below, under load, one got its
+        // turn by chance only. Live 2026-12-29 14:03:38 CST: with ticks of 50 ms the sim called
+        // its gateway silent and dropped its players, though the gateway ran on.
+        times.time(LoopPart::Rest, || {
+            for beat in std::iter::from_fn(|| inbox.beats.try_next()).take(BEAT_BURST) {
+                match beat {
+                    Ok(beat) => state.gateway_beat(&beat.message),
+                    Err(error) => tracing::warn!(%error, "bad heartbeat"),
+                }
+            }
+        });
         if beats.take(Instant::now()) {
             times.time(LoopPart::Rest, || state.heartbeat());
             times.sample_thread_cpu();
@@ -731,8 +807,20 @@ pub async fn serve(
                     Err(error) => tracing::warn!(%error, "bad input batch"),
                 }
             }
+            state.run_inputs();
         });
+        // While inputs wait, the tick does not take its chance among the branches below.
+        let inputs_wait = !state.waiting_inputs.is_empty();
+        if inputs_wait {
+            state.tick(&mut clock, &mut times, &mut tail);
+        }
+        // Woken at the time itself: a check each 5 ms made each tick, and each answer to a
+        // player, up to 5 ms late.
+        let tick_due = tokio::time::Instant::from_std(
+            state.started + Duration::from_micros(clock.next_due_us()),
+        );
         tokio::select! {
+            () = std::future::ready(()), if inputs_wait => {}
             () = &mut shutdown => break,
             Some(admit) = inbox.admits.next() => times.time(LoopPart::Admits, || match admit {
                 Ok(admit) => state.admit(admit),
@@ -742,6 +830,11 @@ pub async fn serve(
                 Ok(command) => state.admin(command),
                 Err(error) => tracing::warn!(%error, "bad admin command"),
             }),
+            Some(command) = inbox.sims_admin.next() => times.time(LoopPart::Rest, || match command {
+                Ok(command) => state.line_from_elsewhere(command),
+                Err(error) => tracing::warn!(%error, "bad admin command to every sim"),
+            }),
+            Some(reply) = state.asked_sims.join_next() => times.time(LoopPart::Jobs, || state.sims_answered(reply)),
             Some(release) = inbox.releases.next() => times.time(LoopPart::Admits, || match release {
                 Ok(release) => state.release(release),
                 Err(error) => tracing::warn!(%error, "bad release request"),
@@ -786,6 +879,10 @@ pub async fn serve(
             Some(answer) = answers.recv() => times.time(LoopPart::Handoffs, || state.handoff_done(answer)),
             Some(saved) = state.saves.join_next() => times.time(LoopPart::Saves, || state.saved(saved)),
             Some(saved) = state.node_saves.join_next() => times.time(LoopPart::Saves, || state.node_saved(saved)),
+            Some(nodes) = state.node_reads.join_next() => times.time(LoopPart::Saves, || match nodes {
+                Ok(nodes) => state.hold_nodes(nodes),
+                Err(error) => tracing::error!(%error, "gather node read task failed"),
+            }),
             Some(answer) = state.lookups.join_next() => times.time(LoopPart::Jobs, || state.looked_up(answer)),
             Some(done) = state.economy_jobs.join_next() => times.time(LoopPart::Jobs, || state.economy_done(done)),
             Some(done) = state.skin_jobs.join_next() => times.time(LoopPart::Jobs, || state.skins_done(done)),
@@ -839,7 +936,15 @@ pub async fn serve(
                 Ok(news) => state.world.entrance_news(news.message),
                 Err(error) => tracing::warn!(%error, "bad entrance run news"),
             }),
-            _ = poll.tick() => state.tick(&mut clock, &mut times, &mut tail),
+            Some(block) = inbox.blocks.next() => times.time(LoopPart::Handoffs, || match block {
+                Ok(block) => state.block_arrived(block.message),
+                Err(error) => tracing::warn!(%error, "bad block handover"),
+            }),
+            Some(news) = inbox.nodes.next() => times.time(LoopPart::Handoffs, || match news {
+                Ok(news) => state.node_news_arrived(&news.message),
+                Err(error) => tracing::warn!(%error, "bad node news"),
+            }),
+            () = tokio::time::sleep_until(tick_due) => state.tick(&mut clock, &mut times, &mut tail),
             _ = save_timer.tick() => times.time(LoopPart::Saves, || state.save_all()),
             () = tokio::time::sleep_until(tokio::time::Instant::from_std(beats.due())) => {}
             () = next_snapshot(snapshot_timer.as_mut()) => times.time(LoopPart::Rest, || state.snapshot()),
@@ -901,8 +1006,11 @@ impl Loop {
             Err(error) => {
                 metrics::counter!(METRIC_ADMITS, RESULT_LABEL => REFUSED).increment(1);
                 tracing::warn!(character = %message.character, %error, "admit refused");
-                AdmitReply::Refused {
-                    reason: error.to_string(),
+                match error {
+                    WorldError::Full => AdmitReply::Full,
+                    error => AdmitReply::Refused {
+                        reason: error.to_string(),
+                    },
                 }
             }
         };
@@ -937,6 +1045,9 @@ impl Loop {
         if self.world.connection_of(entity).as_ref() == Some(login) {
             return false;
         }
+        if self.world.lingering_number(character) == Some(entity) {
+            return false;
+        }
         tracing::info!(%character, "a login takes over the character's session");
         self.remove_player(entity, Removal::Kick);
         self.social_left(character);
@@ -952,7 +1063,10 @@ impl Loop {
             connection,
         } = &release.message;
         let ended = self.end_session_for_login(*character, connection);
-        if ended || self.saves_waiting(*character) {
+        if ended
+            || self.saves_waiting(*character)
+            || self.world.lingering_number(*character).is_some()
+        {
             self.releases.push(release);
             self.answer_releases();
         } else {
@@ -968,7 +1082,11 @@ impl Loop {
         self.releases = waiting;
         for release in done {
             tracing::info!(character = %release.message.character, "the old session is saved; the login goes on");
-            self.reply(release, ReleaseReply::Saved);
+            let reply = match self.world.lingering_number(release.message.character) {
+                Some(entity) => ReleaseReply::Lingering { entity },
+                None => ReleaseReply::Saved,
+            };
+            self.reply(release, reply);
         }
     }
 
@@ -992,6 +1110,54 @@ impl Loop {
         self.reply(command, reply);
     }
 
+    /// A GM chat line of another sim: runs here when the player it names is here, else another
+    /// sim answers it.
+    fn line_from_elsewhere(&mut self, command: Incoming<AdminCommand>) {
+        let AdminAction::ChatLine { player, line } = &command.message.action else {
+            return;
+        };
+        let now_ms = self.now_ms();
+        let reply = match self.world.line_from_elsewhere(player, line, now_ms) {
+            Some(Elsewhere::Reply(reply)) => reply,
+            Some(Elsewhere::Kick(entity)) => self.kick(entity),
+            None => return,
+        };
+        self.reply(command, reply);
+    }
+
+    /// Sends the GM chat line `line` of `connection` to every sim: the one that has the player
+    /// `name` answers ([`Loop::sims_answered`]).
+    fn ask_sims(&mut self, connection: &ConnectionRef, name: String, line: String) {
+        let command = AdminCommand {
+            request: Uuid::new_v4(),
+            actor: None,
+            action: AdminAction::ChatLine { player: name, line },
+        };
+        let (bus, connection) = (self.bus.clone(), connection.clone());
+        let to = subject::sims_admin(self.settings.world_id);
+        self.asked_sims.spawn(async move {
+            let reply = bus
+                .request::<AdminCommand, AdminReply>(to, &command, ASKED_SIMS_TIMEOUT)
+                .await
+                .inspect_err(|error| tracing::debug!(%error, "no sim has the named player"))
+                .ok();
+            (connection, reply)
+        });
+    }
+
+    fn sims_answered(
+        &mut self,
+        answer: Result<(ConnectionRef, Option<AdminReply>), tokio::task::JoinError>,
+    ) {
+        match answer {
+            Ok((connection, reply)) => {
+                let now_ms = self.now_ms();
+                self.world.answered_elsewhere(&connection, reply, now_ms);
+            }
+            Err(error) => tracing::error!(%error, "GM chat line task failed"),
+        }
+    }
+
     fn reply<T: Send + Sync + 'static, R: serde::Serialize + Send + Sync + 'static>(
         &self,
         request: Incoming<T>,
@@ -1005,9 +1171,117 @@ impl Loop {
         });
     }
 
-    /// The inputs of one batch, in order. A forwarded client message of a connection that has
-    /// had a direct input is older than that input, so it is dropped.
+    /// Works off the waiting inputs, the clients in turn, for [`INPUT_SHARE`]. The input messages
+    /// run in batches ([`SimWorld::client_inputs`]).
+    fn run_inputs(&mut self) {
+        let started = Instant::now();
+        while started.elapsed() < INPUT_SHARE && !self.waiting_inputs.is_empty() {
+            let batch = self.next_batch(started);
+            for (client, _, received_unix_ms) in &batch {
+                self.world.input_arrived(client, *received_unix_ms);
+            }
+            let inputs: Vec<_> = batch
+                .iter()
+                .map(|(client, input, _)| (client, input))
+                .collect();
+            let now_ms = self.now_ms();
+            run_client_inputs(&mut self.world, &inputs, now_ms);
+        }
+    }
+
+    /// The input messages of the next clients in turn, at most one of each, with when each came
+    /// (ms since the Unix epoch). Every other message whose turn comes runs at once, up to
+    /// [`INPUT_SHARE`] after `started`.
+    fn next_batch(&mut self, started: Instant) -> Vec<(ConnectionRef, ClientInputMsg, u64)> {
+        let most = self.world.inputs_at_once();
+        let mut batch: Vec<(ConnectionRef, ClientInputMsg, u64)> = Vec::new();
+        while batch.len() < most && started.elapsed() < INPUT_SHARE {
+            // A client with an input in the batch takes its next turn after it.
+            let twice = self
+                .waiting_inputs
+                .next_client()
+                .is_some_and(|client| batch.iter().any(|(known, _, _)| known == client));
+            if twice {
+                break;
+            }
+            let Some((connection, waiting)) = self.waiting_inputs.next_turn() else {
+                break;
+            };
+            let (input, whole) = match waiting {
+                WaitingInput::Records(records, received_unix_ms) => {
+                    batch.push((connection, records, received_unix_ms));
+                    continue;
+                }
+                WaitingInput::Cut(input) => (input, false),
+                WaitingInput::Whole(input) => (input, true),
+            };
+            let Some((message, bytes, received_unix_ms)) = self.input_message(&connection, &input)
+            else {
+                self.input(input);
+                continue;
+            };
+            let older = if whole {
+                self.world.older_inputs(&connection, &message)
+            } else {
+                Vec::new()
+            };
+            if older.is_empty() {
+                self.world.note_received(&connection, bytes);
+                self.world.input_here(&connection);
+                world_scope::counts(|counts| {
+                    counts
+                        .wire
+                        .count(Way::Handled, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX);
+                });
+                batch.push((connection, message, received_unix_ms));
+            } else {
+                let parts = older
+                    .into_iter()
+                    .map(|records| WaitingInput::Records(records, received_unix_ms))
+                    .chain([WaitingInput::Cut(input)])
+                    .collect();
+                self.waiting_inputs.put_first(&connection, parts);
+            }
+        }
+        batch
+    }
+
+    /// The input message (1589) that `input` holds, with the length of its envelope and when it
+    /// came (ms since the Unix epoch); `None` for everything else, for bytes that do not read and
+    /// for a handed-off client, whose input goes on to its new sim whole.
+    fn input_message(
+        &mut self,
+        connection: &ConnectionRef,
+        input: &SimInput,
+    ) -> Option<(ClientInputMsg, usize, u64)> {
+        let SimInput::ClientMessage {
+            envelope,
+            received_unix_ms,
+            ..
+        } = input
+        else {
+            return None;
+        };
+        if self.forwards.target(connection, self.now_ms()).is_some() {
+            return None;
+        }
+        let message = Envelope::decode(envelope)
+            .ok()
+            .filter(|envelope| envelope.type_index() == Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX))
+            .and_then(|envelope| ClientInputMsg::decode(&envelope.body).ok())?;
+        Some((message, envelope.len(), *received_unix_ms))
+    }
+
+    /// Queues the inputs of one batch, in order. A forwarded client message of a connection that
+    /// has had a direct input is older than that input, so it is dropped.
     fn inputs(&mut self, batch: InputBatch) {
+        // A gateway whose clients' work arrives lives, whatever became of its heartbeats.
+        if !batch.forwarded
+            && let Some(input) = batch.inputs.first()
+        {
+            self.gateways
+                .heard(&input.connection().gateway, Instant::now());
+        }
         for input in batch.inputs {
             if let SimInput::ClientMessage { connection, .. } = &input {
                 if !batch.forwarded {
@@ -1017,7 +1291,9 @@ impl Loop {
                     continue;
                 }
             }
-            self.input(input);
+            let connection = input.connection().clone();
+            self.waiting_inputs
+                .push(&connection, WaitingInput::Whole(input));
         }
     }
 
@@ -1038,11 +1314,7 @@ impl Loop {
 
     /// A client message or a departure. Those of a handed-off connection go on to its new sim.
     fn input(&mut self, input: SimInput) {
-        let connection = match &input {
-            SimInput::ClientMessage { connection, .. } | SimInput::Left { connection } => {
-                connection.clone()
-            }
-        };
+        let connection = input.connection().clone();
         if let Some(forward) = self.forwards.target(&connection, self.now_ms()).cloned() {
             if matches!(input, SimInput::Left { .. }) {
                 self.forwards.remove(&connection);
@@ -1060,11 +1332,14 @@ impl Loop {
             SimInput::ClientMessage {
                 connection,
                 envelope,
+                received_unix_ms,
             } => {
                 self.world.note_received(&connection, envelope.len());
                 self.world.input_here(&connection);
+                self.world.input_arrived(&connection, received_unix_ms);
                 self.client_message(&connection, &envelope);
             }
+            SimInput::RoundTrip { connection, ms } => self.world.round_trip(&connection, ms),
             SimInput::Left { connection } => {
                 let started = Instant::now();
                 if let Some(departure) = self.world.leave(&connection) {
@@ -1090,13 +1365,6 @@ impl Loop {
         };
         for call in dispatched.calls {
             match call {
-                LoopCall::InputAttacks(results) => {
-                    let attacks_started = Instant::now();
-                    for result in results {
-                        self.attack_result(result);
-                    }
-                    input_part(InputPart::Attack, attacks_started);
-                }
                 LoopCall::Attacks(results) => {
                     for result in results {
                         self.attack_result(result);
@@ -1106,6 +1374,7 @@ impl Loop {
                     let reply = self.kick(entity);
                     self.world.answer_gm_chat(connection, answer_lines(reply));
                 }
+                LoopCall::AskSims { name, line } => self.ask_sims(connection, name, line),
                 LoopCall::Title(request) => self.title_call(connection, request),
                 LoopCall::PlayerData(request) => self.player_data_call(connection, request),
                 LoopCall::Guilds(request) => self.guilds_call(connection, &request),
@@ -1118,7 +1387,9 @@ impl Loop {
     }
 
     /// Answers a title call (4143 → 4147, 4144): the titles the player earned now are stored
-    /// on its account, and the account's titles go back with their new marks.
+    /// on its account, and the account's titles go back with their new marks. No title is
+    /// announced here (Observed: retail answers with a 4147 alone); see
+    /// [`Self::announce_titles`].
     fn title_call(&mut self, connection: &ConnectionRef, request: TitleRequest) {
         let call = request.type_index();
         let db = self.db.clone();
@@ -1130,23 +1401,11 @@ impl Loop {
                 self.look_up(connection, call, async move {
                     let account =
                         earn_account_titles(&db, earned.character, &earned.account).await?;
-                    // The titles this call earned go first as an unlock (3585). Not every title
-                    // still marked new: the client asks at each spawn, and showed them all as just
-                    // won each time (player report 2026-12-28: a claimed reward came back).
-                    let unlocked: Vec<u32> = account
-                        .iter()
-                        .filter(|title| title.just_earned)
-                        .map(|title| title.title)
-                        .collect();
-                    let mut answers = Vec::new();
-                    if !unlocked.is_empty() {
-                        answers.push(ServerMessage::TitlesUnlock(TitlesUnlockMsg {
-                            header,
-                            titles: unlocked,
-                        }));
-                    }
-                    answers.push(titles_answer(header, &account, &earned.character_titles));
-                    Ok(answers)
+                    Ok(vec![titles_answer(
+                        header,
+                        &account.all,
+                        &earned.character_titles,
+                    )])
                 });
             }
             TitleRequest::ClearNew { .. } => {
@@ -1158,6 +1417,20 @@ impl Loop {
                     Ok(Vec::new())
                 });
             }
+        }
+    }
+
+    /// Stores the titles that players earned in play and announces (3585) to each player those
+    /// that its account did not have.
+    fn announce_titles(&mut self) {
+        for news in self.world.take_title_news() {
+            let db = self.db.clone();
+            let connection = news.connection.clone();
+            self.look_up(&connection, TITLES_UNLOCK_TYPE_INDEX, async move {
+                let stored =
+                    earn_account_titles(&db, news.earned.character, &news.earned.account).await?;
+                Ok(news.announcement(stored.added).into_iter().collect())
+            });
         }
     }
 
@@ -1245,7 +1518,7 @@ impl Loop {
             }
             let db = self.db.clone();
             self.economy_jobs
-                .spawn(async move { run_job(&db, job).await });
+                .spawn(world_scope::follow(async move { run_job(&db, job).await }));
         }
     }
 
@@ -1264,7 +1537,7 @@ impl Loop {
         for job in self.world.take_skin_jobs(now_ms) {
             let db = self.db.clone();
             self.skin_jobs.spawn(async move {
-                let collected = 
+                let collected =
                     collect_account_skins(&db, job.character, &job.collect, &job.dyed).await;
                 (job, collected)
             });
@@ -1274,8 +1547,9 @@ impl Loop {
     /// Runs the territory owner jobs of the world, each in its own task (land claims module).
     fn run_territory_jobs(&mut self, now_ms: u64) {
         for job in self.world.take_territory_jobs(now_ms) {
-            let db = self.db.clone();
-            self.territory_jobs.spawn(async move { job.run(&db).await });
+            let (db, layer) = (self.db.clone(), self.settings.world.layer);
+            self.territory_jobs
+                .spawn(async move { job.run(&db, layer).await });
         }
     }
 
@@ -1295,7 +1569,9 @@ impl Loop {
         if let Some(job) = self.world.take_map_job(now_ms) {
             let db = self.db.clone();
             let sim = self.settings.sim_id.to_string();
-            self.map_jobs.spawn(async move { job.run(&db, &sim).await });
+            let layer = self.settings.world.layer;
+            self.map_jobs
+                .spawn(async move { job.run(&db, layer, &sim).await });
         }
     }
 
@@ -1488,13 +1764,17 @@ impl Loop {
                 hit.attacker,
                 hit.amount,
                 crate::world::Blow {
+                    row: hit.row.map(|(table, row)| RowKey { table, row }),
                     stamina: block_stamina,
+                    stamina_raise: hit.block_raise(),
                     ranged: hit.ranged,
                     blockable: !hit.unblockable,
+                    spares_downed: hit.spares_downed,
                     power_level: hit.power_level,
                     hit_stun: hit.hit_stun,
                     stagger: hit.stagger(),
                     breakout: hit.breakout(),
+                    forced: hit.forced,
                     // A mob's hit from another sim: a mob's hit never rolls a crit.
                     critical: false,
                 },
@@ -1578,9 +1858,47 @@ impl Loop {
                     self.save(&departure);
                 }
                 self.count_players();
+                self.blocks_moved();
             }
             Err(error) => tracing::warn!(%error, version = table.version, "cell table ignored"),
         }
+    }
+
+    /// Sends what the blocks that left with the new table hold to their new owners, and takes
+    /// over what came before that table.
+    fn blocks_moved(&mut self) {
+        for (sim, handover) in self.world.take_block_handovers() {
+            let subject = subject::sim_block(self.settings.world_id, &sim);
+            if !self.blocks.send(subject, handover) {
+                metrics::counter!(METRIC_DROPPED_OUTPUTS).increment(1);
+            }
+        }
+        for handover in self.world.take_early_blocks() {
+            self.block_arrived(handover);
+        }
+        if self.world.take_gained_blocks() {
+            self.node_reads.spawn(self.read_nodes());
+        }
+    }
+
+    /// Tells the neighbours what this sim's players did to the gather nodes near them.
+    fn send_node_news(&mut self) {
+        for (sim, news) in self.world.take_node_news() {
+            let subject = subject::sim_nodes(self.settings.world_id, &sim);
+            if !self.nodes.send(subject, news) {
+                metrics::counter!(METRIC_DROPPED_OUTPUTS).increment(1);
+            }
+        }
+    }
+
+    fn node_news_arrived(&mut self, news: &NodeNews) {
+        let now_ms = self.now_ms();
+        self.world.node_news_arrived(news, now_ms, unix_ms());
+    }
+
+    /// What a block that came here holds, from its old owner.
+    fn block_arrived(&mut self, handover: BlockHandover) {
+        self.world.block_arrived(handover, self.now_ms(), unix_ms());
     }
 
     fn gateway_beat(&mut self, beat: &Heartbeat) {
@@ -1605,7 +1923,11 @@ impl Loop {
         if let Some(message) = removal.message() {
             self.send_messages(&connection, &[message]);
         }
-        if let Some(departure) = self.world.leave(&connection) {
+        let departure = match removal {
+            Removal::Kick | Removal::Afk => self.world.leave(&connection),
+            Removal::Maintenance => self.world.leave_at_a_stop(&connection),
+        };
+        if let Some(departure) = departure {
             self.save(&departure);
         }
         self.publish(
@@ -1759,12 +2081,30 @@ impl Loop {
                 "ticks ran late"
             );
         }
+        self.note_load(now_ms, due.count, missed);
         let mark = tail.tick_start(now_ms, due.late_us, missed, since_tick);
         let tick_started = Instant::now();
         let facts = times.time(LoopPart::Tick, || self.run_tick(now_ms, missed));
         self.last_tick_us = u64::try_from(tick_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         if let (Some(mark), Some(facts)) = (mark, facts) {
             tail.tick_end(mark, facts);
+        }
+    }
+
+    /// Counts `due` ticks at `now_ms`, `missed` of them late, for the load limit
+    /// ([`crate::load_gate`]). The director hears of a change with the next heartbeat.
+    fn note_load(&mut self, now_ms: u64, due: u64, missed: u64) {
+        if !self.gate.note(now_ms, (due, missed), self.world.players()) {
+            return;
+        }
+        let late_permille = self.gate.late_permille();
+        if self.gate.is_open() {
+            tracing::info!(
+                late_permille,
+                "the ticks run on time: new players come in again"
+            );
+        } else {
+            tracing::warn!(late_permille, "the ticks run late: no new players for now");
         }
     }
 
@@ -1850,6 +2190,7 @@ impl Loop {
         self.run_economy_jobs();
         self.run_skin_jobs();
         self.give_earned_titles();
+        self.announce_titles();
         self.run_territory_jobs(now_ms);
         self.run_clock_jobs(now_ms);
         self.run_map_jobs(now_ms);
@@ -1869,10 +2210,17 @@ impl Loop {
         for message in output.messages {
             self.send(message);
         }
+        // Before the hand-offs: a player that walks over finds the nodes as it left them.
+        self.send_node_news();
         for start in output.handoffs {
-            self.offer(start);
+            if start.target.id == self.settings.sim_id {
+                self.take_back(&start.offer);
+            } else {
+                self.offer(start);
+            }
         }
         self.send_quest_credits();
+        self.save_layer_changes();
         self.maintenance_step(now_ms);
         self.flush();
         // One round for every receiver: its parts each fit one bus message (OPEN D3).
@@ -1908,7 +2256,7 @@ impl Loop {
             return;
         }
         let global = self.global_db.clone();
-        tokio::spawn(async move {
+        tokio::spawn(world_scope::follow(async move {
             match submit_stats(&global, &updates).await {
                 Ok(()) => metrics::counter!(METRIC_STAT_UPDATES)
                     .increment(u64::try_from(updates.len()).unwrap_or(u64::MAX)),
@@ -1917,7 +2265,7 @@ impl Loop {
                     tracing::error!(%error, values = updates.len(), "leaderboard stats lost");
                 }
             }
-        });
+        }));
     }
 
     /// Writes the world audit rows since the last call (GM commands, flags) and the players'
@@ -1984,6 +2332,48 @@ impl Loop {
         });
     }
 
+    /// Saves the layer of each player that came here from another one: its next login goes there.
+    /// A save that fails is logged only: the login then goes to the layer before.
+    fn save_layer_changes(&mut self) {
+        for (character, layer) in self.world.take_layer_changes() {
+            let db = self.db.clone();
+            let saved = SavedLayer {
+                layer: layer.home.number(),
+                moved_ms: layer.moved_at_ms,
+            };
+            tokio::spawn(async move {
+                if let Err(error) = save_character_layer(&db, character, saved).await {
+                    tracing::error!(%character, %error, "layer not saved");
+                }
+            });
+        }
+    }
+
+    /// A player comes in again at its place here: the layer it moved to did not take it. One that
+    /// cannot is saved, and its connection ends.
+    fn take_back(&mut self, offer: &HandoffOffer) {
+        match self.world.take_back(offer, self.now_ms(), server_time()) {
+            Ok(level_change) => {
+                tracing::info!(character = %offer.character, "back on its layer");
+                if let Some(level_change) = level_change {
+                    self.send(level_change);
+                }
+            }
+            Err(refused) => {
+                tracing::error!(character = %offer.character, error = %refused, "not back on its layer");
+                if let Some(departure) = &refused.departure {
+                    self.save(departure);
+                }
+                self.social_left(offer.character);
+                self.publish(
+                    &offer.connection.gateway,
+                    Removal::Kick.connection_end(offer.connection.connection),
+                );
+                self.count_players();
+            }
+        }
+    }
+
     /// Ends a handoff: the gateway gets the new route, or the player stays. A target that may
     /// hold the player although this sim keeps it, or although it left, gets a cancel.
     fn handoff_done(&mut self, result: HandoffResult) {
@@ -2045,6 +2435,7 @@ impl Loop {
         let subject = subject::sim_snapshot(self.settings.world_id, &self.settings.sim_id);
         let parts = snapshot_parts(
             self.settings.sim_id.clone(),
+            self.settings.world.layer,
             unix_ms(),
             players,
             mobs,
@@ -2060,15 +2451,25 @@ impl Loop {
 
     fn heartbeat(&mut self) {
         let now_ms = self.now_ms();
+        let players = u32::try_from(self.world.players()).unwrap_or(u32::MAX);
+        let max_players = self.settings.world.max_players;
         let beat = SimHeartbeat {
             id: self.settings.sim_id.clone(),
             started_at_ms: self.started_at_ms,
-            players: u32::try_from(self.world.players()).unwrap_or(u32::MAX),
-            max_players: self.settings.world.max_players,
+            players,
+            max_players,
             level: self.settings.level.clone(),
             instance: self.world.instance_beat(now_ms),
             mob_id_block: self.settings.combat.mob_id_block,
+            snapshot_interval_ms: self.settings.snapshot_interval.map_or(0, |interval| {
+                u64::try_from(interval.as_millis()).unwrap_or(u64::MAX)
+            }),
+            layer: self.settings.world.layer,
+            blocks: self.world.block_loads(),
+            takes_players: self.gate.is_open() && players < max_players,
+            late_permille: self.gate.late_permille(),
         };
+        world_scope::counts(|counts| counts.wire.publish(self.started_at_ms));
         let subject = subject::sim_heartbeat(self.settings.world_id, &self.settings.sim_id);
         if !self.beats.send(subject, beat) {
             tracing::warn!("heartbeat dropped; NATS is behind");
@@ -2082,7 +2483,12 @@ impl Loop {
             self.gateways.sim_was_held(held);
         }
         for gateway in self.gateways.silent(now) {
-            tracing::warn!(%gateway, "gateway silent; its players leave");
+            tracing::warn!(
+                %gateway,
+                waiting_inputs = !self.waiting_inputs.is_empty(),
+                late_permille = self.gate.late_permille(),
+                "gateway silent, no heartbeat and no input; its players leave"
+            );
             self.drop_gateway(&gateway);
         }
         self.forwards.expire(self.now_ms());
@@ -2096,6 +2502,14 @@ impl Loop {
     }
 
     fn send(&mut self, outgoing: Outgoing) {
+        if self.world.is_left(&outgoing.connection) {
+            return;
+        }
+        for envelope in &outgoing.envelopes {
+            if let Some(index) = Envelope::type_index_of(envelope) {
+                world_scope::counts(|counts| counts.wire.count(Way::Sent, index));
+            }
+        }
         self.world
             .note_sent(&outgoing.connection, &outgoing.envelopes);
         self.publish(
@@ -2241,11 +2655,28 @@ impl Loop {
         }
     }
 
-    /// Holds again the depleted gather nodes the world database kept for this level. A load
-    /// that fails is logged and the sim starts with every node grown.
-    async fn load_depleted_nodes(&mut self) {
-        let now_unix_ms = unix_ms();
-        match level_gather_nodes(&self.db, &self.settings.level, now_unix_ms).await {
+    /// The layer whose gather nodes this sim keeps in the world database.
+    fn node_layer(&self) -> u16 {
+        self.settings
+            .world
+            .layer
+            .map_or(SHARED_LAYER, LayerId::number)
+    }
+
+    /// Reads the depleted gather nodes the world database keeps for this level and layer.
+    fn read_nodes(&self) -> impl Future<Output = SavedNodes> + use<> {
+        let (db, level) = (self.db.clone(), self.settings.level.clone());
+        let layer = self.node_layer();
+        async move {
+            let now_unix_ms = unix_ms();
+            level_gather_nodes(&db, (&level, layer), now_unix_ms).await
+        }
+    }
+
+    /// Holds the depleted gather nodes `saved`. After a read that failed, which is logged, every
+    /// node that this sim does not know is grown.
+    fn hold_nodes(&mut self, saved: SavedNodes) {
+        match saved {
             Ok(saved) => {
                 let nodes: Vec<DepletedNode> = saved
                     .iter()
@@ -2264,7 +2695,7 @@ impl Loop {
                     .collect();
                 tracing::info!(nodes = nodes.len(), "depleted gather nodes loaded");
                 self.world
-                    .restore_depleted_nodes(&nodes, self.now_ms(), now_unix_ms);
+                    .restore_depleted_nodes(&nodes, self.now_ms(), unix_ms());
             }
             Err(error) => tracing::error!(%error, "depleted gather nodes not loaded"),
         }
@@ -2274,6 +2705,7 @@ impl Loop {
     fn spawn_node_save(&mut self, node: DepletedNode) {
         let db = self.db.clone();
         let level = self.settings.level.clone();
+        let layer = self.node_layer();
         self.node_saves.spawn(async move {
             let saved = SavedGatherNode {
                 gde_ref: node.gde_ref,
@@ -2281,7 +2713,7 @@ impl Loop {
                 position: [node.position.x, node.position.y, node.position.z],
                 respawn_at_unix_ms: node.respawn_at_unix_ms,
             };
-            let ok = match save_gather_node(&db, &level, &saved).await {
+            let ok = match save_gather_node(&db, (&level, layer), &saved).await {
                 Ok(()) => true,
                 Err(error) => {
                     tracing::error!(%error, "gather node save failed");
@@ -2310,7 +2742,7 @@ impl Loop {
             x: f64::from(departure.position.x),
             y: f64::from(departure.position.y),
             z: f64::from(departure.position.z),
-            yaw: NO_YAW,
+            yaw: departure.facing,
             // The Unix time of the last good move, so a stale copy loses (M5 spec section 7.5).
             saved_at_ms: self.started_at_ms.saturating_add(departure.moved_at_ms),
         };
@@ -2395,11 +2827,20 @@ impl Loop {
     /// even when none changed.
     fn spawn_look_save(&mut self, character: Uuid, items: &[CarriedItem], female: bool) {
         let db = self.db.clone();
-        let look = self.settings.content.skins.published_look(
+        let look = self.settings.content.skins.published_look_and_dyes(
             items
                 .iter()
                 .filter(|item| matches!(item.place, ItemPlace::Worn(_)))
-                .map(|item| (item.item_id.as_str(), item.state.look.appearance)),
+                .map(|item| {
+                    let look = &item.state.look;
+                    // A skin shows its own dye, a bare item the item's.
+                    let dye = if look.appearance == 0 {
+                        look.dye
+                    } else {
+                        look.skin_dye
+                    };
+                    (item.item_id.as_str(), look.appearance, dye)
+                }),
             female,
         );
         self.spawn_store(SaveKind::Look, character, async move {
@@ -2490,6 +2931,18 @@ impl Loop {
     /// the maintenance rejection as a closed world and ends its reconnect loop (Observed live
     /// 2026-12-11: the popup's OK closed the client), while a lost connection keeps the loop.
     async fn finish(&mut self) {
+        // A store request takes its price when its answer is in, so each is answered before the
+        // last saves.
+        self.run_store_grants();
+        let answered = tokio::time::timeout(SHUTDOWN_SAVE_WAIT, async {
+            while let Some(done) = self.store_grants.join_next().await {
+                self.store_granted(done);
+            }
+        })
+        .await;
+        if answered.is_err() {
+            tracing::error!("store requests not answered at shutdown");
+        }
         let departures = self.world.departures();
         self.flush();
         self.save_round(&departures);
@@ -2518,12 +2971,17 @@ impl Loop {
 
 /// Work of a client message that needs the server loop ([`client_message`]).
 pub enum LoopCall {
-    /// The attacks of an input message (timed as [`InputPart::Attack`]).
-    InputAttacks(Vec<Result<AttackOutcome, AttackRefusal>>),
-    /// Other attacks (a spread shot, a turret).
+    /// Attacks (a spread shot, a turret).
     Attacks(Vec<Result<AttackOutcome, AttackRefusal>>),
     /// A game master's kick of the player of an entity, answered in the GM chat.
     Kick(u64),
+    /// A game master's chat line for a player of another sim.
+    AskSims {
+        /// The player's name.
+        name: String,
+        /// The line.
+        line: String,
+    },
     /// A title request (database).
     Title(TitleRequest),
     /// A player data request (database for players of other sims).
@@ -2558,6 +3016,8 @@ pub fn client_message(
         metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
         return None;
     };
+    let unread_before = unread_here();
+    let mut ignored = false;
     let mut calls = Vec::new();
     if says_in_game(envelope.type_index()) {
         world.heard_from(connection);
@@ -2565,7 +3025,7 @@ pub fn client_message(
     let is_input = envelope.type_index() == Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX);
     match envelope.type_index() {
         Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX) => {
-            calls.extend(client_input(world, connection, &envelope.body, &now_ms));
+            client_input(world, connection, &envelope.body, &now_ms);
         }
         Some(REQUEST_RESPAWN_TYPE_INDEX) => {
             respawn_request(world, connection, &envelope.body, &now_ms)
@@ -2580,7 +3040,7 @@ pub fn client_message(
             match request {
                 Ok(request) => world.lookup(connection, &request),
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(type_index = index, %error, "lookup does not read");
                 }
             }
@@ -2588,7 +3048,7 @@ pub fn client_message(
         Some(index) if let Some(call) = GmClientMsg::decode(index, &envelope.body) => match call {
             Ok(call) => world.gm_call(connection, call, now_ms()),
             Err(error) => {
-                metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                unread_message();
                 tracing::warn!(
                     type_index = index,
                     %error,
@@ -2603,7 +3063,7 @@ pub fn client_message(
             match request {
                 Ok(request) => world.meta_achievement_call(connection, &request),
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(
                         type_index = index,
                         %error,
@@ -2617,7 +3077,7 @@ pub fn client_message(
             match request {
                 Ok(request) => world.set_pronoun(connection, &request),
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(type_index = index, %error, "pronoun choice does not read");
                 }
             }
@@ -2626,7 +3086,7 @@ pub fn client_message(
             match request {
                 Ok(request) => world.set_title(connection, &request),
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(type_index = index, %error, "title choice does not read");
                 }
             }
@@ -2639,7 +3099,7 @@ pub fn client_message(
                     world.set_chatting_state(connection, &request, now_ms());
                 }
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(type_index = index, %error, "chatting state does not read");
                 }
             }
@@ -2648,7 +3108,7 @@ pub fn client_message(
         {
             Ok(call) => world.mount_call(connection, call, now_ms()),
             Err(error) => {
-                metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                unread_message();
                 tracing::warn!(
                     type_index = index,
                     %error,
@@ -2661,7 +3121,7 @@ pub fn client_message(
             match call {
                 Ok(call) => world.points_call(connection, call),
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(
                         type_index = index,
                         %error,
@@ -2759,9 +3219,14 @@ pub fn client_message(
             match world.gm_chat(connection, index, &envelope.body, now_ms()) {
                 Some(GmChat::Answered) => {}
                 Some(GmChat::Kick(entity)) => calls.push(LoopCall::Kick(entity)),
+                Some(GmChat::Elsewhere { name, line }) => {
+                    calls.push(LoopCall::AskSims { name, line });
+                }
                 // A leave in a war's instance leaves the war (`world::war_fight`).
                 None if index == nw_messages::social::groups::LEAVE_GROUP_TYPE_INDEX
                     && world.leave_war(connection) => {}
+                None if index == START_ABANDON_VOTE_TYPE_INDEX
+                    && !world.may_abandon_run(connection) => {}
                 None => {
                     if let Some(Ok((
                         _,
@@ -2853,7 +3318,7 @@ pub fn client_message(
                         tracing::warn!(%error, "facet answer not sent");
                     }
                 }
-                Err(_) => metrics::counter!(METRIC_BAD_MESSAGES).increment(1),
+                Err(_) => unread_message(),
             }
         }
         _ => {
@@ -2863,28 +3328,48 @@ pub fn client_message(
                 "ignored client message"
             );
             metrics::counter!(METRIC_IGNORED_MESSAGES).increment(1);
+            ignored = true;
         }
+    }
+    if let Some(index) = envelope.type_index() {
+        let way = if ignored {
+            Way::Ignored
+        } else if unread_here() == unread_before {
+            Way::Handled
+        } else {
+            Way::Unread
+        };
+        world_scope::counts(|counts| counts.wire.count(way, index));
     }
     Some(Dispatched { is_input, calls })
 }
 
-/// Reads the player's input message ([`SimWorld::client_input`]) and counts its move; its
-/// attacks go to the loop.
+/// Reads the player's input message ([`SimWorld::client_input`]) and counts its move.
 fn client_input(
     world: &mut SimWorld,
     connection: &ConnectionRef,
     body: &[u8],
     now_ms: &impl Fn() -> u64,
-) -> Option<LoopCall> {
+) {
     let Ok(input) = ClientInputMsg::decode(body) else {
-        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-        return None;
+        unread_message();
+        return;
     };
-    let outcome = world.client_input(connection, &input, now_ms());
-    if let Some((result, next)) = outcome.moved {
-        count_move(connection, result, next);
+    run_client_inputs(world, &[(connection, &input)], now_ms());
+}
+
+/// Runs `inputs` on their players ([`SimWorld::client_inputs`]) and counts their moves.
+fn run_client_inputs(
+    world: &mut SimWorld,
+    inputs: &[(&ConnectionRef, &ClientInputMsg)],
+    now_ms: u64,
+) {
+    let outcomes = world.client_inputs(inputs, now_ms);
+    for ((connection, _), outcome) in inputs.iter().zip(outcomes) {
+        if let Some((result, next)) = outcome.moved {
+            count_move(connection, result, next);
+        }
     }
-    Some(LoopCall::InputAttacks(outcome.attacks))
 }
 
 /// The player fires a spread shot (ranged note); its attacks go to the loop.
@@ -2895,7 +3380,7 @@ fn spreadshot(
     now_ms: &impl Fn() -> u64,
 ) -> Option<LoopCall> {
     let Ok(request) = SpreadshotRequestMsg::decode(body) else {
-        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+        unread_message();
         return None;
     };
     let now_ms = now_ms();
@@ -2912,7 +3397,7 @@ fn respawn_request(
     now_ms: &impl Fn() -> u64,
 ) {
     let Ok(request) = RequestRespawnMsg::decode(body) else {
-        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+        unread_message();
         return;
     };
     let point = request.respawn_point();
@@ -2981,6 +3466,7 @@ fn saved_quests(quests: &PlayerQuests) -> SavedQuests {
             .collect(),
         done: quests.done.clone(),
         cooldowns: quests.cooldowns.clone(),
+        pushed: quests.pushed.clone(),
     }
 }
 
@@ -3136,6 +3622,9 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
                 unavailable_missions: goal.unavailable_missions.clone(),
             })
             .collect(),
+        // Plain data: it always becomes JSON.
+        pvp_track: serde_json::to_value(&progression.pvp_track).unwrap_or_default(),
+        keep_pvp_track: progression.pvp_track.unread,
     }
 }
 
@@ -3264,6 +3753,7 @@ fn saved_travel(travel: &nw_bus::PlayerTravel) -> SavedTravel {
             blueprint: camp.blueprint,
         }),
         visited_towns: travel.visited_towns.clone(),
+        inside_home: travel.inside_home,
     }
 }
 
@@ -3369,13 +3859,29 @@ fn count_mob_death(outcome: &AttackOutcome) {
     }
 }
 
-/// `bytes` as lowercase hex, for the debug log.
+thread_local! {
+    /// Client messages whose body did not read, on this thread: [`client_message`] compares it
+    /// before and after a message to tell an unread message from a handled one.
+    static UNREAD_HERE: Cell<u64> = const { Cell::new(0) };
+}
+
+fn unread_here() -> u64 {
+    UNREAD_HERE.get()
+}
+
+/// Counts a client message whose body did not read.
+fn unread_message() {
+    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+    UNREAD_HERE.set(UNREAD_HERE.get() + 1);
+}
+
 /// Counts and logs a client call of type `index` whose body does not read.
 fn bad_call(index: u64, error: &nw_messages::MessageError, body: &[u8]) {
-    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+    unread_message();
     tracing::warn!(type_index = index, %error, body = %hex_of(body), "client call does not read");
 }
 
+/// `bytes` as lowercase hex, for the debug log.
 fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -3639,7 +4145,6 @@ mod tests {
 
     use nw_bus::test_support::test_bus;
     use nw_bus::{HandoffOffer, Subscription};
-    use nw_content::respawn_points::nearest_respawn_point;
     use nw_db::test_db::with_test_schema;
     use nw_db::{
         GLOBAL_MIGRATOR, NewCharacter, WORLD_MIGRATOR, character_items, character_position,
@@ -3649,17 +4154,18 @@ mod tests {
     /// A finished objective a test player carries.
     const DONE_QUEST: &str = "01_SoleSurvivor2";
     use nw_messages::{
-        ALC_TYPE_INDEX, DAMAGE_DEALT_TYPE_INDEX, DEATH_RECAP_TYPE_INDEX, EntitySlots,
-        GDE_METADATA_TYPE_INDEX, InputPosition, LOCAL_PLAYER_INTEREST, LOGIN_MESSAGE_TYPES,
-        ServerMessage, SlotRead,
+        ALC_TYPE_INDEX, ClientControls, ClientKey, DAMAGE_DEALT_TYPE_INDEX, DEATH_RECAP_TYPE_INDEX,
+        EntitySlots, GDE_METADATA_TYPE_INDEX, InputPosition, InputRecord, LOCAL_PLAYER_INTEREST,
+        LOGIN_MESSAGE_TYPES, ServerMessage, SlotRead,
     };
     use nw_reflect::TypeId;
     use nw_sim_core::test_support::NoGround;
-    use nw_sim_core::{CellBounds, CellGrid, CellOwners};
+    use nw_sim_core::{CellBounds, CellGrid};
     use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::travel_rules::tests::respawn_rules;
     use nw_formats::objectstream::lowercase_crc32;
 
     use crate::combat::test_support::{TEST_LEVEL, TEST_MOB, TEST_PLAYER_HEALTH};
@@ -3667,6 +4173,7 @@ mod tests {
     use crate::config::tests::committed;
     use crate::mobs::VitalsSpawn;
     use crate::mobs::mob_entity;
+    use crate::world::tests::content_with_a_sword;
     use crate::world::{MESSAGE_CHANNEL, REPLICATION_CHANNEL};
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -3749,6 +4256,8 @@ mod tests {
             design: Arc::default(),
             leaderboard_calendar: config.leaderboard_calendar().expect("calendar"),
             maintenance_marks_s: config.maintenance_marks_s.clone(),
+            load_gate: config.load_gate,
+            path_threads: 1,
         }
     }
 
@@ -3825,8 +4334,13 @@ mod tests {
             let (stop, stopped) = oneshot::channel::<()>();
             let server = tokio::spawn(serve(
                 settings.clone(),
-                Arc::new(NoGround),
-                Arc::new(NoGround),
+                WorldGround {
+                    ground: Arc::new(NoGround),
+                    mob_ground: Arc::new(NoGround),
+                    mob_solids: Arc::default(),
+                    entity_states: Arc::default(),
+                    stated_ground: None,
+                },
                 bus.clone(),
                 Databases {
                     world: db.world.clone(),
@@ -4093,16 +4607,7 @@ mod tests {
     /// The table of `slots` in column stripes, with no maintenance.
     fn column_table(slots: Vec<SimSlot>) -> CellTable {
         let grid = CellGrid::new(LEVEL_M, LEVEL_M, CELL_M).expect("grid");
-        let indexes: Vec<u16> = (0..).take(slots.len()).collect();
-        CellTable {
-            version: 1,
-            cell_size_m: CELL_M,
-            columns: grid.columns(),
-            rows: grid.rows(),
-            owners: CellOwners::columns(grid, &indexes).cells().to_vec(),
-            maintenance_left_ms: None,
-            sims: slots,
-        }
+        crate::world::tests::striped_table(grid, slots)
     }
 
     /// The column stripes of `slots`, published every heartbeat like the director does.
@@ -4140,6 +4645,7 @@ mod tests {
             name: CHARACTER_NAME.to_owned(),
             entity: CONNECTION,
             position: at(x),
+            facing: None,
             login: true,
             handoffs: 0,
             bundles_sent: 0,
@@ -4151,9 +4657,11 @@ mod tests {
             progression: PlayerProgression::default(),
             game_master: false,
             account_in_probation: false,
+            steam_id: None,
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
             holds: nw_bus::StaffHolds::default(),
+            layer: nw_bus::PlayerLayer::default(),
         }
     }
 
@@ -4199,20 +4707,41 @@ mod tests {
         client_message(connection, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, body)
     }
 
-    /// An attack input at `x`, looking west: the test mobs stand west of the player, and the
-    /// swing's shape points where the client looks.
-    fn attack_at(connection: ConnectionRef, x: f32) -> SimInput {
+    /// The inputs of a client at `x` that taps its attack key, a record in each, looking west: the
+    /// test mobs stand west of the player, and the swing goes where the client looks. The records
+    /// go on after the tap, as a client's do: the player's script swings by their time.
+    fn swing_at(connection: &ConnectionRef, x: f32) -> Vec<SimInput> {
         /// The yaw that looks west (`-x`).
         const LOOKING_WEST: [f32; 2] = [std::f32::consts::FRAC_PI_2, 0.0];
-        let at = InputPosition::from_metres(x, Y, Z).expect("finite");
-        let body = ClientInputMsg::attack(at, 1)
-            .looking(LOOKING_WEST)
-            .encode()
-            .expect("input");
-        client_message(connection, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, body)
+        const FRAME_S: f32 = 1.0 / 30.0;
+        /// The keys down and for how many records.
+        const KEYS: [(&[ClientKey], usize); 2] = [(&[ClientKey::Attack], 4), (&[], 60)];
+        let camera = InputPosition::from_metres(x, Y, Z).expect("finite");
+        let mut before = ClientControls::default();
+        KEYS.iter()
+            .flat_map(|(keys, records)| std::iter::repeat_n(*keys, *records))
+            .zip(1..)
+            .map(|(keys, counter)| {
+                let controls = ClientControls::default().with_keys(keys);
+                let record =
+                    InputRecord::frame(counter, FRAME_S, LOOKING_WEST, camera, &controls, &before);
+                before = controls;
+                let body = ClientInputMsg {
+                    records: vec![record],
+                    ..ClientInputMsg::default()
+                }
+                .encode()
+                .expect("input");
+                client_message(
+                    connection.clone(),
+                    RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+                    body,
+                )
+            })
+            .collect()
     }
 
-    /// A client message of `type_index` with `body`, as the gateway forwards it.
+    /// A client message of `type_index` with `body`, as the gateway forwards it, received now.
     fn client_message(connection: ConnectionRef, type_index: u64, body: Vec<u8>) -> SimInput {
         let envelope = Envelope::message(TypeId::FileSlot(type_index), body)
             .encode()
@@ -4220,6 +4749,7 @@ mod tests {
         SimInput::ClientMessage {
             connection,
             envelope,
+            received_unix_ms: unix_ms(),
         }
     }
 
@@ -4357,7 +4887,7 @@ mod tests {
         const MOB_X: f32 = 1000.0;
         /// Within the light sword swing's reach of the mob's middle: its capsule passes 1.06 m
         /// ahead, 0.3 m long each way and 0.3 m round, and the test mob is 0.5 m round
-        /// (`player-attacks-25810808.json`).
+        /// (the installed player attack table).
         const SWORD_REACH_M: f32 = 1.2;
         const PLAYER_X: f32 = MOB_X + SWORD_REACH_M;
         with_databases(async |db| {
@@ -4367,17 +4897,22 @@ mod tests {
             let mut gateway = TestGateway::start(&bus, world_id, true).await;
             let mut combat = test_combat();
             combat.spawns = one_mob(MOB_X);
+            let (content, backstory) = content_with_a_sword();
             let sim = Running::start(
                 &bus,
                 LoopSettings {
                     combat,
+                    content,
                     ..settings(world_id, "sim")
                 },
                 db,
             )
             .await;
             let tables = publish_tables(&bus, world_id, slots(&bus, world_id, &[sim.id()]).await);
-            let player = admit_at(gateway.connection(CONNECTION), ada, PLAYER_X);
+            let player = Admit {
+                backstory: Some(backstory.to_owned()),
+                ..admit_at(gateway.connection(CONNECTION), ada, PLAYER_X)
+            };
             admit(&bus, world_id, sim.id(), &player).await;
             spawn_client(
                 &bus,
@@ -4392,8 +4927,8 @@ mod tests {
                 classes.contains(&(mob, GDE_METADATA_TYPE_INDEX))
             })
             .await;
-            let attack = attack_at(gateway.connection(CONNECTION), PLAYER_X);
-            input(&bus, world_id, sim.id(), &attack).await;
+            let swing = swing_at(&gateway.connection(CONNECTION), PLAYER_X);
+            send_inputs(&bus, world_id, sim.id(), false, swing).await;
             gateway
                 .until(|output| match output {
                     GatewayOutput::ServerMessages {
@@ -4405,6 +4940,15 @@ mod tests {
                     _ => None,
                 })
                 .await;
+            world_scope::counts(|counts| {
+                assert!(counts.wire.get(Way::Sent, DAMAGE_DEALT_TYPE_INDEX) > 0);
+                assert!(
+                    counts
+                        .wire
+                        .get(Way::Handled, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX)
+                        > 0
+                );
+            });
             tables.abort();
             sim.stop().await;
         })
@@ -4497,6 +5041,60 @@ mod tests {
             input(&bus, world_id, sim.id(), &move_to(connection, target)).await;
             gateway
                 .until_bundles(|_, _, reads| own_x_is(&reads[0], target).then_some(()))
+                .await;
+            sim.stop().await;
+        })
+        .await;
+    }
+
+    /// More clients than one batch holds send their moves in one go, with another message between
+    /// them: every client ends where its last move goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_inputs_of_many_clients_at_once_move_each_to_its_last_place() {
+        const CLIENTS: u64 = 7;
+        const THREADS: usize = 2;
+        const STEPS: u8 = 3;
+        with_databases(async |db| {
+            let bus = test_bus().await;
+            let world_id = Uuid::new_v4();
+            let mut gateway = TestGateway::start(&bus, world_id, true).await;
+            let mut many = settings(world_id, "sim");
+            many.world.tick_threads = THREADS;
+            let sim = Running::start(&bus, many, db).await;
+            let numbers = CONNECTION..CONNECTION + CLIENTS;
+            let start = |number: u64| BORDER_X + (number - CONNECTION) as f32 * CROSSING_M;
+            for number in numbers.clone() {
+                let player = Admit {
+                    entity: number,
+                    ..admit_at(
+                        gateway.connection(number),
+                        character(db).await,
+                        start(number),
+                    )
+                };
+                assert_eq!(
+                    admit(&bus, world_id, sim.id(), &player).await,
+                    AdmitReply::Admitted
+                );
+            }
+            let sent = (1..=STEPS)
+                .flat_map(|step| numbers.clone().map(move |number| (step, number)))
+                .flat_map(|(step, number)| {
+                    let to = start(number) + f32::from(step) * LATE_STEP_M;
+                    let connection = gateway.connection(number);
+                    [time_sync(connection.clone()), move_to(connection, to)]
+                })
+                .collect();
+            send_inputs(&bus, world_id, sim.id(), false, sent).await;
+            let mut on_the_way: Vec<u64> = numbers.collect();
+            gateway
+                .until_bundles(|_, client, reads| {
+                    let last = start(client) + f32::from(STEPS) * LATE_STEP_M;
+                    if own_x_is(&reads[0], last) {
+                        on_the_way.retain(|number| *number != client);
+                    }
+                    on_the_way.is_empty().then_some(())
+                })
                 .await;
             sim.stop().await;
         })
@@ -4681,9 +5279,13 @@ mod tests {
                 character: ada.1,
                 connection: gateway.connection(CONNECTION + 1),
             };
+            let body = ReleaseReply::Lingering {
+                entity: first.entity,
+            };
             assert_eq!(
                 release(&bus, world_id, sim.id(), &login).await,
-                ReleaseReply::Saved
+                body,
+                "the body stays for the login to take over"
             );
             let saved = character_position(db, ada.1)
                 .await
@@ -4699,8 +5301,8 @@ mod tests {
             assert_eq!(closed, CONNECTION, "the old session closes");
             assert_eq!(
                 release(&bus, world_id, sim.id(), &login).await,
-                ReleaseReply::NotHere,
-                "nothing of the character is left here"
+                body,
+                "only its body is left here"
             );
             sim.stop().await;
         })
@@ -5047,6 +5649,9 @@ mod tests {
         const RESPAWN: Duration = Duration::from_millis(300);
         const MOB_X: f32 = 1000.0;
         const PLAYER_X: f32 = MOB_X + 2.0;
+        /// A made-up respawn point.
+        const RESPAWN_POINT: u64 = 0x5e5b_0001;
+        const RESPAWN_PLACE: [f32; 3] = [MOB_X + 100.0, 40.0, 30.0];
         with_databases(async |db| {
             let ada = character(db).await;
             let bus = test_bus().await;
@@ -5059,6 +5664,10 @@ mod tests {
                 &bus,
                 LoopSettings {
                     combat,
+                    content: Arc::new(PlayerContent {
+                        travel: respawn_rules(&[(RESPAWN_POINT, RESPAWN_PLACE)]),
+                        ..PlayerContent::default()
+                    }),
                     ..settings(world_id, "sim")
                 },
                 db,
@@ -5101,8 +5710,8 @@ mod tests {
                     .is_err(),
                 "dead until it asks"
             );
-            // The respawn puts it at the retail respawn point nearest to where it died.
-            let [x, y, z] = nearest_respawn_point([PLAYER_X, Y, Z]);
+            // The respawn puts it at the level's respawn point.
+            let [x, y, z] = RESPAWN_PLACE;
             let request = respawn_request(gateway.connection(CONNECTION));
             input(&bus, world_id, sim.id(), &request).await;
             let step = move_to_point(gateway.connection(CONNECTION), [x + STEP_M, y, z]);
@@ -5568,7 +6177,8 @@ mod tests {
             backstory: None,
             phasing_sequence: 0,
             client_context: 1,
-            enter_level: false,
+            enters_from: None,
+            layer: nw_bus::PlayerLayer::default(),
             items: None,
             inventory: PlayerInventory::default(),
             drawn_weapon: None,
@@ -5577,9 +6187,11 @@ mod tests {
             attribute_version: 0,
             list_versions: nw_bus::ListVersions::default(),
             fishing_sequence: 0,
+            targeted_by: Vec::new(),
             game_master: false,
             god_mode: false,
             account_in_probation: false,
+            steam_id: None,
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
             quests: PlayerQuests::default(),
@@ -5626,25 +6238,25 @@ mod tests {
             let world_id = Uuid::new_v4();
             let mut gateway = TestGateway::start(&bus, world_id, true).await;
             let taker = Running::start(&bus, settings(world_id, "sim"), db).await;
-            let id = taker.id().clone();
+            let taker_id = taker.id().clone();
             let (account, character) = character(db).await;
             let offer = test_offer(gateway.connection(CONNECTION), account, character);
             assert_eq!(
-                offer_until(&bus, world_id, &id, &offer, &HandoffReply::Accepted).await,
+                offer_until(&bus, world_id, &taker_id, &offer, &HandoffReply::Accepted).await,
                 HandoffReply::Accepted
             );
-            own_x_from(&mut gateway, &id).await;
+            own_x_from(&mut gateway, &taker_id).await;
             let cancel = HandoffMessage::Cancel {
                 connection: offer.connection.clone(),
                 handoffs: FIRST_HANDOFF,
                 from: id("giver"),
             };
-            bus.publish(subject::sim_handoff(world_id, &id), &cancel)
+            bus.publish(subject::sim_handoff(world_id, &taker_id), &cancel)
                 .await
                 .expect("cancel");
             tokio::time::sleep(QUIET).await;
             gateway.drain().await;
-            let bundle = tokio::time::timeout(QUIET, own_x_from(&mut gateway, &id)).await;
+            let bundle = tokio::time::timeout(QUIET, own_x_from(&mut gateway, &taker_id)).await;
             assert!(bundle.is_err(), "no bundle after the cancel");
             taker.stop().await;
         })

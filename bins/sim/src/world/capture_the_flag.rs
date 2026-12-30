@@ -9,7 +9,8 @@
 //! `NW_CTF_002_Wide` matches), `CTF04` (`NW_CTF_003_Long` 1.591 to 770.235) and
 //! `CTF_QueueAndJoin_PickUpSpeedHealthAndFlagThenDied` (written `CTF_QJ` below, `NW_CTF_003_Long`
 //! 44.731 to 351.480). The client's game mode script `CaptureTheFlagData` (`FUN_146b45bd0` to
-//! `FUN_146b586c0`; findings in `local-data/notes/2026-11-12-big-systems-plan.md`).
+//! `FUN_146b586c0`; findings in `local-data/findings/2026-11-15-wars-and-game-modes.md`
+//! section 10).
 //!
 //! Observed:
 //!
@@ -69,7 +70,7 @@
 //!   one stands there 30 s later (31 of 31 respawns of `CTF04` and `CTF02` at 29.9 to 30.0 s).
 //! - Jump pads (`FUN_146b4c340`): a touch gives `CTF_JumpPad_Long`, `_High` or `_Super`, or the
 //!   `CTF_Carrier_JumpPad_*` effect to a flag carrier. The held effect scales the player's next
-//!   jump as an open world pad's does ([`nw_sim_core::JumpScale`]).
+//!   jump as an open world pad's does.
 //! - Participant flags `03ca61080000`; affiliations own team (kind 0) and other team (kind 4);
 //!   statuses 3, `0x20` ready, `0x04` dead.
 //! - The end tick gives each player its team's end event (`CaptureTheFlag_T4` to the winners,

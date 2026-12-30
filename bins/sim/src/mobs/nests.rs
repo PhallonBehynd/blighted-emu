@@ -15,7 +15,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::Position;
 use nw_world::records::VitalsSpawn;
 
-use super::{Mobs, Summoned, mob_entity, spawn_index};
+use super::{Mobs, mob_entity};
 
 /// The time from the first look at a standing nest to its first enemies.
 const FIRST_WAIT_MS: u64 = 1_500;
@@ -173,7 +173,9 @@ pub(super) struct Nests {
 
 impl Mobs {
     /// The nests at `now_ms`: each living, awake nest is kept at its count of living enemies
-    /// (module text). A dead or sleeping nest is forgotten; its living enemies stay.
+    /// (module text). A dead nest is forgotten; its living enemies stay. A sleeping one keeps its
+    /// count: the user, 2026-12-28 (Amrine), found eight enemies at a nest that keeps three,
+    /// because each time it woke it sent three more beside those that still stood.
     pub(super) fn tick_nests(&mut self, now_ms: u64) {
         if now_ms < self.nests.looked_ms.saturating_add(LOOK_MS) {
             return;
@@ -191,7 +193,7 @@ impl Mobs {
             })
             .collect();
         let mut nests = std::mem::take(&mut self.nests.nests);
-        nests.retain(|index, _| standing.iter().any(|(nest, ..)| nest == index));
+        nests.retain(|index, _| self.is_alive(*index));
         for (index, kind, at, level) in standing {
             let nest = nests.entry(index).or_insert_with(|| Nest {
                 due_ms: vec![now_ms.saturating_add(FIRST_WAIT_MS); kind.alive],
@@ -207,11 +209,21 @@ impl Mobs {
             }
             let waiting = nest.due_ms.len();
             nest.due_ms.retain(|due_ms| now_ms < *due_ms);
-            for _ in nest.due_ms.len()..waiting {
+            // Whatever brought them, no more than its count stand around it.
+            let there = self
+                .summoned
+                .iter()
+                .filter(|(enemy, brought)| {
+                    brought.owner == mob_entity(index) && self.is_alive(**enemy)
+                })
+                .count();
+            let room = kind.alive.saturating_sub(there);
+            for _ in (nest.due_ms.len()..waiting).take(room) {
                 let Some(free) = nest.standing.iter().position(Option::is_none) else {
                     break;
                 };
-                nest.standing[free] = self.spawn_nestling(kind, at, kind.places[free], level);
+                nest.standing[free] =
+                    self.spawn_nestling(index, kind, at, kind.places[free], level, now_ms);
                 if nest.standing[free].is_none() {
                     tracing::warn!(nest = kind.nest, enemy = kind.enemy, "no enemy of a nest");
                 }
@@ -223,10 +235,12 @@ impl Mobs {
     /// Spawns an enemy of a nest of `kind` and `level` that stands at `at`, `offset` from it.
     fn spawn_nestling(
         &mut self,
+        nest: u32,
         kind: &NestKind,
         at: Position,
         offset: [f32; 3],
         level: u32,
+        now_ms: u64,
     ) -> Option<u64> {
         let spawn = VitalsSpawn {
             vitals_id: lowercase_crc32(kind.enemy),
@@ -235,21 +249,7 @@ impl Mobs {
             position: [at.x + offset[0], at.y + offset[1], at.z + offset[2]],
             ..VitalsSpawn::default()
         };
-        let index = self.free_extra_index()?;
-        let mob = self.make(index, &spawn, Some(kind.slice))?;
-        self.extra.next = self.extra.after(index);
-        self.live.insert(index, mob);
-        self.wake_index(index);
-        self.summoned.insert(
-            index,
-            Summoned {
-                spawn,
-                asset: kind.slice,
-                owner: None,
-            },
-        );
-        let enemy = mob_entity(index);
-        debug_assert_eq!(spawn_index(enemy), Some(index));
+        let enemy = self.bring_one(mob_entity(nest), spawn, (kind.slice, None), now_ms)?;
         tracing::debug!(nest = kind.nest, enemy, "a nest's enemy");
         Some(enemy)
     }

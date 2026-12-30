@@ -15,8 +15,12 @@
 
 use std::collections::HashMap;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::movement::{CapsuleContact, Ground, Position};
+use nw_content::measured::mob_body_radius_m;
+
+use crate::character::SWIM_DEPTH_M;
+use crate::movement::{CapsuleContact, ContactSolid, FloorPlane, Ground, Position};
 
 /// The distance between the points of the ground that the rule looks at around the feet (our
 /// engineering limit: half of the common body radius of 0.5 m).
@@ -50,64 +54,33 @@ const LAYER_M: f32 = 1.0;
 /// 100 MB of answers).
 const MAX_KEPT_CELLS: usize = 4_000_000;
 
-/// The walk map's body radius of each mob kind that retail shows wider than [`MOB_BODY`]'s
-/// (`walk_map_kinds.tsv`: the kind's creature slice asset, its moving retail places, the share
-/// of them on the map per radius, its radius). Measured 2026-12-07 by `mapcheck` over 1,223 retail
-/// ledgers on the terrain of the client's cookie rule (findings `2026-11-24-walk-map-phase0.md`,
-/// section 16): 381 kinds with 300 or more moving places, 182 of them wider (117 at 0.5 m, 38 at
-/// 0.75 m, 27 at 1 m). Live 2026-11-29 21:44:13: a `Withered_Beetle` stood 0.4 m from the
-/// Preiddeu Farms gate wall, seen half in it; retail beetles of its kind keep 0.5 m (99.53 % of
-/// 4,460 moving places on the map of 0.5 m).
-const KIND_TABLE: &str = include_str!("walk_map_kinds.tsv");
-/// The columns of a [`KIND_TABLE`] line: the asset and the radius.
-const KIND_ASSET_COLUMN: usize = 0;
-const KIND_RADIUS_COLUMN: usize = 3;
-/// A comment line of [`KIND_TABLE`] starts so.
-const KIND_COMMENT: char = '#';
 /// The bytes of a creature slice asset.
 const ASSET_LEN: usize = 16;
-/// Hex digits per byte.
-const HEX_DIGITS: usize = 2;
-/// The base of a hex digit.
-const HEX_RADIX: u32 = 16;
-
-/// The kinds of [`KIND_TABLE`], read once.
-fn kind_radii() -> &'static HashMap<[u8; ASSET_LEN], f32> {
-    static KINDS: std::sync::OnceLock<HashMap<[u8; ASSET_LEN], f32>> = std::sync::OnceLock::new();
-    KINDS.get_or_init(|| {
-        KIND_TABLE
-            .lines()
-            .filter(|line| !line.starts_with(KIND_COMMENT) && !line.trim().is_empty())
-            .filter_map(|line| {
-                let columns: Vec<&str> = line.split('\t').collect();
-                let asset = asset_of(columns.get(KIND_ASSET_COLUMN)?)?;
-                let radius = columns.get(KIND_RADIUS_COLUMN)?.parse().ok()?;
-                Some((asset, radius))
-            })
-            .collect()
-    })
-}
-
-/// The asset of 32 hex digits `hex`.
-fn asset_of(hex: &str) -> Option<[u8; ASSET_LEN]> {
-    if hex.len() != ASSET_LEN * HEX_DIGITS {
-        return None;
-    }
-    let mut asset = [0; ASSET_LEN];
-    for (index, byte) in asset.iter_mut().enumerate() {
-        let digits = hex.get(index * HEX_DIGITS..(index + 1) * HEX_DIGITS)?;
-        *byte = u8::from_str_radix(digits, HEX_RADIX).ok()?;
-    }
-    Some(asset)
-}
-
 /// The walk map's body radius of a mob of creature slice asset `asset`, m: its kind's measured
-/// radius ([`KIND_TABLE`]), else [`MOB_BODY`]'s.
+/// radius ([`mob_body_radius_m`]), else [`MOB_BODY`]'s. Live 2026-11-29 21:44:13: a
+/// `Withered_Beetle` stood 0.4 m from the Preiddeu Farms gate wall, seen half in it; retail
+/// beetles of its kind keep 0.5 m (99.53 % of 4,460 moving places on the map of 0.5 m).
 pub fn kind_radius_m(asset: &[u8; ASSET_LEN]) -> f32 {
-    kind_radii()
-        .get(asset)
-        .copied()
-        .unwrap_or(MOB_BODY.radius_m)
+    mob_body_radius_m(asset).unwrap_or(MOB_BODY.radius_m)
+}
+
+/// What the walk map and the water ask of the body of a mob's kind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KindBody {
+    /// The radius of its walk map ([`kind_radius_m`]).
+    pub radius_m: f32,
+    /// Deep water is no wall for it (`SWIM` in the `m_navAbilities` of its slice).
+    pub swims: bool,
+}
+
+/// A body of this radius that swims, as 1,082 of the 1,103 mob slices do.
+impl From<f32> for KindBody {
+    fn from(radius_m: f32) -> Self {
+        Self {
+            radius_m,
+            swims: true,
+        }
+    }
 }
 
 /// The size and the limits of the body that a map is for.
@@ -154,6 +127,9 @@ pub enum Refusal {
     Closed,
     /// A solid is over the feet below the body's height.
     LowRoof,
+    /// The body's middle is inside a closed solid ([`Ground::inside_solid`]): deep in a thick
+    /// mesh, where no face of the solid is near enough for the other checks to meet it.
+    InsideSolid,
     /// The ground has no floor at a point within the body's radius.
     NoFloorBeside,
     /// The floor at a point within the body's radius is higher or lower than a step and the
@@ -170,7 +146,11 @@ pub enum Refusal {
 ///
 /// The rule, in this order:
 /// 1. a floor is within [`ON_FLOOR_M`] of the feet, and the place is not closed for a mob;
-/// 2. no solid is over the feet from the step height to the body's height;
+/// 2. no solid is over the feet from the step height to the body's height, and the body's middle
+///    is inside no closed solid (live 2026-12-21: the floor under the Fire Cannon's 8 m wall is
+///    the terrain, and the lines of the other checks run wholly inside the wall's mesh, so a
+///    mob body 1.5 m deep in it stood; some retail mobs do live inside a rock, and no rule is
+///    known that tells them apart, walk map findings section 19);
 /// 3. at each point of [`ring`]: the ground has a floor; from the floor of the grid point one
 ///    step nearer the feet, that floor is no more than a step up or down, or the slope's rise
 ///    over that step when it is more; the point is not closed for a mob; and no solid stands on
@@ -198,6 +178,9 @@ pub fn stands(ground: &dyn Ground, feet: Position, body: &Body) -> Result<f32, R
         .is_some()
     {
         return Err(Refusal::LowRoof);
+    }
+    if ground.inside_solid(at_height(middle, body.height_m / 2.0)) {
+        return Err(Refusal::InsideSolid);
     }
     let rise_per_m = body.max_slope_deg.to_radians().tan();
     let mut floors: Vec<((i32, i32), f32)> = vec![((0, 0), floor)];
@@ -250,6 +233,8 @@ pub struct WalkMapGround<G> {
     body: Body,
     enabled: bool,
     cells: RwLock<HashMap<CellKey, CellAnswer>>,
+    /// how often solids turned: an answer judged over the ones before is not kept
+    turns: AtomicU64,
 }
 
 /// A kept cell: its column, row and height layer, and the body radius it was judged for, mm.
@@ -277,12 +262,33 @@ impl<G: Ground> WalkMapGround<G> {
             body,
             enabled,
             cells: RwLock::new(HashMap::new()),
+            turns: AtomicU64::new(0),
         }
     }
 
     /// The ground without the map.
     pub const fn ground(&self) -> &G {
         &self.ground
+    }
+
+    /// The cell of `feet` for a body of radius `radius_m`.
+    fn cell_of(feet: Position, radius_m: f32) -> CellKey {
+        // Cells of a level of some kilometres; a radius of a few metres.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "cells of a level of some kilometres; a radius of a few metres"
+        )]
+        (
+            (feet.x / CELL_M).floor() as i32,
+            (feet.y / CELL_M).floor() as i32,
+            (feet.z / LAYER_M).round() as i32,
+            (radius_m * MM_PER_M).round() as u32,
+        )
+    }
+
+    fn kept(&self, cell: CellKey) -> Option<CellAnswer> {
+        self.cells.read().ok()?.get(&cell).copied()
     }
 
     /// Whether the map closes the cell of `feet` for a body of radius `radius_m` (`false` where
@@ -292,24 +298,9 @@ impl<G: Ground> WalkMapGround<G> {
             radius_m,
             ..self.body
         };
-        // Cells of a level of some kilometres; a radius of a few metres.
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "cells of a level of some kilometres; a radius of a few metres"
-        )]
-        let cell = (
-            (feet.x / CELL_M).floor() as i32,
-            (feet.y / CELL_M).floor() as i32,
-            (feet.z / LAYER_M).round() as i32,
-            (radius_m * MM_PER_M).round() as u32,
-        );
-        let kept = self
-            .cells
-            .read()
-            .ok()
-            .and_then(|cells| cells.get(&cell).copied());
-        let answer = kept.unwrap_or_else(|| {
+        let cell = Self::cell_of(feet, radius_m);
+        let answer = self.kept(cell).unwrap_or_else(|| {
+            let turns = self.turns.load(Ordering::Acquire);
             // The middle of a cell of a level of some kilometres.
             #[allow(clippy::cast_precision_loss, reason = "a cell of a level")]
             let middle = Position {
@@ -322,7 +313,9 @@ impl<G: Ground> WalkMapGround<G> {
                 Err(Refusal::NoFloor) => CellAnswer::AtFeet,
                 Err(_) => CellAnswer::Closed,
             };
-            if let Ok(mut cells) = self.cells.write() {
+            if let Ok(mut cells) = self.cells.write()
+                && self.turns.load(Ordering::Acquire) == turns
+            {
                 if cells.len() >= MAX_KEPT_CELLS {
                     cells.clear();
                 }
@@ -377,12 +370,26 @@ impl<G: Ground> Ground for WalkMapGround<G> {
             .capsule_contacts(line, radius_m, reach_m, contacts);
     }
 
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.ground.solid_top(solid, over, behind, depth_m)
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.ground.road_share(x, y)
     }
 
     fn water_surface(&self, x: f32, y: f32, sea_level_m: f32) -> Option<f32> {
         self.ground.water_surface(x, y, sea_level_m)
+    }
+
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.ground.water_at_feet(at, sea_level_m)
     }
 
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
@@ -402,11 +409,42 @@ impl<G: Ground> Ground for WalkMapGround<G> {
     }
 
     fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.ground.no_stand(feet) || (self.enabled && self.closed_by_the_map(feet, radius_m))
+        // a kept cell answers alone, the ground is the slow part
+        let is_kept_closed =
+            self.enabled && self.kept(Self::cell_of(feet, radius_m)) == Some(CellAnswer::Closed);
+        is_kept_closed
+            || self.ground.no_stand(feet)
+            || (self.enabled && self.closed_by_the_map(feet, radius_m))
     }
 
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.enabled && !self.ground.no_stand(feet) && self.closed_by_the_map(feet, radius_m)
+        self.enabled
+            // Most cells are kept and open: the ground, the slow part, is not asked there.
+            && self.kept(Self::cell_of(feet, radius_m)) != Some(CellAnswer::Open)
+            && !self.ground.no_stand(feet)
+            && self.closed_by_the_map(feet, radius_m)
+    }
+
+    /// Forgets each kept cell that a body of the cell's radius anywhere in it reaches into the
+    /// box from `min` to `max`: the rule judges it again on the next ask, over the solids that
+    /// stand now.
+    fn solids_changed(&self, min: [f32; 2], max: [f32; 2]) {
+        self.ground.solids_changed(min, max);
+        if let Ok(mut cells) = self.cells.write() {
+            self.turns.fetch_add(1, Ordering::Release);
+            cells.retain(|&(column, row, _, radius_mm), _| {
+                // Cells of a level of some kilometres; a radius of a few metres.
+                #[allow(clippy::cast_precision_loss, reason = "cells of a level")]
+                let (low, radius_m) = (
+                    [column as f32 * CELL_M, row as f32 * CELL_M],
+                    radius_mm as f32 / MM_PER_M,
+                );
+                let reaches = (0..2).all(|axis| {
+                    low[axis] - radius_m <= max[axis] && low[axis] + CELL_M + radius_m >= min[axis]
+                });
+                !reaches
+            });
+        }
     }
 }
 
@@ -455,12 +493,26 @@ impl Ground for OffMap<'_> {
         self.0.capsule_contacts(line, radius_m, reach_m, contacts);
     }
 
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.0.solid_top(solid, over, behind, depth_m)
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.0.road_share(x, y)
     }
 
     fn water_surface(&self, x: f32, y: f32, sea_level_m: f32) -> Option<f32> {
         self.0.water_surface(x, y, sea_level_m)
+    }
+
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.0.water_at_feet(at, sea_level_m)
     }
 
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
@@ -480,18 +532,38 @@ impl Ground for OffMap<'_> {
     }
 }
 
-/// A ground as a mob of one body radius has it: the walk map of `radius_m`
-/// ([`Ground::no_stand_sized`], [`kind_radius_m`]). Every other answer is the ground's own.
+/// No sea outside the water map.
+const NO_SEA_M: f32 = f32::NEG_INFINITY;
+
+/// A ground as a mob of one kind has it: the walk map of its body's radius
+/// ([`Ground::no_stand_sized`], [`kind_radius_m`]), and for a kind that does not swim no place in
+/// water deeper than [`SWIM_DEPTH_M`]. Every other answer is the ground's own.
+///
+/// The slices of 21 kinds (rabbits, turkeys, a fox) have no `SWIM`: retail showed 4,357 mobs of
+/// such kinds and none of them in water. Of the others 233 were deeper than a body swims, on the
+/// bed (713 recordings). The depth where the retail mesh ends for those 21 is Unknown.
 #[derive(Debug, Clone, Copy)]
 pub struct SizedGround<'a, G: ?Sized> {
     ground: &'a G,
-    radius_m: f32,
+    body: KindBody,
 }
 
 impl<'a, G: Ground + ?Sized> SizedGround<'a, G> {
-    /// `ground` for a body of radius `radius_m`.
-    pub const fn new(ground: &'a G, radius_m: f32) -> Self {
-        Self { ground, radius_m }
+    /// `ground` for `body`.
+    pub fn new(ground: &'a G, body: impl Into<KindBody>) -> Self {
+        Self {
+            ground,
+            body: body.into(),
+        }
+    }
+
+    /// Whether the water at `feet` closes the place for its body.
+    fn too_deep(&self, feet: Position) -> bool {
+        !self.body.swims
+            && self
+                .ground
+                .water_at_feet(feet, NO_SEA_M)
+                .is_some_and(|surface| surface - feet.z > SWIM_DEPTH_M)
     }
 }
 
@@ -527,12 +599,26 @@ impl<G: Ground + ?Sized> Ground for SizedGround<'_, G> {
             .capsule_contacts(line, radius_m, reach_m, contacts);
     }
 
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.ground.solid_top(solid, over, behind, depth_m)
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.ground.road_share(x, y)
     }
 
     fn water_surface(&self, x: f32, y: f32, sea_level_m: f32) -> Option<f32> {
         self.ground.water_surface(x, y, sea_level_m)
+    }
+
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.ground.water_at_feet(at, sea_level_m)
     }
 
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
@@ -544,19 +630,19 @@ impl<G: Ground + ?Sized> Ground for SizedGround<'_, G> {
     }
 
     fn no_stand(&self, feet: Position) -> bool {
-        self.ground.no_stand_sized(feet, self.radius_m)
+        self.no_stand_sized(feet, self.body.radius_m)
     }
 
     fn closed_by_walk_map(&self, feet: Position) -> bool {
-        self.ground.closed_by_walk_map_sized(feet, self.radius_m)
+        self.closed_by_walk_map_sized(feet, self.body.radius_m)
     }
 
     fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.ground.no_stand_sized(feet, radius_m)
+        self.too_deep(feet) || self.ground.no_stand_sized(feet, radius_m)
     }
 
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.ground.closed_by_walk_map_sized(feet, radius_m)
+        !self.too_deep(feet) && self.ground.closed_by_walk_map_sized(feet, radius_m)
     }
 }
 
@@ -705,6 +791,56 @@ mod tests {
         );
     }
 
+    /// The bed of a lake over [`HERE`], with a rock on the bed east of [`EDGE_EAST_M`].
+    struct Bed;
+    impl Bed {
+        const DEEP_M: f32 = 5.0;
+    }
+    impl Ground for Bed {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn water_surface(&self, _: f32, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z + Self::DEEP_M)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            feet.x - HERE.x >= EDGE_EAST_M
+        }
+    }
+
+    #[test]
+    fn deep_water_closes_a_place_only_for_a_kind_that_does_not_swim() {
+        let swimmer = KindBody::from(MOB_BODY.radius_m);
+        let walker = KindBody {
+            swims: false,
+            ..swimmer
+        };
+        let map = WalkMapGround::new(Bed, MOB_BODY, true);
+        let swims = SizedGround::new(&map, swimmer);
+        assert!(!swims.no_stand(HERE), "on the bed");
+        assert!(
+            swims.no_stand(east(EDGE_EAST_M + 1.0)),
+            "in the rock under water"
+        );
+        let walks = SizedGround::new(&map, walker);
+        assert!(walks.no_stand(HERE), "too deep");
+        let shallow = Position {
+            z: GROUND_Z + Bed::DEEP_M - SWIM_DEPTH_M / 2.0,
+            ..HERE
+        };
+        assert!(!walks.no_stand(shallow), "wading");
+        assert!(
+            SizedGround::new(&walks, MOB_BODY.radius_m).no_stand(HERE),
+            "the plain body of a walker does not swim"
+        );
+        // the map closes this place too, the water stays a wall without the map
+        let beside = east(EDGE_EAST_M - MOB_BODY.radius_m / 2.0);
+        assert!(swims.closed_by_walk_map(beside) && !walks.closed_by_walk_map(beside));
+        assert!(!OffMap(&swims).no_stand(beside) && OffMap(&walks).no_stand(beside));
+    }
+
     #[test]
     fn a_wider_body_keeps_farther_from_a_block() {
         const BRICKS_M: f32 = 0.9;
@@ -732,25 +868,39 @@ mod tests {
     }
 
     #[test]
-    fn the_kind_table_reads_and_a_kind_without_a_measure_takes_the_default_radius() {
-        /// The kinds of the table file (its lines but the comments).
-        const KINDS: usize = 182;
+    fn a_measured_kind_is_wider_and_a_kind_without_a_measure_takes_the_default_radius() {
         /// The withered beetle's slice and its measured radius.
-        const BEETLE: &str = "513a1940e64c55d08f707dd04ffd9773";
+        const BEETLE: u128 = 0x513a_1940_e64c_55d0_8f70_7dd0_4ffd_9773;
         const BEETLE_M: f32 = 0.5;
         assert_eq!(kind_radius_m(&[0; ASSET_LEN]), MOB_BODY.radius_m);
-        assert_eq!(kind_radii().len(), KINDS);
         assert!(
-            kind_radii()
-                .values()
-                .all(|radius| *radius > MOB_BODY.radius_m),
+            nw_content::measured::MOB_BODY_RADII
+                .iter()
+                .all(|(_, radius)| *radius > MOB_BODY.radius_m),
             "only the wider kinds are listed"
         );
+        assert_eq!(kind_radius_m(&BEETLE.to_be_bytes()), BEETLE_M);
+    }
+
+    /// A thick closed solid whose faces are all far from a body deep in it: its floor is the
+    /// ground under it, and no line of the ring meets a face.
+    #[test]
+    fn a_body_deep_inside_a_closed_solid_is_not_on_the_map() {
+        const WALL_TOP_M: f32 = 8.0;
+        struct ThickWall;
+        impl Ground for ThickWall {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z)
+            }
+            fn inside_solid(&self, at: Position) -> bool {
+                at.x - HERE.x >= EDGE_EAST_M && at.z < GROUND_Z + WALL_TOP_M
+            }
+        }
+        assert_eq!(stands(&ThickWall, HERE, &BODY), Ok(GROUND_Z));
         assert_eq!(
-            kind_radius_m(&asset_of(BEETLE).expect("an asset")),
-            BEETLE_M
+            stands(&ThickWall, east(EDGE_EAST_M + 1.5), &BODY),
+            Err(Refusal::InsideSolid)
         );
-        assert_eq!(asset_of("0"), None);
     }
 
     #[test]

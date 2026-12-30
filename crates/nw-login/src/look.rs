@@ -52,6 +52,10 @@ const SLOT_NAME: u32 = 0xa275_6c5a;
 const SLOT_ITEM: u32 = 0x3b7c_3de0;
 const ITEM_APPEARANCE: u32 = 0xcdce_a5f5;
 const APPEARANCE_CRC: u32 = 0x1d77_5834;
+/// The dye of a slot's item, one color index for each mask channel (`m_rColorId`, `m_gColorId`,
+/// `m_bColorId`, `m_aColorId`; one byte each. Observed: every slot entry of the client's creation
+/// settings has the four, 0 for no dye).
+const DYE_COLORS: [u32; 4] = [0x51e3_a083, 0x65b8_9fcc, 0x2d58_91a8, 0xa3d7_964b];
 /// The slot names of the armor entries, in published look order: head, chest, hands, legs, feet
 /// (`nw_db::Character::published_look`).
 const LOOK_SLOT_NAMES: [&str; 5] = ["hat", "shirt", "gloves", "pants", "boots"];
@@ -168,12 +172,16 @@ pub fn published_data(
 
 /// The creation settings JSON `text` with its armor slot entries showing `look` (one CRC-32 per
 /// [`LOOK_SLOT_NAMES`] slot): each slot's appearance CRC is set, a slot of [`NO_APPEARANCE`] is
-/// left out, and a slot the settings lack takes the shape of their first entry. `None` when the
+/// left out, and a slot the settings lack takes the shape of their first entry. A look may hold the
+/// dye of each slot after them (R in the lowest byte; a player's report of 2026-12-28: the
+/// screen showed the skins in their own colors). `None` when the
 /// look has another length, the blob does not read, or it has no slot list to follow.
 fn with_worn_look(text: &[u8], look: &[u32]) -> Option<Vec<u8>> {
-    if look.len() != LOOK_SLOT_NAMES.len() {
+    let slots = LOOK_SLOT_NAMES.len();
+    if look.len() != slots && look.len() != 2 * slots {
         return None;
     }
+    let (look, dyes) = look.split_at(slots);
     let start = text
         .windows(VISUALS_BLOB_START.len())
         .position(|window| window == VISUALS_BLOB_START)?
@@ -202,7 +210,7 @@ fn with_worn_look(text: &[u8], look: &[u32]) -> Option<Vec<u8>> {
         .find(|entry| entry.name_crc == Some(SLOT_ENTRY))?
         .clone();
     let mut entries = Vec::new();
-    for (name, crc) in LOOK_SLOT_NAMES.iter().zip(look) {
+    for (slot, (name, crc)) in LOOK_SLOT_NAMES.iter().zip(look).enumerate() {
         if *crc == NO_APPEARANCE {
             continue;
         }
@@ -216,6 +224,9 @@ fn with_worn_look(text: &[u8], look: &[u32]) -> Option<Vec<u8>> {
         let item = child_mut(&mut entry, SLOT_ITEM)?;
         child_mut(child_mut(item, ITEM_APPEARANCE)?, APPEARANCE_CRC)?.value =
             crc.to_be_bytes().to_vec();
+        if let Some(dye) = dyes.get(slot) {
+            set_dye(item, dye.to_le_bytes());
+        }
         entries.push(entry);
     }
     list.children
@@ -225,6 +236,19 @@ fn with_worn_look(text: &[u8], look: &[u32]) -> Option<Vec<u8>> {
     written.extend(escaped(&write_object_stream(&root).ok()?));
     written.extend(&text[end..]);
     Some(written)
+}
+
+/// Gives the item `element` of a slot entry the dye `colors`, in the dye fields it has.
+fn set_dye(element: &mut Element, colors: [u8; 4]) {
+    for child in &mut element.children {
+        let channel = DYE_COLORS
+            .iter()
+            .position(|name| child.name_crc == Some(*name));
+        match channel {
+            Some(channel) => child.value = vec![colors[channel]],
+            None => set_dye(child, colors),
+        }
+    }
 }
 
 /// The slot name of an armor slot entry.
@@ -449,6 +473,43 @@ pub(crate) mod tests {
             published_data(&saved, 1, None),
             "a look of another length is not used"
         );
+    }
+
+    #[test]
+    fn the_published_data_shows_the_dye_of_each_slot() {
+        /// Any name: the list of the four colors beside the item's appearance.
+        const DYE: u32 = 1;
+        let mut shirt = slot_entry("shirt", CREATION_GLOVES);
+        child_mut(&mut shirt, SLOT_ITEM)
+            .expect("item")
+            .children
+            .push(Element::with_children(
+                DYE,
+                DYE_COLORS
+                    .iter()
+                    .map(|name| Element::with_value(*name, vec![0]))
+                    .collect(),
+            ));
+        let saved = saved_with_slots(vec![shirt]);
+        let colors = u32::from_le_bytes([4, 0, 184, 7]);
+        let look = [0, WORN_CHEST, 0, 0, 0, 0, colors, 0, 0, 0];
+        let published = published_data(&saved, 1, Some(&look)).expect("published");
+        assert_eq!(
+            published_slots(published.clone()),
+            vec![("shirt".to_owned(), WORN_CHEST)]
+        );
+        let root = saved_visuals(&appearance(published)).expect("visuals");
+        let dye = root
+            .child(SLOT_LIST)
+            .and_then(|list| list.child(SLOT_ENTRY))
+            .and_then(|entry| entry.child(SLOT_ITEM))
+            .and_then(|item| item.child(DYE))
+            .expect("dye");
+        let shown: Vec<u8> = DYE_COLORS
+            .iter()
+            .map(|name| dye.child(*name).expect("color").value[0])
+            .collect();
+        assert_eq!(shown, [4, 0, 184, 7]);
     }
 
     #[test]

@@ -688,10 +688,12 @@ async fn catalog<E: EntitlementStore>(
     let mount_offers = mounts.iter().map(|mount| {
         let entitlement = &mount.unlock.entitlement;
         let got = held.iter().any(|held| held.entitlement == *entitlement);
-        let price = Price {
-            cost: settings.price(entitlement),
-            listed: settings.list_price(entitlement),
-        };
+        // No discount on a mount: the game's own horse shop screen stops at one
+        // (`vendorshopitem.luac` `UpdateDiscount` divides two globals that nothing sets), so the
+        // name of the tile and the rest of its row stayed the screen's filler (the user,
+        // 2026-12-28).
+        let cost = settings.price(entitlement);
+        let price = Price { cost, listed: cost };
         offer(&OfferShape::mount(mount), price, u32::from(got))
     });
     let token_offers = tokens.iter().map(|token| {
@@ -819,7 +821,6 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::config::DEFAULT_MOUNT_PRICE;
     use crate::memory::MemoryEntitlements;
 
     const ACCOUNT: Uuid = Uuid::from_u128(0x5eed);
@@ -978,8 +979,11 @@ mod tests {
         assert_eq!(bear["entitlements"][0]["type"], DURABLE);
         let price = &bear["virtualCurrencyPrices"][0];
         assert_eq!(price["salesPriceWithDiscount"], 0, "the store is free");
-        assert_eq!(price["originalPrice"], DEFAULT_MOUNT_PRICE);
-        assert_eq!(price["discountPercentage"], FREE_DISCOUNT);
+        assert_eq!(
+            price["originalPrice"], 0,
+            "no discount: the horse shop stops at one"
+        );
+        assert_eq!(price["discountPercentage"], 0);
         assert_eq!(price["currencyId"], STORE_CURRENCY);
         assert_eq!(bear["inGameCurrencyPrices"][0]["salesPriceWithDiscount"], 0);
         assert_eq!(offers[1]["acquisitionCount"], 0, "not got yet");

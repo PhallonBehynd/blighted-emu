@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use nw_bus::{
-    BusId, CellTable, MOB_STATES, ScriptLog, ScriptLogLine, SimHeartbeat, SimSnapshot, SnapMob,
-    SnapPlayer,
+    BlockLoad, BusId, CellTable, LayerId, MOB_STATES, Point, RunningInstance, SimHeartbeat,
+    SimSnapshot, SnapMob, SnapPlayer,
 };
 use nw_common::prometheus::Scrape;
 use nw_common::sim_metrics::{METRIC_TICK_SECONDS, ONE_TICK_SECONDS};
@@ -17,13 +17,13 @@ use rep_gateway::server::{
 };
 use serde::Serialize;
 use sim::server::METRIC_BUNDLE_MEMBERS;
+use sim::wire_counts::{METRIC_WIRE_COUNTS_SINCE, METRIC_WIRE_MESSAGES, TYPE_LABEL, WAY_LABEL};
+use uuid::Uuid;
 
 use crate::config::SimSilence;
 
 /// Events the log keeps.
 pub const EVENTS_KEPT: usize = 200;
-/// Script run log lines kept for the script editor.
-pub const SCRIPT_LINES_KEPT: usize = 500;
 /// The tick quantile of the p99 tile.
 const P99: f64 = 0.99;
 const MS_PER_SECOND: f64 = 1_000.0;
@@ -72,6 +72,25 @@ pub struct SimView {
     pub players: u32,
     /// Players it takes at most.
     pub max_players: u32,
+    /// The level it runs (its world-file folder name).
+    pub level: String,
+    /// The layer it runs; `None` for a sim that all layers share.
+    pub layer: Option<LayerId>,
+    /// The players in each block it runs.
+    pub blocks: Vec<BlockLoad>,
+    /// It takes new players: its ticks are on time.
+    pub takes_players: bool,
+    /// Its late ticks of the last seconds, in thousandths.
+    pub late_permille: u32,
+    /// It has the instance role (an expedition, trial or other instance sim).
+    pub instance_role: bool,
+    /// The instance it runs, when it runs one.
+    pub instance: Option<Uuid>,
+    /// The game mode of that instance (for example `QuestGawain`).
+    pub game_mode: Option<String>,
+    /// A complete snapshot of it is shown: without one, its players are not in the lists and
+    /// GM commands cannot find them (its `admin.snapshot_interval_ms` is 0).
+    pub snapshots: bool,
 }
 
 /// One metrics page.
@@ -98,6 +117,11 @@ pub struct PlayerView {
     pub bot: bool,
     /// Its sim.
     pub sim: String,
+    /// The layer it plays on; `None` on a sim that all layers share.
+    pub layer: Option<LayerId>,
+    /// The game mode of the instance its sim runs (for example `QuestGawain`); `None` on an
+    /// open-map or tutorial sim.
+    pub game_mode: Option<String>,
     /// East.
     pub x: f32,
     /// North.
@@ -175,12 +199,28 @@ struct SimEntry {
     players: u32,
     max_players: u32,
     last_seen_ms: u64,
+    level: String,
+    layer: Option<LayerId>,
+    blocks: Vec<BlockLoad>,
+    takes_players: bool,
+    late_permille: u32,
+    instance_role: bool,
+    running: Option<RunningInstance>,
+}
+
+impl SimEntry {
+    fn game_mode(&self) -> Option<String> {
+        self.running
+            .as_ref()
+            .map(|running| running.game_mode.clone())
+    }
 }
 
 /// The newest complete snapshot of one sim, and the parts of a newer one.
 #[derive(Debug, Clone, Default)]
 struct Snapshots {
     shown_ms: Option<u64>,
+    layer: Option<LayerId>,
     players: Vec<SnapPlayer>,
     mobs: Vec<SnapMob>,
     counts: Option<[u32; MOB_STATES]>,
@@ -197,6 +237,17 @@ struct Page {
     delta: Option<(f64, Scrape)>,
 }
 
+/// The wire message counts of the sims, from their metrics pages (`sim::wire_counts`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WireTotals {
+    /// The metrics pages that show counts.
+    pub pages: Vec<String>,
+    /// The earliest sim start the counts run from.
+    pub since_unix_ms: Option<u64>,
+    /// The sum of every page, by `way` and `type` label.
+    pub counts: BTreeMap<(String, String), u64>,
+}
+
 /// The live state.
 #[derive(Debug, Default)]
 pub struct LiveState {
@@ -210,38 +261,9 @@ pub struct LiveState {
     bot_prefixes: Vec<String>,
     /// A sim silent for longer than this has left.
     silence: SimSilence,
-    script_lines: VecDeque<ScriptLineView>,
-}
-
-/// One script run log line with the sim that ran it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ScriptLineView {
-    /// The sim.
-    pub sim: String,
-    /// The line.
-    #[serde(flatten)]
-    pub line: ScriptLogLine,
 }
 
 impl LiveState {
-    /// The run log lines of a sim; the newest [`SCRIPT_LINES_KEPT`] stay.
-    pub fn script_log(&mut self, log: ScriptLog) {
-        for line in log.lines {
-            if self.script_lines.len() == SCRIPT_LINES_KEPT {
-                self.script_lines.pop_front();
-            }
-            self.script_lines.push_back(ScriptLineView {
-                sim: log.sim.to_string(),
-                line,
-            });
-        }
-    }
-
-    /// The kept run log lines, oldest first.
-    pub fn script_lines(&self) -> Vec<ScriptLineView> {
-        self.script_lines.iter().cloned().collect()
-    }
-
     /// An empty state that marks players whose names start with one of `bot_prefixes` as bots,
     /// and drops a sim after `silence` without a heartbeat.
     pub fn new(bot_prefixes: Vec<String>, silence: SimSilence) -> Self {
@@ -265,6 +287,13 @@ impl LiveState {
             players: beat.players,
             max_players: beat.max_players,
             last_seen_ms: now_ms,
+            level: beat.level,
+            layer: beat.layer,
+            blocks: beat.blocks,
+            takes_players: beat.takes_players,
+            late_permille: beat.late_permille,
+            instance_role: beat.instance.is_some(),
+            running: beat.instance.and_then(|instance| instance.running),
         };
         match self.sims.insert(beat.id.clone(), entry) {
             None => self.event(format!("sim {} joined", beat.id), now_ms),
@@ -310,13 +339,14 @@ impl LiveState {
             .map(|(sim, _)| sim.clone())
     }
 
-    /// Whether a sim's newest snapshot holds a player named `name` (any letter case: a world's
-    /// character names differ in more than case).
-    pub fn has_player_named(&self, name: &str) -> bool {
+    /// The entity of the player named `name` in a sim's newest snapshot (any letter case: a
+    /// world's character names differ in more than case).
+    pub fn player_named(&self, name: &str) -> Option<u64> {
         self.snapshots
             .values()
             .flat_map(|snapshots| &snapshots.players)
-            .any(|player| player.name.eq_ignore_ascii_case(name))
+            .find(|player| player.name.eq_ignore_ascii_case(name))
+            .map(|player| player.entity)
     }
 
     /// The sim whose newest snapshot holds the awake mob `entity`.
@@ -327,29 +357,29 @@ impl LiveState {
             .map(|(sim, _)| sim.clone())
     }
 
-    /// Where the player `entity` is in its sim's newest snapshot.
-    pub fn player_position(&self, entity: u64) -> Option<[f32; 3]> {
-        self.snapshots
-            .values()
-            .flat_map(|snapshots| &snapshots.players)
-            .find(|player| player.entity == entity)
-            .map(|player| [player.x, player.y, player.z])
+    /// Where the player `entity` is in its sim's newest snapshot, and on which layer (`None` on a
+    /// sim that all layers share).
+    pub fn player_place(&self, entity: u64) -> Option<(Point, Option<LayerId>)> {
+        self.snapshots.values().find_map(|snapshots| {
+            let player = snapshots
+                .players
+                .iter()
+                .find(|player| player.entity == entity)?;
+            let at = Point {
+                x: player.x,
+                y: player.y,
+                z: player.z,
+            };
+            Some((at, snapshots.layer))
+        })
     }
 
-    /// The sim that owns the cell of (`x`, `y`) in the newest cell table.
-    pub fn sim_at(&self, x: f32, y: f32) -> Option<BusId> {
-        let table = self.table.as_ref()?;
-        if !(x >= 0.0 && y >= 0.0 && table.cell_size_m > 0.0) {
-            return None;
-        }
-        let column = (x / table.cell_size_m) as u32;
-        let row = (y / table.cell_size_m) as u32;
-        if column >= table.columns || row >= table.rows {
-            return None;
-        }
-        let index = row as usize * table.columns as usize + column as usize;
-        let slot = (*table.owners.get(index)?)?;
-        table.sims.get(usize::from(slot)).map(|sim| sim.id.clone())
+    /// The sim that runs `point` on `layer` in the newest cell table.
+    pub fn sim_at(&self, layer: LayerId, point: Point) -> Option<BusId> {
+        self.table
+            .as_ref()?
+            .sim_at(layer, point)
+            .map(|sim| sim.id.clone())
     }
 
     /// The director's cell table; a new version is an event.
@@ -385,6 +415,7 @@ impl LiveState {
             let parts: Vec<SimSnapshot> = entry.pending.drain(..).flatten().collect();
             entry.pending_ms = None;
             entry.shown_ms = Some(time_ms);
+            entry.layer = parts.first().and_then(|part| part.layer);
             entry.counts = parts.iter().find_map(|part| part.mob_counts);
             entry.players = parts.iter().flat_map(|part| part.players.clone()).collect();
             entry.mobs = parts.into_iter().flat_map(|part| part.awake_mobs).collect();
@@ -447,6 +478,42 @@ impl LiveState {
         }
     }
 
+    /// The wire message counts of the newest scrape of every page that is up and shows them.
+    pub fn wire_totals(&self) -> WireTotals {
+        let mut totals = WireTotals::default();
+        for (url, page) in &self.pages {
+            let Some((_, scrape)) = page.last.as_ref().filter(|_| page.up) else {
+                continue;
+            };
+            let Some(since) = scrape.max(METRIC_WIRE_COUNTS_SINCE) else {
+                continue;
+            };
+            totals.pages.push(url.clone());
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a Unix time in milliseconds and message counts are whole and positive"
+            )]
+            let since = since as u64;
+            totals.since_unix_ms = Some(totals.since_unix_ms.map_or(since, |at| at.min(since)));
+            for ([way, kind], count) in
+                scrape.by_labels(METRIC_WIRE_MESSAGES, [WAY_LABEL, TYPE_LABEL])
+            {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "message counts are whole and positive"
+                )]
+                let count = count as u64;
+                *totals
+                    .counts
+                    .entry((way.to_owned(), kind.to_owned()))
+                    .or_default() += count;
+            }
+        }
+        totals
+    }
+
     /// The view for the page.
     pub fn view(&self) -> LiveView {
         let deltas: Vec<&(f64, Scrape)> = self
@@ -503,6 +570,18 @@ impl LiveState {
                     id: id.to_string(),
                     players: sim.players,
                     max_players: sim.max_players,
+                    level: sim.level.clone(),
+                    layer: sim.layer,
+                    blocks: sim.blocks.clone(),
+                    takes_players: sim.takes_players,
+                    late_permille: sim.late_permille,
+                    instance_role: sim.instance_role,
+                    instance: sim.running.as_ref().map(|running| running.instance),
+                    game_mode: sim.game_mode(),
+                    snapshots: self
+                        .snapshots
+                        .get(id)
+                        .is_some_and(|snapshots| snapshots.shown_ms.is_some()),
                 })
                 .collect(),
             metrics: self
@@ -527,11 +606,14 @@ impl LiveState {
                 .snapshots
                 .iter()
                 .flat_map(|(sim, snapshots)| {
+                    let game_mode = self.sims.get(sim).and_then(SimEntry::game_mode);
                     snapshots.players.iter().map(move |player| PlayerView {
                         entity: player.entity,
                         name: player.name.clone(),
                         bot: self.is_bot(&player.name),
                         sim: sim.to_string(),
+                        layer: snapshots.layer,
+                        game_mode: game_mode.clone(),
                         x: player.x,
                         y: player.y,
                         z: player.z,
@@ -564,38 +646,6 @@ impl LiveState {
             tick_budget_ms: ONE_TICK_SECONDS * MS_PER_SECOND,
         }
     }
-
-    /// The view for the page, with players and mobs filtered to those inside `radius_m` of the
-    /// `focus` player. `None` focus returns the unfiltered view. A `focus` id that is not a known
-    /// player returns a view with empty `players` and `mobs` and every other field unchanged.
-    pub fn view_focused(&self, focus: Option<u64>, radius_m: f32) -> LiveView {
-        let mut view = self.view();
-        let Some(focus) = focus else {
-            return view;
-        };
-        let Some([cx, cy, _cz]) = self.player_position(focus) else {
-            view.players.clear();
-            view.mobs.clear();
-            return view;
-        };
-        let radius_sq = radius_m * radius_m;
-        view.players
-            .retain(|p| squared_horizontal_distance(cx, cy, p.x, p.y) <= radius_sq);
-        view.mobs
-            .retain(|m| squared_horizontal_distance(cx, cy, m.x, m.y) <= radius_sq);
-        view
-    }
-}
-
-/// The sim's render radius in metres: how far around a player other players and mobs show on
-/// the live 3D view. Matches the retail client's awareness radius for players and mobs.
-pub const RENDER_RADIUS_M: f32 = 150.0;
-
-/// The squared horizontal distance between two points, in square metres.
-fn squared_horizontal_distance(x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
-    let dx = x1 - x2;
-    let dy = y1 - y2;
-    dx * dx + dy * dy
 }
 
 /// The average and the 99th percentile tick time of a scrape change, in milliseconds; `None`
@@ -615,32 +665,12 @@ fn ticks(delta: &Scrape) -> (Option<f64>, Option<f64>) {
 
 #[cfg(test)]
 mod tests {
-    use nw_bus::SimSlot;
+    use nw_bus::{InstanceBeat, LayerTable, SimSlot};
 
     use super::*;
 
     const NOW: u64 = 1_000_000;
 
-    #[test]
-    fn script_lines_keep_the_newest() {
-        let mut state = LiveState::default();
-        let line = |node: usize| ScriptLogLine {
-            time_ms: 1,
-            script: "s".to_owned(),
-            node: node.to_string(),
-            block: "wait".to_owned(),
-            player: None,
-            note: String::new(),
-        };
-        state.script_log(ScriptLog {
-            sim: BusId::try_from("sim-1".to_owned()).expect("id"),
-            lines: (0..=SCRIPT_LINES_KEPT).map(line).collect(),
-        });
-        let lines = state.script_lines();
-        assert_eq!(lines.len(), SCRIPT_LINES_KEPT);
-        assert_eq!(lines[0].line.node, "1", "the oldest was dropped");
-        assert_eq!(lines[0].sim, "sim-1");
-    }
     const URL: &str = "http://127.0.0.1:9102/metrics";
     const OTHER_URL: &str = "http://127.0.0.1:9104/metrics";
     const SECOND_MS: u64 = 1_000;
@@ -657,7 +687,12 @@ mod tests {
             max_players: 1000,
             level: "newworld_vitaeeterna".to_owned(),
             instance: None,
+            layer: Some(LayerId::FIRST),
+            blocks: Vec::new(),
+            takes_players: true,
+            late_permille: 0,
             mob_id_block: 1,
+            snapshot_interval_ms: 0,
         }
     }
 
@@ -692,6 +727,7 @@ mod tests {
     fn part(time_ms: u64, part: u16, parts: u16, players: &[u64]) -> SimSnapshot {
         SimSnapshot {
             sim: sim("sim-a"),
+            layer: Some(LayerId::FIRST),
             time_ms,
             part,
             parts,
@@ -717,6 +753,103 @@ mod tests {
             Some("sim-a".to_owned())
         );
         assert_eq!(state.sim_of_player(7), None);
+    }
+
+    /// Owner report 2026-12-19: a player dead in the quest trial on `inst-3` was not listed.
+    /// Every player of every sim's snapshot is listed, the dead too, with its sim and the game
+    /// mode of the instance that sim runs; a sim without a snapshot says so.
+    #[test]
+    fn players_of_an_instance_sim_are_listed_with_their_game_mode_and_dead_ones_too() {
+        const INSTANCE: Uuid = Uuid::from_u128(0x7da1);
+        const GAME_MODE: &str = "QuestGawain";
+        const DEAD: u64 = 3039;
+        const ALIVE: u64 = 5;
+        let mut state = LiveState::default();
+        state.heartbeat(beat("sim-a", 1, 1), NOW);
+        state.heartbeat(
+            SimHeartbeat {
+                layer: None,
+                instance: Some(InstanceBeat {
+                    running: Some(RunningInstance {
+                        instance: INSTANCE,
+                        game_mode: GAME_MODE.to_owned(),
+                        members: Vec::new(),
+                        players: 1,
+                        empty_for_ms: None,
+                        open_for_ms: 0,
+                        phase: 0,
+                        capacity: 1,
+                        ends_at_ms: None,
+                        war: None,
+                        run_ended: false,
+                    }),
+                }),
+                ..beat("inst-3", 1, 1)
+            },
+            NOW,
+        );
+        state.heartbeat(
+            SimHeartbeat {
+                layer: None,
+                instance: Some(InstanceBeat { running: None }),
+                ..beat("inst-4", 1, 0)
+            },
+            NOW,
+        );
+        state.snapshot_part(part(NOW, 0, 1, &[ALIVE]));
+        let view = state.view();
+        assert!(
+            !sim_of_view(&view, "inst-3").snapshots,
+            "no snapshot of inst-3 yet"
+        );
+        let free = sim_of_view(&view, "inst-4");
+        assert!(free.instance_role);
+        assert_eq!(free.game_mode, None, "a free instance sim");
+        state.snapshot_part(SimSnapshot {
+            sim: sim("inst-3"),
+            layer: None,
+            players: vec![SnapPlayer {
+                dead: true,
+                ..player(DEAD)
+            }],
+            ..part(NOW, 0, 1, &[])
+        });
+        let view = state.view();
+        let trial = sim_of_view(&view, "inst-3");
+        assert!(trial.snapshots && trial.instance_role);
+        assert_eq!(
+            (trial.instance, trial.game_mode.as_deref()),
+            (Some(INSTANCE), Some(GAME_MODE))
+        );
+        let dead = view
+            .players
+            .iter()
+            .find(|player| player.entity == DEAD)
+            .expect("the dead player is listed");
+        assert!(dead.dead);
+        assert_eq!(
+            (dead.sim.as_str(), dead.game_mode.as_deref()),
+            ("inst-3", Some(GAME_MODE))
+        );
+        let open = view
+            .players
+            .iter()
+            .find(|player| player.entity == ALIVE)
+            .expect("the open-world player");
+        assert_eq!(
+            (open.sim.as_str(), open.game_mode.as_deref()),
+            ("sim-a", None)
+        );
+        assert_eq!(
+            state.sim_of_player(DEAD).map(|sim| sim.to_string()),
+            Some("inst-3".to_owned()),
+            "GM commands find the dead player's instance sim"
+        );
+        assert!(state.player_named(&format!("Player{DEAD}")).is_some());
+    }
+
+    fn sim_of_view<'a>(view: &'a LiveView, id: &str) -> &'a SimView {
+        view.sims.iter().find(|sim| sim.id == id).expect("sim")
     }
 
     #[test]
@@ -860,6 +993,36 @@ mod tests {
     }
 
     #[test]
+    fn wire_totals_add_the_pages_that_show_them() {
+        let page = |since: u64, handled: u64| {
+            format!(
+                "sim_wire_counts_since_unix_ms {since}\n\
+                 sim_wire_messages_total{{way=\"handled\",type=\"1589\"}} {handled}\n\
+                 sim_wire_messages_total{{way=\"sent\",type=\"2071\"}} 3\n"
+            )
+        };
+        let mut state = LiveState::default();
+        assert_eq!(state.wire_totals(), WireTotals::default());
+        state.scrape(URL, Ok(Scrape::parse(&page(2_000, 5))), NOW);
+        state.scrape(OTHER_URL, Ok(Scrape::parse(&page(1_000, 7))), NOW);
+        state.scrape(
+            "http://127.0.0.1:9100/metrics",
+            Ok(Scrape::parse(&tick_text(1.0, 1, 1))),
+            NOW,
+        );
+        let totals = state.wire_totals();
+        assert_eq!(totals.pages, vec![URL.to_owned(), OTHER_URL.to_owned()]);
+        assert_eq!(totals.since_unix_ms, Some(1_000));
+        assert_eq!(
+            totals.counts[&("handled".to_owned(), "1589".to_owned())],
+            12
+        );
+        assert_eq!(totals.counts[&("sent".to_owned(), "2071".to_owned())], 6);
+        state.scrape(URL, Err("connection refused".to_owned()), NOW + SECOND_MS);
+        assert_eq!(state.wire_totals().pages, vec![OTHER_URL.to_owned()]);
+    }
+
+    #[test]
     fn rates_come_from_counter_deltas() {
         let counters = |packets: u64, bytes: u64, members: u64| {
             format!(
@@ -926,27 +1089,36 @@ mod tests {
     #[test]
     fn the_sim_of_a_point_comes_from_the_cell_table() {
         let mut state = LiveState::default();
-        assert_eq!(state.sim_at(10.0, 10.0), None, "no table yet");
+        let second = LayerId::try_from(2).expect("layer");
+        let at = |state: &LiveState, layer, x| state.sim_at(layer, Point { x, y: 10.0, z: 0.0 });
+        assert_eq!(at(&state, LayerId::FIRST, 10.0), None, "no table yet");
         let slot = |name: &str| SimSlot {
             id: sim(name),
             generation: 1,
         };
+        let layer = |layer, owners| LayerTable {
+            layer,
+            owners,
+            closed: Vec::new(),
+            full: false,
+            players: 0,
+        };
         state.table(
             CellTable {
-                version: 1,
-                cell_size_m: 1024.0,
-                columns: 2,
-                rows: 1,
-                sims: vec![slot("sim-a"), slot("sim-b")],
-                owners: vec![Some(0), Some(1)],
-                maintenance_left_ms: None,
+                sims: vec![slot("sim-a"), slot("sim-b"), slot("sim-c")],
+                blocks: vec![0, 1],
+                layers: vec![
+                    layer(LayerId::FIRST, vec![Some(0), Some(1)]),
+                    layer(second, vec![Some(2), Some(2)]),
+                ],
+                ..CellTable::one_sim(slot("sim-a"), (2, 1), 1024.0)
             },
             NOW,
         );
-        assert_eq!(state.sim_at(10.0, 10.0), Some(sim("sim-a")));
-        assert_eq!(state.sim_at(1500.0, 10.0), Some(sim("sim-b")));
-        assert_eq!(state.sim_at(3000.0, 10.0), None, "off the grid");
-        assert_eq!(state.sim_at(-1.0, 10.0), None);
+        assert_eq!(at(&state, LayerId::FIRST, 10.0), Some(sim("sim-a")));
+        assert_eq!(at(&state, LayerId::FIRST, 1500.0), Some(sim("sim-b")));
+        assert_eq!(at(&state, second, 1500.0), Some(sim("sim-c")));
+        assert_eq!(at(&state, second, 3000.0), None, "off the grid");
     }
 
     #[test]
@@ -955,21 +1127,25 @@ mod tests {
         state.snapshot_part(part(NOW, 0, 1, &[5]));
         assert_eq!(state.sim_of_mob(100), Some(sim("sim-a")));
         assert_eq!(state.sim_of_mob(9), None);
-        assert_eq!(state.player_position(5), Some([1.0, 2.0, 3.0]));
-        assert_eq!(state.player_position(6), None);
+        let at = Point {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        };
+        assert_eq!(state.player_place(5), Some((at, Some(LayerId::FIRST))));
+        assert_eq!(state.player_place(6), None);
     }
 
     #[test]
     fn a_table_change_is_an_event_and_is_shown() {
         let mut state = LiveState::default();
+        let slot = SimSlot {
+            id: sim("sim-a"),
+            generation: 1,
+        };
         let table = CellTable {
             version: 3,
-            cell_size_m: 1024.0,
-            columns: 2,
-            rows: 1,
-            sims: Vec::new(),
-            owners: vec![None, None],
-            maintenance_left_ms: None,
+            ..CellTable::one_sim(slot, (2, 1), 1024.0)
         };
         state.table(table.clone(), NOW);
         state.table(table, NOW);

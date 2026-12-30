@@ -23,6 +23,7 @@ use nw_messages::{GearExtras, GearItem, ItemLook, OpenContainer};
 use uuid::Uuid;
 
 use super::{Gear, ItemReason, MAX_STACK_QUANTITY, Stack, fits, instance_id, stack};
+use crate::world::progression::SetMasteries;
 
 /// Most slots of a container: the bag and a storage list a fixed array of 500 (paperdoll-
 /// inventory note, section 7; retail bags of 190 to 406 slots grew one slot per new stack).
@@ -94,6 +95,8 @@ struct SavedSet {
     items: Vec<(u32, [u8; RAW_ID_LEN])>,
     /// The attribute points saved with it.
     attributes: Vec<(u32, u32)>,
+    /// The weapon masteries saved with it.
+    masteries: SetMasteries,
 }
 
 /// What the second container shows.
@@ -135,6 +138,8 @@ pub(super) struct Holdings {
     hidden_skins: BTreeMap<u32, bool>,
     /// What the second container shows; `None` before anything was opened.
     opened: Option<Opened>,
+    /// The loadout swaps, which others see (3183 `loadoutSwapIncrement`).
+    loadout_swaps: u8,
 }
 
 /// The storage id under which a save and a handoff hold the stacks of the saved loadouts
@@ -239,6 +244,11 @@ fn take_out(
 }
 
 impl Stack {
+    /// Whether it is an unlocked stack of item `item_id` (any case).
+    fn is_free(&self, item_id: &str) -> bool {
+        !self.item.locked && self.item_id.eq_ignore_ascii_case(item_id)
+    }
+
     /// What it keeps over a save and a handoff.
     pub(super) fn state(&self) -> ItemState {
         ItemState {
@@ -440,7 +450,7 @@ impl Gear {
                 self.unsaved = true;
             }
         }
-        // A stack that a set names leaves its storage chest too (player report, 2026-12-27: weapons
+        // A stack that a set names leaves its storage chest too (a player, 2026-12-27: weapons
         // of a set lay in the chest of Monarch's Bluffs; the set could not be put on, and an item
         // taken out of the set seemed gone).
         let mut touched = Vec::new();
@@ -551,6 +561,7 @@ impl Gear {
             .collect();
         GearExtras {
             bag_carry_bonus: self.carry_bonus,
+            loadout_swaps: self.holdings.loadout_swaps,
             listed,
             loadouts,
             loadout_panel_open: self.holdings.panel_open,
@@ -752,7 +763,7 @@ impl Gear {
                     index,
                     name: set.name.clone(),
                     items: set.items.clone(),
-                    attributes: set.attributes.clone(),
+                    attributes: set.masteries.beside(&set.attributes),
                 })
                 .collect(),
             hidden_skins: self
@@ -795,12 +806,14 @@ impl Gear {
             }
         }
         for saved in &inventory.loadouts {
+            let (attributes, masteries) = SetMasteries::split(&saved.attributes);
             let set = self.loadout_mut(saved.index);
             if let Some(set) = set {
                 *set = SavedSet {
                     name: saved.name.clone(),
                     items: saved.items.clone(),
-                    attributes: saved.attributes.clone(),
+                    attributes,
+                    masteries,
                 };
             }
         }
@@ -822,6 +835,7 @@ impl Gear {
                 name: format!("{LOADOUT_NAME_PREFIX}{next}"),
                 items: Vec::new(),
                 attributes: Vec::new(),
+                masteries: SetMasteries::default(),
             });
         }
         self.holdings.loadouts.get_mut(position)
@@ -1319,6 +1333,54 @@ impl Gear {
             .collect()
     }
 
+    /// How many of `item_id` (any case) the bag holds, `with_storage` also all the storage chests:
+    /// their locked stacks count not, as in the client's crafting list.
+    pub(in crate::world) fn held_count(&self, item_id: &str, with_storage: bool) -> u32 {
+        let stored = self
+            .holdings
+            .storages
+            .values()
+            .flatten()
+            .flatten()
+            .filter(|stack| with_storage && stack.is_free(item_id))
+            .map(|stack| stack.item.quantity)
+            .fold(0_u32, u32::saturating_add);
+        self.bag_count(item_id).saturating_add(stored)
+    }
+
+    /// Takes up to `quantity` of `item_id` (any case) out of the storage chests in a change of sync
+    /// reason `sync`, emptying the slots of the stacks it uses up.
+    pub(in crate::world) fn take_stored(
+        &mut self,
+        item_id: &str,
+        (quantity, sync): (u32, u8),
+        why: ItemReason,
+    ) {
+        let mut left = quantity;
+        for (storage, slots) in &mut self.holdings.storages {
+            for slot in slots.iter_mut() {
+                let Some(stack) = slot
+                    .as_mut()
+                    .filter(|stack| left > 0 && stack.is_free(item_id))
+                else {
+                    continue;
+                };
+                let taken = left.min(stack.item.quantity);
+                stack.item.quantity -= taken;
+                stack.reason = sync;
+                left -= taken;
+                if stack.item.quantity == 0 {
+                    *slot = None;
+                }
+                self.holdings.storages_changed.insert(*storage);
+            }
+        }
+        if left < quantity {
+            self.touched();
+            self.note_items(why, item_id, -i64::from(quantity - left));
+        }
+    }
+
     /// The total quantity of each item over every storage chest of the player, by item id.
     pub(in crate::world) fn stored_totals(&self) -> BTreeMap<String, u32> {
         let mut totals = BTreeMap::new();
@@ -1341,14 +1403,6 @@ impl Gear {
             .filter(|stack| stack.item_id.eq_ignore_ascii_case(item_id))
             .fold(0_u32, |sum, stack| sum.saturating_add(stack.item.quantity));
         self.bag_count(item_id).saturating_add(stored)
-    }
-
-    /// Takes `quantity` of `item_id` (any case) for a craft: out of the bag first, the
-    /// rest out of the storage chests; whether they held that many (it changes
-    /// nothing when not).
-    pub(in crate::world) fn take_for_craft(&mut self, item_id: &str, quantity: u32) -> bool {
-        let sync = nw_messages::items::SYNC_CRAFT_USED;
-        self.take_with_storage(item_id, (quantity, sync), ItemReason::Craft)
     }
 
     /// [`Gear::take_for_craft`] for another use `why`, shown in the bag as `sync`.
@@ -1580,6 +1634,48 @@ impl Gear {
         Ok(item_id)
     }
 
+    /// Wears `quantity` of `item` with its own `values`, a stack of a bag of dropped items, in
+    /// paperdoll slot `slot_id` (1461): the item worn there, which goes into that bag.
+    pub(in crate::world) fn equip_dropped(
+        &mut self,
+        kits: &StarterKits,
+        slot_id: u32,
+        (item, quantity, values): (&KitItem, u32, Option<&ItemState>),
+    ) -> Result<Option<MovedStack>, ItemRefusal> {
+        if !fits(item.slot, slot_id) {
+            return Err(ItemRefusal::WrongSlot);
+        }
+        let locked = self
+            .worn_stacks()
+            .any(|(worn, stack)| worn == slot_id && stack.item.locked);
+        if locked {
+            return Err(ItemRefusal::Locked);
+        }
+        let made = match values {
+            Some(values) => self.restored_stack(kits, item, quantity, values),
+            None => self.new_stack(item, quantity),
+        };
+        let mut taken = self.own_instance(made);
+        if taken.bind_on_equip {
+            taken.item.bound = true;
+        }
+        let off = self.take_off(slot_id).map(|off| off.moved());
+        self.put_on(slot_id, taken);
+        self.touched();
+        self.note_items(ItemReason::Drop, &item.item_id, i64::from(quantity));
+        if let Some(off) = &off {
+            self.note_items(ItemReason::Drop, &off.item_id, -i64::from(off.quantity));
+        }
+        Ok(off)
+    }
+
+    /// The instance id of the item worn in paperdoll slot `slot_id`.
+    pub(in crate::world) fn worn_instance(&self, slot_id: u32) -> Option<[u8; RAW_ID_LEN]> {
+        self.worn_stacks()
+            .find(|(worn, _)| *worn == slot_id)
+            .map(|(_, stack)| stack.item.instance)
+    }
+
     /// Takes the item of instance `instance` worn in paperdoll slot `slot_id` off into the open
     /// storage chest (2950).
     pub(in crate::world) fn unequip_to_storage(
@@ -1590,13 +1686,7 @@ impl Gear {
         if !has_room(self.open_slots()?) {
             return Err(ItemRefusal::Full);
         }
-        let worn = self.worn.iter().any(|(worn, stack)| {
-            *worn == slot_id
-                && stack
-                    .as_ref()
-                    .is_some_and(|stack| stack.item.instance == instance)
-        });
-        if !worn {
+        if self.worn_instance(slot_id) != Some(instance) {
             return Err(ItemRefusal::NoSuchItem);
         }
         let off = self.take_off(slot_id).ok_or(ItemRefusal::NoSuchItem)?;
@@ -1713,6 +1803,15 @@ impl Gear {
             .unwrap_or_default()
     }
 
+    /// The weapon masteries saved with loadout `index`; none without it.
+    pub(in crate::world) fn loadout_masteries(&self, index: u8) -> SetMasteries {
+        index
+            .checked_sub(1)
+            .and_then(|position| self.holdings.loadouts.get(usize::from(position)))
+            .map(|set| set.masteries.clone())
+            .unwrap_or_default()
+    }
+
     /// Opens or closes the loadout panel (5578).
     pub(in crate::world) fn set_loadout_panel(&mut self, open: bool) {
         if std::mem::replace(&mut self.holdings.panel_open, open) != open {
@@ -1757,7 +1856,12 @@ impl Gear {
     }
 
     /// Saves the worn items as loadout `index` (5542) with the attribute points `attributes`.
-    pub(in crate::world) fn save_to_loadout(&mut self, index: u8, attributes: Vec<(u32, u32)>) {
+    pub(in crate::world) fn save_to_loadout(
+        &mut self,
+        index: u8,
+        attributes: Vec<(u32, u32)>,
+        masteries: SetMasteries,
+    ) {
         let items: Vec<(u32, [u8; RAW_ID_LEN])> = self
             .worn
             .iter()
@@ -1766,6 +1870,7 @@ impl Gear {
         if let Some(set) = self.loadout_mut(index) {
             set.items = items;
             set.attributes = attributes;
+            set.masteries = masteries;
             self.settle_keys();
             self.touched();
         }
@@ -1895,11 +2000,21 @@ impl Gear {
             all &= equipped;
         }
         self.settle_keys();
+        // Each switch counts, and the paperdoll goes out with the new count (Observed:
+        // `Hiveloadouts`, the switches at 47775 and 99839 ms gave `loadoutSwapIncrement` 1 and 2
+        // about 50 ms later).
+        self.holdings.loadout_swaps = self.holdings.loadout_swaps.wrapping_add(1);
+        self.changed = true;
         if all {
             loadout_status::CHANGE_SUCCESS
         } else {
             loadout_status::CHANGE_FAILURE_GENERIC
         }
+    }
+
+    /// The loadout swaps so far ([`Holdings::loadout_swaps`]).
+    pub(in crate::world) const fn loadout_swaps(&self) -> u8 {
+        self.holdings.loadout_swaps
     }
 }
 
@@ -2368,7 +2483,7 @@ mod tests {
         // Each set keeps its own attribute points and name.
         let points = |index: u8| vec![(2, 100 + u32::from(index)), (0, 5)];
         for index in 1..=FREE_LOADOUTS {
-            gear.save_to_loadout(index, points(index));
+            gear.save_to_loadout(index, points(index), SetMasteries::default());
         }
         gear.rename_loadout(2, "Mining".to_owned());
         let sent = gear.extras().loadouts;
@@ -2430,12 +2545,26 @@ mod tests {
             loadout_status::CHANGE_FAILURE_INDEX
         );
         gear.rename_loadout(LOADOUT, "HiveshadowMMO".to_owned());
-        gear.save_to_loadout(LOADOUT, vec![(0, 150)]);
+        let masteries = SetMasteries {
+            points: vec![(77, 1)],
+            slots: vec![(77, 2)],
+        };
+        gear.save_to_loadout(LOADOUT, vec![(0, 150)], masteries.clone());
+        assert_eq!(gear.loadout_masteries(LOADOUT), masteries);
+        let shown = &gear.extras().loadouts[usize::from(LOADOUT) - 1];
+        assert_eq!(
+            shown.extra,
+            [(0, 150)],
+            "the client gets the attributes alone"
+        );
         let saved = gear.inventory();
         let set = &saved.loadouts[usize::from(LOADOUT) - 1];
         assert_eq!(set.name, "HiveshadowMMO");
         assert_eq!(set.items.len(), 2, "the chest and the staff");
-        assert_eq!(set.attributes, [(0, 150)]);
+        assert_eq!(
+            SetMasteries::split(&set.attributes),
+            (vec![(0, 150)], masteries)
+        );
         assert_eq!(
             gear.clear_loadout(LOADOUT),
             Some(loadout_status::UNEQUIP_ALL_UPDATE_LINKED)
@@ -2613,7 +2742,7 @@ mod tests {
         assert!(gear.inventory().stored.is_empty());
         assert_eq!(gear.remove_from_loadout(LOADOUT, key, WRONG_SLOT), None);
         // Put on from the set, its worn item goes into its own set, not into the bag.
-        gear.save_to_loadout(1, Vec::new());
+        gear.save_to_loadout(1, Vec::new(), SetMasteries::default());
         let bag_slot = gear
             .bag
             .iter()
@@ -2645,6 +2774,47 @@ mod tests {
         assert_eq!(gear.worn_item(slot::MAIN_HAND_OPTION_1), Some(SWORD));
         assert!(!in_bag(&gear), "the staff is in its set again");
         assert_eq!(gear.stacks().count(), count, "no item came or went");
+    }
+
+    #[test]
+    fn each_loadout_switch_counts_and_the_paperdoll_sends_the_count() {
+        let mut gear = gear();
+        let staff = bag_instance(&gear, STAFF);
+        gear.add_to_loadouts(LOCATION_BAG, 0, staff, slot::MAIN_HAND_OPTION_1, &[LOADOUT]);
+        let swaps_sent = |gear: &Gear| {
+            gear.states()
+                .paperdoll
+                .public
+                .and_then(|public| public.loadout_swaps)
+        };
+        assert_eq!(
+            swaps_sent(&gear),
+            None,
+            "retail cards send no count before a swap"
+        );
+        let _ = gear.take_change();
+        gear.switch_loadout(LOADOUT, none_disabled);
+        assert_eq!(gear.loadout_swaps(), 1);
+        assert_eq!(
+            gear.take_change()
+                .and_then(|change| change.paperdoll.public)
+                .and_then(|public| public.loadout_swaps),
+            Some(1)
+        );
+        // The same loadout again moves no item and still counts (Inferred: the client's
+        // switch sends the call each time).
+        gear.switch_loadout(LOADOUT, none_disabled);
+        assert_eq!(
+            gear.take_change()
+                .and_then(|change| change.paperdoll.public)
+                .and_then(|public| public.loadout_swaps),
+            Some(2)
+        );
+        assert_eq!(
+            gear.switch_loadout(LOADOUT + 1, none_disabled),
+            loadout_status::CHANGE_FAILURE_INDEX
+        );
+        assert_eq!(gear.loadout_swaps(), 2, "a missing loadout is no swap");
     }
 
     #[test]

@@ -1,33 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! One join (M5 spec section 3.1): for a login, end and save the character's old session on
 //! every sim ([`release_old_session`]); then check the account, load the position, the items, the
-//! quests and the progression, read the account's admin rank, take an entity number, and ask the
-//! owner of the cell to take the player.
+//! quests and the progression, read the account's admin rank, take an entity number, choose the
+//! player's layer ([`crate::layers`]), and ask the sim that runs the place there to take the
+//! player.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nw_bus::{
-    AccountBalances, Admit, AdmitReply, Bus, BusId, CarriedItem, CarriedMount, HomeRecord,
-    HousingItem, InstanceStay, ItemLookState, ItemPlace, ItemState, Join, LootLimitCount,
-    MOB_ENTITY_BASE, OwnedHome, PlacedCamp, PlayerArena, PlayerInventory, PlayerMounts,
-    PlayerProgression, PlayerQuests, PlayerTravel, Point, QuestRun, Release, ReleaseReply,
-    SavedLoadout, SimSlot, StaffHolds, StoredItem, StoredPoint, subject,
+    AccountBalances, Admit, AdmitReply, Bus, BusId, CarriedItem, CarriedMount, Companions,
+    CompanionsQuery, HomeRecord, HousingItem, InstanceStay, ItemLookState, ItemPlace, ItemState,
+    Join, LayerAnswer, LayerAsk, LayerId, LayerWish, LootLimitCount, MOB_ENTITY_BASE, OwnedHome,
+    PlacedCamp, PlayerArena, PlayerInventory, PlayerMounts, PlayerProgression, PlayerQuests,
+    PlayerTravel, Point, QuestRun, Release, ReleaseReply, SavedLoadout, SimSlot, StaffHolds,
+    StoredItem, StoredPoint, subject,
 };
+use nw_common::time::unix_ms;
 use nw_db::{
     AdminRank, PgPool, SEASON_PASS_PROGRESSION, SavedAccountSeason, SavedArena, SavedInventory,
-    SavedItem, SavedItemRolls, SavedMounts, SavedPlace, SavedPosition, SavedProgression,
-    SavedQuests, SavedStatusEffect, SavedTravel, account_by_id, account_consumables,
-    account_entitlements, account_holds, account_season, admin_rank, character_by_id,
-    character_inventory, character_items, character_position, character_progression,
-    character_quests, next_entity_number, shop_purchases_of, wallet,
+    SavedItem, SavedItemRolls, SavedLayer, SavedMounts, SavedPlace, SavedPosition,
+    SavedProgression, SavedQuests, SavedStatusEffect, SavedTravel, account_by_id,
+    account_consumables, account_entitlements, account_holds, account_season, admin_rank,
+    character_by_id, character_inventory, character_items, character_layer, character_position,
+    character_progression, character_quests, next_entity_number, save_character_layer,
+    shop_purchases_of, wallet,
 };
 use nw_login::look::{saved_backstory, saved_look};
 use nw_sim_core::{Position, TUTORIAL_FOLDER, TUTORIAL_START};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+use crate::blocks::Assignment;
 use crate::instances::InstanceTable;
-use crate::sims::Assignment;
+use crate::layers::{Arrival, NoLayer, Preferences, may_move, place, player_layer};
 
 /// Longest wait for one read of an account's admin rank, age and store entitlements.
 const RANK_READ_TIMEOUT: Duration = Duration::from_millis(300);
@@ -38,6 +43,9 @@ const RANK_READ_TIMEOUT: Duration = Duration::from_millis(300);
 const ACCOUNT_READ_ATTEMPTS: u32 = 3;
 const ACCOUNT_READ_PAUSE: Duration = Duration::from_millis(100);
 const SECONDS_PER_HOUR: i64 = 3_600;
+/// Longest wait for the social service to say where a character's group and friends play; a login
+/// without the answer goes by its ping. It runs beside the release of the old session.
+const COMPANIONS_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// The handoff count and the bundle sequence of a new player.
 const NEW_PLAYER_COUNT: u64 = 0;
@@ -55,6 +63,8 @@ pub struct JoinContext {
     pub admit_timeout: Duration,
     /// Longest wait of a login for the sims to end and save the character's old session.
     pub takeover_timeout: Duration,
+    /// How long a character waits between two moves to another layer by hand.
+    pub switch_wait_ms: u64,
     /// Hours a new account is in probation ([`in_probation`]); 0 is never.
     pub chat_probation_hours: u32,
     /// The world database.
@@ -77,9 +87,12 @@ pub enum JoinRefusal {
     /// The database failed.
     #[error("database: {0}")]
     Database(String),
-    /// No live sim owns the player's cell.
-    #[error("no sim owns the cell")]
+    /// No live sim runs the player's place on any layer.
+    #[error("no sim runs the place")]
     NoOwner,
+    /// Every layer is full at the player's place.
+    #[error("every layer is full")]
+    Full,
     /// The director has no start position.
     #[error("no start position")]
     NoStart,
@@ -113,6 +126,7 @@ impl JoinRefusal {
             Self::OtherAccount => "other_account",
             Self::Database(_) => "database",
             Self::NoOwner => "no_owner",
+            Self::Full => "full",
             Self::NoStart => "no_start",
             Self::SimRefused(_) => "sim_refused",
             Self::SimSilent(_) => "sim_silent",
@@ -120,6 +134,15 @@ impl JoinRefusal {
             Self::AccountUnavailable(_) => "account_unavailable",
             Self::Banned => "banned",
             Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl From<NoLayer> for JoinRefusal {
+    fn from(refusal: NoLayer) -> Self {
+        match refusal {
+            NoLayer::NoSim => Self::NoOwner,
+            NoLayer::Full => Self::Full,
         }
     }
 }
@@ -160,6 +183,14 @@ pub fn join_position(
         })
         .filter(|position| on_map(*position))
         .or_else(|| start_for(starts, entity))
+}
+
+/// Where a character that appears at `at` faces: as it did when it left, when `at` is its saved
+/// spot `saved`; `None` at any other place.
+fn saved_facing(saved: Option<&SavedPosition>, at: Position) -> Option<f32> {
+    saved
+        .filter(|saved| saved.metres() == [at.x, at.y, at.z])
+        .map(|saved| saved.yaw)
 }
 
 /// Whether a character with the saved spot `saved` starts in the tutorial: it was never in the
@@ -205,6 +236,29 @@ pub struct Released {
     pub saved: Vec<BusId>,
     /// The sims that did not answer within the takeover timeout (stopped or stuck).
     pub silent: Vec<BusId>,
+    /// The character's body that a sim keeps after its client left: the login takes it over
+    /// ([`ReleaseReply::Lingering`]).
+    pub lingering: Option<Body>,
+}
+
+/// A character's body that stays in the world without its client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Body {
+    /// The sim that keeps it.
+    pub sim: BusId,
+    /// Its entity number.
+    pub entity: u64,
+}
+
+/// A join with its place in the world.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placed {
+    /// The sim that must take the player.
+    pub sim: SimSlot,
+    /// The request to it.
+    pub admit: Admit,
+    /// The layer that the database has of the character.
+    saved_layer: Option<SavedLayer>,
 }
 
 /// Before the login `join`: each of `sims` ends a session of the character on another connection
@@ -240,6 +294,10 @@ pub async fn release_old_session(context: &JoinContext, sims: &[BusId], join: &J
         };
         match answer {
             Ok(ReleaseReply::Saved) => released.saved.push(sim),
+            Ok(ReleaseReply::Lingering { entity }) => {
+                released.saved.push(sim.clone());
+                released.lingering = Some(Body { sim, entity });
+            }
             Ok(ReleaseReply::NotHere) => {}
             Err(error) => {
                 tracing::warn!(%sim, %error, character = %join.character, "the sim did not end the old session in time; the login goes on");
@@ -250,10 +308,106 @@ pub async fn release_old_session(context: &JoinContext, sims: &[BusId], join: &J
     released
 }
 
+/// Where the group and the online friends of `character` play. Nobody when the world has one
+/// layer (`assignment`), so nothing is asked, or when the social service does not answer in
+/// [`COMPANIONS_TIMEOUT`].
+pub async fn companions_of(
+    context: &JoinContext,
+    assignment: &Assignment,
+    character: Uuid,
+) -> Companions {
+    if assignment.layers().count() < 2 {
+        return Companions::default();
+    }
+    context
+        .bus
+        .request::<CompanionsQuery, Companions>(
+            subject::social_companions(context.world_id),
+            &CompanionsQuery { character },
+            COMPANIONS_TIMEOUT,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, %character, "no answer about the group and the friends; the ping gives the layer");
+            Companions::default()
+        })
+}
+
+/// The layer that the database has of `character`, and the layer it asked for in `wish` when
+/// the wait between two moves by hand is over ([`may_move`]).
+async fn layers_of(
+    context: &JoinContext,
+    character: Uuid,
+    wish: &LayerWish,
+) -> Result<(Option<SavedLayer>, Option<LayerId>), JoinRefusal> {
+    let saved = character_layer(&context.db, character)
+        .await
+        .map_err(|error| JoinRefusal::Database(error.to_string()))?;
+    let asked = wish.layer.filter(|asked| {
+        let may = may_move(saved, *asked, context.switch_wait_ms, unix_ms());
+        if !may {
+            tracing::info!(%character, layer = %asked, "the wait between two layer moves is not over; the character stays on its layer");
+        }
+        may
+    });
+    Ok((saved, asked))
+}
+
+/// The layer that the character of `ask` would get now: the login service names the gateway of
+/// that layer to the client.
+pub async fn answer_layer(
+    context: &JoinContext,
+    assignment: Option<&Assignment>,
+    ask: &LayerAsk,
+) -> LayerAnswer {
+    let Some(assignment) = assignment else {
+        return LayerAnswer::NoLayer;
+    };
+    let found = async {
+        let (companions, layers, saved) = tokio::join!(
+            companions_of(context, assignment, ask.character),
+            layers_of(context, ask.character, &ask.wish),
+            character_position(&context.db, ask.character),
+        );
+        let (saved_layer, asked) = layers?;
+        let saved = saved.map_err(|error| JoinRefusal::Database(error.to_string()))?;
+        let position = join_position(
+            saved.as_ref(),
+            &context.level,
+            |position| assignment.covers(position),
+            &context.starts,
+            NEW_PLAYER_COUNT,
+        )
+        .ok_or(JoinRefusal::NoStart)?;
+        let preferences = Preferences {
+            asked,
+            companions: &companions,
+            pings: &ask.wish.pings,
+            last: last_layer(saved_layer),
+        };
+        let (layer, _) = place(assignment, &preferences, Arrival::New, position)?;
+        Ok::<_, JoinRefusal>(layer)
+    };
+    match found.await {
+        Ok(layer) => LayerAnswer::Layer(layer),
+        Err(refusal) => {
+            tracing::info!(character = %ask.character, %refusal, "no layer for the character now");
+            LayerAnswer::NoLayer
+        }
+    }
+}
+
+/// The saved layer as a layer; `None` for a number that is no layer.
+fn last_layer(saved: Option<SavedLayer>) -> Option<LayerId> {
+    LayerId::try_from(saved?.layer).ok()
+}
+
 /// Places `join`: a new player to the tutorial sim `tutorial` (when one is live) at the tutorial
 /// start, a player with an instance stay back into its open instance (`instances`) or to its
-/// return spot, every other player to the owner of its cell in `assignment`. Returns the sim and
-/// the admit for it, with the entity number (a new one, or the resumed one).
+/// return spot, every other player to the sim that runs its place on the layer it gets: the one
+/// of its body `body` that a sim keeps, its own when it resumes, else by what it asked for, its
+/// `companions` and its pings ([`crate::layers`]). The admit has the entity number: the resumed
+/// one, the one of its body, or a new one.
 ///
 /// # Errors
 ///
@@ -264,7 +418,9 @@ pub async fn place_join(
     instances: &InstanceTable,
     tutorial: Option<&SimSlot>,
     join: &Join,
-) -> Result<(SimSlot, Admit), JoinRefusal> {
+    body: Option<&Body>,
+    companions: &Companions,
+) -> Result<Placed, JoinRefusal> {
     let database = |error: nw_db::DbError| JoinRefusal::Database(error.to_string());
     let character = character_by_id(&context.db, join.character)
         .await
@@ -283,7 +439,10 @@ pub async fn place_join(
             resume.bundles_sent,
         ),
         None => (
-            player_entity(next_entity_number(&context.db).await.map_err(database)?)?,
+            player_entity(match body {
+                Some(body) => body.entity,
+                None => next_entity_number(&context.db).await.map_err(database)?,
+            })?,
             NEW_PLAYER_COUNT,
             NEW_PLAYER_COUNT,
         ),
@@ -354,32 +513,49 @@ pub async fn place_join(
             &context.level,
         )
     });
-    let (sim, position) = match (tutorial, stay) {
-        (Some(tutorial), _) => (tutorial.clone(), TUTORIAL_START),
-        (None, Some(StayRoute::Instance(sim, position))) => (sim, position),
-        (None, Some(StayRoute::Return(position))) if assignment.covers(position) => {
-            let sim = assignment
-                .owner_at(position)
-                .ok_or(JoinRefusal::NoOwner)?
-                .clone();
-            (sim, position)
-        }
-        (None, _) => {
-            let position = join_position(
-                saved.as_ref(),
-                &context.level,
-                |position| assignment.covers(position),
-                &context.starts,
-                entity,
-            )
-            .ok_or(JoinRefusal::NoStart)?;
-            let sim = assignment
-                .owner_at(position)
-                .ok_or(JoinRefusal::NoOwner)?
-                .clone();
-            (sim, position)
+    let (saved_layer, asked) = layers_of(context, join.character, &join.wish).await?;
+    let preferences = Preferences {
+        // A player in the world already has the layer it asked for at its login.
+        asked: asked.filter(|_| join.resume.is_none()),
+        companions,
+        pings: &join.wish.pings,
+        last: last_layer(saved_layer),
+    };
+    let arrival = match body.and_then(|body| assignment.layer_of(&body.sim)) {
+        Some(layer) => Arrival::Body(layer),
+        None if join.resume.is_some() => Arrival::Back,
+        None => Arrival::New,
+    };
+    // A player that goes to a sim all layers share gets the layer it comes out to; one that is
+    // in the world keeps its own.
+    let shared = |sim: SimSlot, position: Position| {
+        let start = start_for(&context.starts, entity).unwrap_or(position);
+        let layer = preferences
+            .last
+            .filter(|_| arrival == Arrival::Back)
+            .unwrap_or_else(|| preferences.home(assignment, start));
+        (sim, position, layer)
+    };
+    let (sim, position, layer) = match (tutorial, stay) {
+        (Some(tutorial), _) => shared(tutorial.clone(), TUTORIAL_START),
+        (None, Some(StayRoute::Instance(sim, position))) => shared(sim, position),
+        (None, stay) => {
+            let position = match stay {
+                Some(StayRoute::Return(position)) if assignment.covers(position) => position,
+                _ => join_position(
+                    saved.as_ref(),
+                    &context.level,
+                    |position| assignment.covers(position),
+                    &context.starts,
+                    entity,
+                )
+                .ok_or(JoinRefusal::NoStart)?,
+            };
+            let (layer, sim) = place(assignment, &preferences, arrival, position)?;
+            (sim, position, layer)
         }
     };
+    let facing = saved_facing(saved.as_ref(), position);
     let admit = Admit {
         connection: join.connection.clone(),
         account: join.account,
@@ -387,6 +563,7 @@ pub async fn place_join(
         name: character.name,
         entity,
         position: Point::from(position),
+        facing,
         login: join.resume.is_none(),
         handoffs,
         bundles_sent,
@@ -398,24 +575,37 @@ pub async fn place_join(
         progression,
         game_master,
         account_in_probation: standing.in_probation,
+        steam_id: standing.steam_id,
         entitlements: standing.entitlements,
         balances: standing.balances,
         holds: standing.holds,
+        layer: player_layer(
+            layer,
+            &preferences,
+            assignment,
+            saved_layer.map_or(0, |saved| saved.moved_ms),
+            unix_ms(),
+        ),
     };
-    Ok((sim, admit))
+    Ok(Placed {
+        sim,
+        admit,
+        saved_layer,
+    })
 }
 
-/// Asks `sim` to take the player of `admit`. Returns the sim, the entity number and whether the
-/// account is a game master.
+/// Asks the sim of `placed` to take the player, then saves the player's layer when it is a new
+/// one. A save that fails is only logged: the player is in the world.
 ///
 /// # Errors
 ///
-/// Returns [`JoinRefusal::SimSilent`] or [`JoinRefusal::SimRefused`].
-pub async fn admit_join(
-    context: &JoinContext,
-    sim: SimSlot,
-    admit: &Admit,
-) -> Result<(SimSlot, u64, bool), JoinRefusal> {
+/// Returns [`JoinRefusal::SimSilent`], [`JoinRefusal::Full`] or [`JoinRefusal::SimRefused`].
+pub async fn admit_join(context: &JoinContext, placed: &Placed) -> Result<(), JoinRefusal> {
+    let Placed {
+        sim,
+        admit,
+        saved_layer,
+    } = placed;
     let reply = context
         .bus
         .request::<Admit, AdmitReply>(
@@ -426,9 +616,20 @@ pub async fn admit_join(
         .await
         .map_err(|error| JoinRefusal::SimSilent(error.to_string()))?;
     match reply {
-        AdmitReply::Admitted => Ok((sim, admit.entity, admit.game_master)),
-        AdmitReply::Refused { reason } => Err(JoinRefusal::SimRefused(reason)),
+        AdmitReply::Admitted => {}
+        AdmitReply::Full => return Err(JoinRefusal::Full),
+        AdmitReply::Refused { reason } => return Err(JoinRefusal::SimRefused(reason)),
     }
+    let layer = SavedLayer {
+        layer: admit.layer.home.number(),
+        moved_ms: admit.layer.moved_at_ms,
+    };
+    if *saved_layer != Some(layer)
+        && let Err(error) = save_character_layer(&context.db, admit.character, layer).await
+    {
+        tracing::warn!(%error, character = %admit.character, layer = layer.layer, "layer not saved");
+    }
+    Ok(())
 }
 
 /// What an account's admin rank, age and store entitlements give it in the world.
@@ -438,6 +639,8 @@ struct Standing {
     game_master: bool,
     /// It is in probation ([`in_probation`]).
     in_probation: bool,
+    /// Its Steam id from its first checked Steam ticket.
+    steam_id: Option<u64>,
     /// The store entitlements it holds.
     entitlements: Vec<String>,
     /// Its store currency and consumables.
@@ -518,6 +721,7 @@ fn standing_of(
     }
     Ok(Standing {
         game_master: rank.is_some_and(|rank| rank >= AdminRank::GameMaster),
+        steam_id: found.as_ref().and_then(|found| found.steam_id),
         in_probation: in_probation(
             rank,
             found.map(|found| found.created_at_unix),
@@ -622,6 +826,7 @@ fn player_quests(saved: SavedQuests) -> PlayerQuests {
         active,
         done: saved.done,
         cooldowns: saved.cooldowns,
+        pushed: saved.pushed,
         ..PlayerQuests::default()
     }
 }
@@ -755,7 +960,23 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
                 unavailable_missions: goal.unavailable_missions,
             })
             .collect(),
+        pvp_track: player_pvp_track(saved.pvp_track),
     }
+}
+
+/// The PvP track `saved` as a sim keeps it; the default for a character without one. One that
+/// does not read is marked, so no save writes over it.
+fn player_pvp_track(saved: serde_json::Value) -> nw_bus::CarriedPvpTrack {
+    if saved.is_null() {
+        return nw_bus::CarriedPvpTrack::default();
+    }
+    serde_json::from_value(saved).unwrap_or_else(|error| {
+        tracing::error!(%error, "PvP track not read: it stays stored as it is");
+        nw_bus::CarriedPvpTrack {
+            unread: true,
+            ..nw_bus::CarriedPvpTrack::default()
+        }
+    })
 }
 
 /// The shop purchases `saved` as a sim keeps them.
@@ -926,6 +1147,7 @@ fn player_travel(saved: SavedTravel) -> PlayerTravel {
             blueprint: camp.blueprint,
         }),
         visited_towns: saved.visited_towns,
+        inside_home: saved.inside_home,
     }
 }
 
@@ -1040,11 +1262,14 @@ mod tests {
     #[test]
     fn a_banned_account_is_refused_and_another_gets_its_standing() {
         const NOW: i64 = 1_800_000_000;
+        /// A made-up Steam id (universe 0, which no real account has).
+        const STEAM_ID: u64 = 0x0010_0001_0000_0001;
         let account = |banned| nw_db::Account {
             id: Uuid::from_u128(1),
             display_name: "Ann".to_owned(),
             created_at_unix: NOW,
             banned,
+            steam_id: None,
         };
         assert_eq!(
             standing_of(
@@ -1060,7 +1285,10 @@ mod tests {
         assert_eq!(JoinRefusal::Banned.label(), "banned");
         let standing = standing_of(
             Some(AdminRank::GameMaster),
-            Some(account(false)),
+            Some(nw_db::Account {
+                steam_id: Some(STEAM_ID),
+                ..account(false)
+            }),
             StoreHoldings::default(),
             nw_db::AccountHolds::default(),
             RETAIL_PROBATION_HOURS,
@@ -1069,6 +1297,11 @@ mod tests {
         .expect("not banned");
         assert!(standing.game_master && !standing.in_probation);
         assert_eq!(standing.balances, AccountBalances::default());
+        assert_eq!(
+            standing.steam_id,
+            Some(STEAM_ID),
+            "the sim gets its Steam id"
+        );
     }
 
     #[test]
@@ -1168,6 +1401,7 @@ mod tests {
                 display_name: "Ann".to_owned(),
                 created_at_unix: NOW,
                 banned: false,
+                steam_id: None,
             }),
             StoreHoldings::default(),
             nw_db::AccountHolds::default(),
@@ -1193,7 +1427,9 @@ mod tests {
             )],
             done: vec!["01_SoleSurvivor2".to_owned(), "C10A_Q5R_Souls".to_owned()],
             cooldowns: vec![("C10A_Q5R_Souls".to_owned(), 1_798_786_800_000)],
+            pushed: vec!["Quest_18000".to_owned()],
         });
+        assert_eq!(good.pushed, ["Quest_18000"]);
         assert_eq!(good.active, [("12_GetOffBeach".to_owned(), run)]);
         assert_eq!(good.done, ["01_SoleSurvivor2", "C10A_Q5R_Souls"]);
         assert_eq!(
@@ -1324,6 +1560,8 @@ mod tests {
                 mission_seed: 2_261_767_683,
                 unavailable_missions: vec![0xc37e_fe60],
             }],
+            pvp_track: serde_json::json!({ "rank": 156, "rewards": [], "selected": [1, 3] }),
+            keep_pvp_track: false,
         };
         assert_eq!(
             player_progression(saved, SAVED_NS + AWAY_NS),
@@ -1461,8 +1699,21 @@ mod tests {
                     mission_seed: 2_261_767_683,
                     unavailable_missions: vec![0xc37e_fe60],
                 }],
+                pvp_track: nw_bus::CarriedPvpTrack {
+                    rank: 156,
+                    rewards: Vec::new(),
+                    selected: vec![1, 3],
+                    unread: false,
+                },
             }
         );
+    }
+
+    #[test]
+    fn a_pvp_track_that_does_not_read_is_marked() {
+        let unread = player_pvp_track(serde_json::json!({ "rank": "not a number" }));
+        assert!(unread.unread);
+        assert!(!player_pvp_track(serde_json::Value::Null).unread);
     }
 
     #[test]
@@ -1613,6 +1864,7 @@ mod tests {
                 blueprint: CAMP_BLUEPRINT,
             }),
             visited_towns: vec![VISITED_TOWN],
+            inside_home: Some(plot),
         };
         let travel = player_travel(saved);
         assert_eq!(travel.waypoint.map(StoredPoint::bits), Some(position));
@@ -1665,6 +1917,7 @@ mod tests {
             })
         );
         assert_eq!(travel.visited_towns, [VISITED_TOWN]);
+        assert_eq!(travel.inside_home, Some(plot));
     }
 
     #[test]
@@ -1813,6 +2066,25 @@ mod tests {
             yaw: 0.0,
             saved_at_ms: 0,
         }
+    }
+
+    /// A character faces as it did when it left, at its saved spot only.
+    #[test]
+    fn a_character_faces_as_it_left_at_its_saved_spot() {
+        const FACING: f32 = -2.321;
+        let saved = SavedPosition {
+            yaw: FACING,
+            ..saved_at(LEVEL, 100.0)
+        };
+        let spot = Position {
+            x: 100.0,
+            y: 10.0,
+            z: 50.0,
+        };
+        let elsewhere = Position { x: 101.0, ..spot };
+        assert_eq!(saved_facing(Some(&saved), spot), Some(FACING));
+        assert_eq!(saved_facing(Some(&saved), elsewhere), None);
+        assert_eq!(saved_facing(None, spot), None);
     }
 
     fn on_map(position: Position) -> bool {

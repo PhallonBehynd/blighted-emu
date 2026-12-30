@@ -137,18 +137,18 @@ impl SimWorld {
             return;
         };
         if let Err(refusal) = gear.upgrade_target(item.location, item.slot, item.instance, from) {
-            tracing::debug!(?refusal, from, to, "upgrade refused");
+            tracing::info!(?refusal, ?item, from, to, "upgrade refused");
             return;
         }
         let (currency_id, cost) = match content.gear_score_upgrades.cost(from, to) {
             Ok(cost) => cost,
             Err(refusal) => {
-                tracing::debug!(?refusal, from, to, "upgrade refused");
+                tracing::info!(?refusal, ?item, from, to, "upgrade refused");
                 return;
             }
         };
         let Some(currency) = content.progression.categorical(&currency_id) else {
-            tracing::debug!(currency = %currency_id, "upgrade refused: unknown currency");
+            tracing::info!(currency = %currency_id, "upgrade refused: unknown currency");
             return;
         };
         let balance = player.masteries.experience(currency);
@@ -156,7 +156,13 @@ impl SimWorld {
             .checked_sub(cost)
             .and_then(|left| u32::try_from(left).ok())
         else {
-            tracing::debug!(balance, cost, "upgrade refused: short of currency");
+            tracing::info!(
+                balance,
+                cost,
+                from,
+                to,
+                "upgrade refused: short of currency"
+            );
             return;
         };
         if gear
@@ -164,6 +170,7 @@ impl SimWorld {
             .is_ok()
         {
             player.masteries.set(currency, left);
+            tracing::info!(?item, from, to, cost, left, "gear score upgraded");
         }
     }
 
@@ -226,16 +233,18 @@ impl SimWorld {
 mod tests {
     use std::sync::Arc;
 
+    use nw_content::deaths_door::DeathsDoorRules;
     use nw_content::gameplay_config::GameplayConfig;
     use nw_content::item_repair::GearScoreUpgrades;
     use nw_content::item_rolls::{ItemRollRow, ItemRolls};
     use nw_content::perks::PerkTable;
     use nw_content::progression::{Progression, ProgressionSource};
-    use nw_messages::item_calls::LOCATION_BAG;
+    use nw_messages::item_calls::{LOCATION_BAG, LOCATION_PAPERDOLL_SLOT};
     use nw_messages::wire::RAW_ID_LEN;
     use nw_messages::{FacetHeader, ItemRef, ItemRepairMsg};
 
     use super::*;
+    use crate::mobs::mob_entity;
     use crate::player_content::PlayerContent;
     use crate::world::gear::Gear;
     use crate::world::gear::tests::{BACKSTORY, CHARACTER, FLINT, SWORD, kits};
@@ -401,6 +410,98 @@ mod tests {
         assert_eq!(balance(&world, entity, UMBRAL), 2);
     }
 
+    /// A worn weapon is upgraded and repaired by its paperdoll slot, with or without its instance
+    /// id, whatever its owned-items key is; an empty slot names no other item.
+    #[test]
+    fn a_worn_weapon_is_named_by_its_paperdoll_slot() {
+        let (mut world, entity) = world(UMBRAL, 100);
+        let slot = nw_messages::paperdoll::slot::MAIN_HAND_OPTION_1;
+        let sword = |world: &SimWorld| {
+            let carried = player(world, entity).gear.as_ref().expect("gear").carried();
+            let sword = carried.into_iter().find(|item| item.item_id == SWORD);
+            sword.expect("sword").state
+        };
+        let scores = |world: &SimWorld| {
+            let carried = player(world, entity).gear.as_ref().expect("gear").carried();
+            let mut other: Vec<_> = carried
+                .into_iter()
+                .filter(|item| item.item_id != SWORD)
+                .map(|item| (item.item_id.clone(), item.state.gear_score))
+                .collect();
+            other.sort();
+            other
+        };
+        let instance = sword(&world).instance.expect("instance");
+        let before = scores(&world);
+        let first = FIRST_UPGRADE_LEVEL;
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .and_then(|mut player| {
+                let gear = player.gear.as_mut()?;
+                gear.set_gear_score(LOCATION_PAPERDOLL_SLOT, slot, instance, first)
+                    .ok()
+            })
+            .expect("set");
+        let named = |slot, instance| ItemRef {
+            location: LOCATION_PAPERDOLL_SLOT,
+            slot,
+            instance,
+            extra: 0,
+        };
+        let raise = |world: &mut SimWorld, item, from: u32| {
+            let from = u16::try_from(from).expect("score");
+            let call = ItemRepairMsg::UpgradeGearScore {
+                header: header(),
+                item,
+                from,
+                to: from + 1,
+            };
+            world.repair_call(&connection(1), call);
+        };
+        raise(&mut world, named(slot, [0; RAW_ID_LEN]), first);
+        assert_eq!(sword(&world).gear_score, Some(first + 1));
+        raise(&mut world, named(slot, instance), first + 1);
+        assert_eq!(sword(&world).gear_score, Some(first + 2));
+        // The next weapon slot holds nothing.
+        raise(&mut world, named(slot + 1, [0; RAW_ID_LEN]), first + 2);
+        assert_eq!(sword(&world).gear_score, Some(first + 2));
+        assert_eq!(balance(&world, entity, UMBRAL), 90, "two levels of 5");
+        assert_eq!(scores(&world), before, "no other item changed");
+
+        world.wear_at_death(entity, false);
+        assert!(sword_durability(&world, entity) < Some(SWORD_DURABILITY));
+        world.world.get_mut::<Player>(entity).expect("player").coins = 10;
+        let parts = world
+            .content
+            .progression
+            .categorical(REPAIR_PARTS_PROGRESSION)
+            .cloned()
+            .expect("parts");
+        let mut one = world.world.get_mut::<Player>(entity).expect("player");
+        one.masteries.set(&parts, PARTS);
+        let call = ItemRepairMsg::InitiateRepair {
+            header: header(),
+            item: named(slot, [0; RAW_ID_LEN]),
+            use_kit: false,
+        };
+        world.repair_call(&connection(1), call);
+        assert_eq!(sword_durability(&world, entity), Some(SWORD_DURABILITY));
+    }
+
+    /// The upgrade costs of the game's own table, for the gear of the mutation caches.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_games_table_raises_cache_gear_to_800() {
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let upgrades = GearScoreUpgrades::from_tables(&bundle.tables);
+        let (currency, cost) = upgrades.cost(740, 800).expect("740 to 800");
+        println!("740 to 800: {cost} {currency}");
+        assert!(currency.eq_ignore_ascii_case(UMBRAL));
+        assert!(cost < 100_000, "{cost}");
+    }
+
     #[test]
     fn a_death_wears_the_sword_and_a_repair_costs_coins_and_parts() {
         let (mut world, entity) = world(REPAIR_PARTS_PROGRESSION, PARTS);
@@ -423,6 +524,29 @@ mod tests {
         assert_eq!(player(&world, entity).coins, 8);
         // ceil(45 × 0.1 × 0.25 ÷ 3.75) = 1 part.
         assert_eq!(balance(&world, entity, REPAIR_PARTS_PROGRESSION), PARTS - 1);
+    }
+
+    /// A mob or a player puts player 1 down, and it gives up: the wear is that of the killer.
+    #[test]
+    fn a_give_up_wears_by_who_put_the_player_down() {
+        const FOE: u64 = 2;
+        const LETHAL: u32 = 100_000;
+        const NOW: u64 = 10_000;
+        const DOOR: (u64, u64) = (120_000, 1_000);
+        // ceil(375 × 0.12), and 0.4 of it by a player.
+        for (killer, lost) in [(mob_entity(0), 45), (FOE, 18), (1, 45)] {
+            let (mut world, entity) = world(REPAIR_PARTS_PROGRESSION, PARTS);
+            Arc::make_mut(&mut world.content).deaths_door = DeathsDoorRules::new(DOOR, &[], None);
+            join(&mut world, FOE, 2.0);
+            world.apply_hit(1, killer, LETHAL, 0, NOW);
+            assert_eq!(sword_durability(&world, entity), Some(SWORD_DURABILITY));
+            assert!(world.give_up_deaths_door(entity, 1, NOW + 1));
+            assert_eq!(
+                sword_durability(&world, entity),
+                Some(SWORD_DURABILITY - lost),
+                "killer {killer}"
+            );
+        }
     }
 
     #[test]

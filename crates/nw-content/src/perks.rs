@@ -365,6 +365,27 @@ impl SwapKey {
     }
 }
 
+/// The swaps of the `ItemPerkSwapData` rows `rows`, in table order; a row of another key type
+/// is left out.
+fn perk_swaps(rows: &[PerkSwapRow]) -> Vec<PerkSwap> {
+    rows.iter()
+        .filter_map(|row| {
+            let key = if row.key_type.eq_ignore_ascii_case(KEY_TYPE_ITEM_ID) {
+                SwapKey::Item(row.key.to_lowercase())
+            } else if row.key_type.eq_ignore_ascii_case(KEY_TYPE_ITEM_CLASS) {
+                SwapKey::Classes(parts(Some(&row.key)))
+            } else {
+                return None;
+            };
+            Some(PerkSwap {
+                key,
+                old_perk: row.old_perk.clone(),
+                new_perk: row.new_perk.clone(),
+            })
+        })
+        .collect()
+}
+
 /// One entry of a perk bucket.
 #[derive(Debug, Clone, PartialEq)]
 enum BucketEntry {
@@ -394,7 +415,10 @@ pub struct PerkTable {
     indexes: HashMap<String, u32>,
     /// Each perk by lowercase id.
     perks: HashMap<String, Perk>,
-    swaps: Vec<PerkSwap>,
+    /// The swaps of each ASCII-lowercase old perk id, in table order.
+    swaps: HashMap<String, Vec<PerkSwap>>,
+    /// The count of swap rows: the step bound of a swap chain.
+    swap_rows: usize,
     /// Each bucket by lowercase id.
     buckets: HashMap<String, PerkBucket>,
 }
@@ -536,24 +560,15 @@ impl PerkTable {
                     .or_insert_with(|| perk.clone());
             }
         }
-        table.swaps = source
-            .swaps
-            .iter()
-            .filter_map(|row| {
-                let key = if row.key_type.eq_ignore_ascii_case(KEY_TYPE_ITEM_ID) {
-                    SwapKey::Item(row.key.to_lowercase())
-                } else if row.key_type.eq_ignore_ascii_case(KEY_TYPE_ITEM_CLASS) {
-                    SwapKey::Classes(parts(Some(&row.key)))
-                } else {
-                    return None;
-                };
-                Some(PerkSwap {
-                    key,
-                    old_perk: row.old_perk.clone(),
-                    new_perk: row.new_perk.clone(),
-                })
-            })
-            .collect();
+        let swaps = perk_swaps(&source.swaps);
+        table.swap_rows = swaps.len();
+        for swap in swaps {
+            table
+                .swaps
+                .entry(swap.old_perk.to_ascii_lowercase())
+                .or_default()
+                .push(swap);
+        }
         let weights: HashMap<String, Vec<f64>> = source
             .buckets
             .iter()
@@ -653,10 +668,11 @@ impl PerkTable {
     /// none applies (a chain stops after as many steps as there are swaps).
     pub fn swapped(&self, item_id: &str, classes: &[String], perk_id: &str) -> String {
         let mut current = perk_id.to_owned();
-        for _ in 0..=self.swaps.len() {
-            let next = self.swaps.iter().find(|swap| {
-                swap.old_perk.eq_ignore_ascii_case(&current) && swap.key.applies(item_id, classes)
-            });
+        for _ in 0..=self.swap_rows {
+            let next = self
+                .swaps
+                .get(&current.to_ascii_lowercase())
+                .and_then(|swaps| swaps.iter().find(|swap| swap.key.applies(item_id, classes)));
             match next {
                 Some(swap) => current.clone_from(&swap.new_perk),
                 None => break,
@@ -688,17 +704,6 @@ impl PerkTable {
     pub fn ordered(mut perks: Vec<String>) -> Vec<String> {
         perks.sort_by_key(|perk_id| std::cmp::Reverse(lowercase_crc32(perk_id)));
         perks
-    }
-
-    /// The wire slots of `perks` (slot order kept; a perk the client does not know and a perk
-    /// past the fifth are left out).
-    pub fn wire_slots(&self, perks: &[String]) -> [u32; PERK_SLOTS] {
-        let mut slots = [0; PERK_SLOTS];
-        let known = perks.iter().filter_map(|perk_id| self.wire_index(perk_id));
-        for (slot, index) in slots.iter_mut().zip(known) {
-            *slot = index;
-        }
-        slots
     }
 
     /// The perk ids of wire `slots` in slot order; empty and unknown slots are left out.
@@ -905,8 +910,8 @@ mod tests {
             .map(|id| table.wire_index(id).expect("known"))
             .collect();
         assert!(swords.iter().all(|index| (2..=6).contains(index)));
-        let slots = table.wire_slots(&[BASE_DAMAGE.to_owned(), "Unknown".to_owned()]);
-        assert_eq!(slots[1..], [0; PERK_SLOTS - 1]);
+        assert_eq!(table.wire_index("Unknown"), None);
+        let slots = [swords[1], 0, 0, 0, 0];
         assert_eq!(table.perk_ids(&slots), [BASE_DAMAGE]);
     }
 
@@ -916,6 +921,57 @@ mod tests {
         assert_eq!(table.swapped(ITEM, &classes(), SENTRY), BASE_DAMAGE);
         let armor = parts(Some("EquippableChest+Armor"));
         assert_eq!(table.swapped("Chest", &armor, SENTRY), SENTRY);
+    }
+
+    /// The perk of `perk_id` after the swaps `swaps` by a walk over every row each step.
+    fn walked(swaps: &[PerkSwap], item_id: &str, classes: &[String], perk_id: &str) -> String {
+        let mut current = perk_id.to_owned();
+        for _ in 0..=swaps.len() {
+            match swaps.iter().find(|swap| {
+                swap.old_perk.eq_ignore_ascii_case(&current) && swap.key.applies(item_id, classes)
+            }) {
+                Some(swap) => current.clone_from(&swap.new_perk),
+                None => break,
+            }
+        }
+        current
+    }
+
+    #[test]
+    fn the_swap_index_gives_every_real_item_the_perks_of_a_full_walk() {
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let source = PerkSource::from_tables(&bundle.tables);
+        let swaps = perk_swaps(&source.swaps);
+        assert!(!swaps.is_empty(), "the bundle has swaps");
+        let rolls = crate::item_rolls::ItemRolls::from_tables(&bundle.tables);
+        let table = &rolls.perks;
+        let named: HashSet<String> = swaps
+            .iter()
+            .filter_map(|swap| match &swap.key {
+                SwapKey::Item(id) => Some(id.clone()),
+                SwapKey::Classes(_) => None,
+            })
+            .collect();
+        // An item no swap names gets the swaps of its classes: one check per class set.
+        let mut checked = HashSet::new();
+        for row in rolls.rows() {
+            let item_id = row.item_id.to_lowercase();
+            let shape = (named.contains(&item_id).then_some(item_id), &row.classes);
+            let first = checked.insert(shape);
+            let applying = swaps
+                .iter()
+                .filter(|swap| first && swap.key.applies(&row.item_id, &row.classes))
+                .map(|swap| &swap.old_perk);
+            let perks: HashSet<&String> = row.fixed.iter().chain(applying).collect();
+            for perk_id in perks {
+                assert_eq!(
+                    table.swapped(&row.item_id, &row.classes, perk_id),
+                    walked(&swaps, &row.item_id, &row.classes, perk_id),
+                    "{} {perk_id}",
+                    row.item_id
+                );
+            }
+        }
     }
 
     #[test]
@@ -970,7 +1026,11 @@ mod tests {
             })
         };
         assert_eq!(first(0).as_deref(), Some(EMPTY[0].0));
-        assert_eq!(first(u32::MAX).as_deref(), Some(EMPTY[2].0), "no second gem socket");
+        assert_eq!(
+            first(u32::MAX).as_deref(),
+            Some(EMPTY[2].0),
+            "no second gem socket"
+        );
     }
 
     #[test]

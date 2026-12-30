@@ -233,6 +233,8 @@ button:disabled { opacity: .45; cursor: default; }
 }
 .tabs { display: flex; gap: 4px; }
 .button.report { margin-left: auto; margin-right: 14px; padding: 6px 14px; }
+.button.database { margin-left: auto; margin-right: 8px; padding: 6px 14px; }
+.button.database:not([hidden]) + .button.report { margin-left: 0; }
 .tab, .picker {
   background: transparent;
   border: 1px solid transparent;
@@ -304,7 +306,7 @@ button:disabled { opacity: .45; cursor: default; }
   body { flex-direction: column; overflow-y: auto; }
   .side { flex: 0 0 auto; border-right: 0; border-bottom: 1px solid var(--rule); padding: 20px 16px; }
   .main { overflow: visible; }
-  .top { margin: 0 16px; }
+  .top { margin: 0 16px; flex-wrap: wrap; height: auto; padding: 10px 0; row-gap: 10px; }
   .page { padding: 0 16px 24px; overflow: visible; }
 }
 

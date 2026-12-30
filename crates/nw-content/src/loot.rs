@@ -12,7 +12,9 @@
 //!
 //! `Conditions` is a comma list. A level name makes the table roll that level instead of a
 //! random number: `EnemyLevel` the killed mob's, `MinContLevel` the content level, `Level` the
-//! player's, `MinPOIContLevel` the point of interest's (nwdb.info shows them as "Enemy Level",
+//! player's, `PvP_XP` the player's PvP rank (Inferred: the 14 tables of the PvP reward track that
+//! name it have thresholds 0 to 200, the ranks of `PvPRankData`, where a rank alone takes
+//! thousands of points; 12 of them end in `_Rank`), `MinPOIContLevel` the point of interest's (nwdb.info shows them as "Enemy Level",
 //! `{!clvl}`, `{!plvl}` and "POI Level", one above the data: `MinContLevel:0-18` is
 //! `{!clvl}1-19`, `Level:64` is `{!plvl}65+`, the threshold 0 of an `EnemyLevel` table is
 //! "Enemy Level 1+"; so levels are compared 0-based, see [`loot_level`]). `GlobalMod` is held
@@ -78,6 +80,7 @@ const ENEMY_LEVEL: &str = "EnemyLevel";
 const CONTENT_LEVEL: &str = "MinContLevel";
 const PLAYER_LEVEL: &str = "Level";
 const POI_LEVEL: &str = "MinPOIContLevel";
+const PVP_RANK_LEVEL: &str = "PvP_XP";
 /// The salvaged item's values of a salvage roll.
 const SALVAGE_TIER: &str = "SalvageItemTier";
 const SALVAGE_RARITY: &str = "SalvageItemRarity";
@@ -92,6 +95,11 @@ pub const MAX_ROLL_STEPS: u32 = 10_000;
 /// The `RowPlaceholders` value of the bucket sheet row that names each column's bucket (and holds
 /// its first item).
 const BUCKET_NAMES_ROW: &str = "FIRSTROW";
+
+/// The item cell that rolls table `table`.
+fn table_cell(table: &str) -> String {
+    format!("{TABLE_PREFIX}{table}")
+}
 
 /// The loot value of a shown level (a mob's `Level`, 1 and up): the data compares levels from 0
 /// (module notes).
@@ -111,11 +119,83 @@ pub struct LootContext<'a> {
     pub player: Option<u32>,
     /// The point of interest's level (`MinPOIContLevel`).
     pub poi: Option<u32>,
+    /// The player's PvP rank (`PvP_XP`).
+    pub pvp_rank: Option<u32>,
     /// The mob's loot tags (`LootTags`); none for a gather.
     pub tags: &'a [String],
     /// The lowercase ids of the player's loot limits at their limit: their `[LIM]` tables do
     /// not roll.
     pub reached_limits: &'a [String],
+    /// What the looting player wears, for the tables that lean to it; `None` leans to nothing.
+    pub bias: Option<LootBias>,
+}
+
+/// The loot bias of a player: with its chance a table with `LootBiasingEnabled` gives a weapon of
+/// a kind the player wears, or armor of a weight it wears. Inferred: the tables name the switch
+/// (224 of build 25810808, an override of the chance on 119 of them), the chance by player level
+/// (`ExperienceData` `LootBiasingChance`, 0.7 to 0.85) and the buckets that take no part
+/// (`LootBiasingDisabled{n}`: the shields and the armors by weight); what the game matches is in
+/// no table, and the notes of its season 2 name the equipped weapons and the armor weight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LootBias {
+    /// The kinds the player wears ([`gear_kind`]).
+    pub kinds: u32,
+    /// The chance of a table without its own, of [`BIAS_CHANCE_MAX`].
+    pub chance: u32,
+}
+
+/// The [`LootBias::chance`] that always holds.
+pub const BIAS_CHANCE_MAX: u32 = 100_000;
+/// The kinds of gear a bias tells apart, by the names in an `ItemClass`: the first ones are
+/// weapons, the last three armor weights.
+const WEAPON_KINDS: [&str; 17] = [
+    "Sword",
+    "Rapier",
+    "Hatchet",
+    "Dagger",
+    "Flail",
+    "Spear",
+    "2HAxe",
+    "2HHammer",
+    "GreatSword",
+    "Bow",
+    "Musket",
+    "Blunderbuss",
+    "FireStaff",
+    "LifeStaff",
+    "IceMagic",
+    "VoidGauntlet",
+    "Shield",
+];
+const ARMOR_KINDS: [&str; 3] = ["Light", "Medium", "Heavy"];
+const WEAPON_CLASS: &str = "Weapon";
+const ARMOR_CLASS: &str = "Armor";
+/// The bit of an outcome that is no gear of a kind, in the kinds a table can give.
+const OTHER_KIND: u32 = 1 << 31;
+/// How often a table that must give another entry draws again before it keeps its first one.
+const BIAS_DRAWS: u32 = 48;
+
+/// The kind of gear of item class `item_class` as a bit; 0 for an item that is no weapon and no
+/// armor of a weight.
+pub fn gear_kind(item_class: &str) -> u32 {
+    let has = |name: &str| {
+        item_class
+            .split('+')
+            .any(|class| class.trim().eq_ignore_ascii_case(name))
+    };
+    let first = |names: &[&str], start: usize| {
+        names
+            .iter()
+            .position(|name| has(name))
+            .map_or(0, |index| 1 << (start + index))
+    };
+    if has(WEAPON_CLASS) {
+        first(&WEAPON_KINDS, 0)
+    } else if has(ARMOR_CLASS) {
+        first(&ARMOR_KINDS, WEAPON_KINDS.len())
+    } else {
+        0
+    }
 }
 
 /// The salvaged item's values that a salvage roll reads as its levels.
@@ -164,6 +244,7 @@ enum LevelKind {
     Content,
     Player,
     Poi,
+    PvpRank,
     SalvageTier,
     SalvageRarity,
     SalvageGearScore,
@@ -177,6 +258,7 @@ impl LevelKind {
             (CONTENT_LEVEL, Self::Content),
             (PLAYER_LEVEL, Self::Player),
             (POI_LEVEL, Self::Poi),
+            (PVP_RANK_LEVEL, Self::PvpRank),
             (SALVAGE_TIER, Self::SalvageTier),
             (SALVAGE_RARITY, Self::SalvageRarity),
             (SALVAGE_GEAR_SCORE, Self::SalvageGearScore),
@@ -196,6 +278,7 @@ impl LootContext<'_> {
             LevelKind::Content => self.content,
             LevelKind::Player => self.player,
             LevelKind::Poi => self.poi,
+            LevelKind::PvpRank => self.pvp_rank,
             LevelKind::SalvageTier => salvage.map(|item| item.tier),
             LevelKind::SalvageRarity => salvage.map(|item| item.rarity),
             LevelKind::SalvageGearScore => salvage.map(|item| item.gear_score),
@@ -243,6 +326,13 @@ struct LootTable {
     gs_bonus: i32,
     /// `UseLevelGS`.
     use_level_gs: bool,
+    /// `LootBiasingEnabled`.
+    biased: bool,
+    /// `LootBiasingChanceOverride`: 1 and up always leans (Inferred: the chances are parts of 1).
+    always_biased: bool,
+    /// The kinds of gear it can give ([`gear_kind`], [`OTHER_KIND`]); 0 before
+    /// [`LootTables::with_biasing`].
+    kinds: u32,
 }
 
 /// A `RollBonusSetting` cell (`javelindata_loottables_fishing`: every fishing table has one): how
@@ -343,6 +433,76 @@ pub struct LootSource {
     pub rows: Vec<LootRow>,
     /// The bucket items.
     pub bucket_items: Vec<BucketItem>,
+}
+
+/// What the loot bias is read from ([`LootTables::with_biasing`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LootBiasSource {
+    /// The tables with `LootBiasingEnabled`, and whether each always leans.
+    pub tables: Vec<(String, bool)>,
+    /// The buckets with `LootBiasingDisabled{n}`.
+    pub disabled_buckets: Vec<String>,
+    /// Each item id and its `ItemClass`.
+    pub item_classes: Vec<(String, String)>,
+    /// `LootBiasingChance` by player level, of [`BIAS_CHANCE_MAX`].
+    pub chances: Vec<u32>,
+}
+
+impl LootBiasSource {
+    /// The bias rows of `tables`.
+    pub fn from_tables(tables: &Tables) -> Self {
+        let rows = tables.loot_tables_data.iter().flat_map(|table| &table.rows);
+        let mut disabled_buckets = Vec::new();
+        for table in &tables.loot_bucket_data {
+            for row in &table.rows {
+                let off = [
+                    (2, row.loot_biasing_disabled2),
+                    (5, row.loot_biasing_disabled5),
+                    (6, row.loot_biasing_disabled6),
+                    (7, row.loot_biasing_disabled7),
+                    (32, row.loot_biasing_disabled32),
+                    (311, row.loot_biasing_disabled311),
+                ];
+                for (column, _) in off.iter().filter(|(_, off)| *off == Some(true)) {
+                    let names = table
+                        .rows
+                        .iter()
+                        .filter(|row| row.row_placeholders == BUCKET_NAMES_ROW);
+                    disabled_buckets
+                        .extend(names.filter_map(|row| row.loot_bucket.get(column).cloned()));
+                }
+            }
+        }
+        let mut chances: Vec<(i64, f64)> = tables
+            .experience_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| (row.xp_to_level, row.loot_biasing_chance))
+            .collect();
+        chances.sort_by_key(|(xp, _)| *xp);
+        Self {
+            tables: rows
+                .filter(|row| counts_visits(row.loot_biasing_enabled.as_deref()))
+                .map(|row| {
+                    let always = row
+                        .loot_biasing_chance_override
+                        .is_some_and(|part| part >= 1);
+                    (row.loot_table_id.clone(), always)
+                })
+                .collect(),
+            disabled_buckets,
+            item_classes: tables
+                .master_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| Some((row.item_id.clone(), row.item_class.clone()?)))
+                .collect(),
+            chances: chances
+                .into_iter()
+                .map(|(_, chance)| (chance.clamp(0.0, 1.0) * f64::from(BIAS_CHANCE_MAX)) as u32)
+                .collect(),
+        }
+    }
 }
 
 impl LootSource {
@@ -503,6 +663,8 @@ struct BucketEntry {
     quantity: (u32, u32),
     tags: Vec<BucketTag>,
     match_one: bool,
+    /// The kind of gear it is to a bias; 0 for none, or in a bucket that takes no part.
+    kind: u32,
 }
 
 /// What a roll holds while it walks: the context and the ids of the tables on its path.
@@ -556,6 +718,10 @@ impl Holds<'_, '_> {
 pub struct LootTables {
     tables: HashMap<String, LootTable>,
     buckets: HashMap<String, Vec<BucketEntry>>,
+    /// The kind of gear of each item that has one, by lowercase id.
+    item_kinds: HashMap<String, u32>,
+    /// `LootBiasingChance` of each player level (the first is level 1), of [`BIAS_CHANCE_MAX`].
+    bias_chances: Vec<u32>,
 }
 
 impl LootTables {
@@ -572,16 +738,121 @@ impl LootTables {
 
     /// The loot tables and buckets of `tables`.
     pub fn from_tables(tables: &Tables) -> Self {
-        Self::build(LootSource::from_tables(tables)).with_roll_bonus_settings(
-            tables
-                .loot_tables_data
+        Self::build(LootSource::from_tables(tables))
+            .with_roll_bonus_settings(
+                tables
+                    .loot_tables_data
+                    .iter()
+                    .flat_map(|table| &table.rows)
+                    .filter_map(|row| {
+                        let setting = RollBonusSetting::of(row.roll_bonus_setting.as_deref()?)?;
+                        Some((row.loot_table_id.clone(), setting))
+                    }),
+            )
+            .with_biasing(LootBiasSource::from_tables(tables))
+    }
+
+    /// These tables with the loot bias of `source`.
+    #[must_use]
+    pub fn with_biasing(mut self, source: LootBiasSource) -> Self {
+        self.item_kinds = source
+            .item_classes
+            .iter()
+            .map(|(item, class)| (item.to_lowercase(), gear_kind(class)))
+            .filter(|(_, kind)| *kind != 0)
+            .collect();
+        self.bias_chances = source.chances;
+        for (id, always) in source.tables {
+            if let Some(table) = self.tables.get_mut(&id_key(&id)) {
+                table.biased = true;
+                table.always_biased = always;
+            }
+        }
+        let disabled: BTreeSet<String> = source
+            .disabled_buckets
+            .iter()
+            .map(|id| id_key(id))
+            .collect();
+        for (id, entries) in &mut self.buckets {
+            for entry in entries {
+                entry.kind = if disabled.contains(id) {
+                    0
+                } else {
+                    let kind = self.item_kinds.get(&entry.item.to_lowercase());
+                    kind.copied().unwrap_or_default()
+                };
+            }
+        }
+        // What each table can give grows until no table gives more: the tables name each other.
+        loop {
+            let grown: Vec<(String, u32)> = self
+                .tables
                 .iter()
-                .flat_map(|table| &table.rows)
-                .filter_map(|row| {
-                    let setting = RollBonusSetting::of(row.roll_bonus_setting.as_deref()?)?;
-                    Some((row.loot_table_id.clone(), setting))
-                }),
+                .filter_map(|(id, table)| {
+                    let kinds = table
+                        .entries
+                        .iter()
+                        .fold(0, |kinds, entry| kinds | self.kinds_of(&entry.item));
+                    (kinds != table.kinds).then(|| (id.clone(), kinds))
+                })
+                .collect();
+            if grown.is_empty() {
+                break;
+            }
+            for (id, kinds) in grown {
+                if let Some(table) = self.tables.get_mut(&id) {
+                    table.kinds |= kinds;
+                }
+            }
+        }
+        self
+    }
+
+    /// The kinds of gear that the item cell `cell` can give; [`OTHER_KIND`] for anything else.
+    fn kinds_of(&self, cell: &str) -> u32 {
+        if let Some(table) = cell.strip_prefix(TABLE_PREFIX) {
+            return self
+                .tables
+                .get(&id_key(table))
+                .map_or(OTHER_KIND, |table| table.kinds);
+        }
+        let shown = |kind: u32| if kind == 0 { OTHER_KIND } else { kind };
+        if let Some(bucket) = cell.strip_prefix(BUCKET_PREFIX) {
+            return self
+                .buckets
+                .get(&id_key(bucket))
+                .map_or(OTHER_KIND, |entries| {
+                    entries
+                        .iter()
+                        .fold(0, |kinds, entry| kinds | shown(entry.kind))
+                });
+        }
+        shown(
+            self.item_kinds
+                .get(&cell.to_lowercase())
+                .copied()
+                .unwrap_or_default(),
         )
+    }
+
+    /// The loot bias of a player of `level` that wears `items`; `None` when it wears no weapon
+    /// and no armor.
+    pub fn bias_of<'a>(
+        &self,
+        level: u32,
+        items: impl IntoIterator<Item = &'a str>,
+    ) -> Option<LootBias> {
+        let kinds = items.into_iter().fold(0, |kinds, item| {
+            kinds
+                | self
+                    .item_kinds
+                    .get(&item.to_lowercase())
+                    .copied()
+                    .unwrap_or_default()
+        });
+        let level = usize::try_from(loot_level(level)).unwrap_or(usize::MAX);
+        let chance = *self.bias_chances.get(level).or(self.bias_chances.last())?;
+        (kinds != 0).then_some(LootBias { kinds, chance })
     }
 
     /// These tables with the `RollBonusSetting` of each table of `settings` (table id,
@@ -671,6 +942,9 @@ impl LootTables {
                             .and_then(|bonus| i32::try_from(bonus).ok())
                             .unwrap_or_default(),
                         use_level_gs: row.use_level_gs,
+                        biased: false,
+                        always_biased: false,
+                        kinds: 0,
                     },
                 )
             })
@@ -686,10 +960,15 @@ impl LootTables {
                 tags: names(item.tags.as_deref()).map(BucketTag::of).collect(),
                 match_one: item.match_one,
                 item: item.item,
+                kind: 0,
             };
             buckets.entry(id_key(&item.bucket)).or_default().push(entry);
         }
-        Self { tables, buckets }
+        Self {
+            tables,
+            buckets,
+            ..Self::default()
+        }
     }
 
     /// Whether table `id` exists.
@@ -748,7 +1027,7 @@ impl LootTables {
         context: LootContext<'_>,
         below: &mut impl FnMut(u32) -> u32,
     ) -> LootRoll {
-        self.walk(table, context, None, &[], NO_LUCK, below)
+        self.walk(&table_cell(table), context, None, &[], NO_LUCK, below)
     }
 
     /// What loot table `table` drops in `context` for a player of luck `luck` (on the tables'
@@ -766,7 +1045,7 @@ impl LootTables {
         luck: u32,
         below: &mut impl FnMut(u32) -> u32,
     ) -> LootRoll {
-        self.walk(table, context, None, &[], luck, below)
+        self.walk(&table_cell(table), context, None, &[], luck, below)
     }
 
     /// What loot table `table` drops in `context` with the roll bonuses `bonuses` (a fishing
@@ -780,7 +1059,7 @@ impl LootTables {
         bonuses: &[RollBonus<'_>],
         below: &mut impl FnMut(u32) -> u32,
     ) -> LootRoll {
-        self.walk(table, context, None, bonuses, NO_LUCK, below)
+        self.walk(&table_cell(table), context, None, bonuses, NO_LUCK, below)
     }
 
     /// What the salvage of an item with the values `salvage` drops from loot table `table` in
@@ -792,12 +1071,30 @@ impl LootTables {
         salvage: SalvageLevels,
         below: &mut impl FnMut(u32) -> u32,
     ) -> LootRoll {
-        self.walk(table, context, Some(salvage), &[], NO_LUCK, below)
+        self.walk(
+            &table_cell(table),
+            context,
+            Some(salvage),
+            &[],
+            NO_LUCK,
+            below,
+        )
+    }
+
+    /// What the item cell `cell` drops once in `context`: a roll of its `[LTID]` table, a pick
+    /// of its `[LBID]` bucket, or else the item itself.
+    pub fn roll_cell(
+        &self,
+        cell: &str,
+        context: LootContext<'_>,
+        below: &mut impl FnMut(u32) -> u32,
+    ) -> LootRoll {
+        self.walk(cell, context, None, &[], NO_LUCK, below)
     }
 
     fn walk(
         &self,
-        table: &str,
+        cell: &str,
         context: LootContext<'_>,
         salvage: Option<SalvageLevels>,
         bonuses: &[RollBonus<'_>],
@@ -818,8 +1115,9 @@ impl LootTables {
             path: Vec::new(),
             drops: &mut drops,
             limit_visits: Vec::new(),
+            leaning: None,
         };
-        walk.table(self, table);
+        walk.cell(self, cell, 1);
         let limit_visits = walk.limit_visits;
         LootRoll {
             items: drops.into_iter().collect(),
@@ -846,6 +1144,9 @@ struct Walk<'a, 'b, F> {
     /// path.
     hint: DropGearScore,
     gear_scores: &'b mut BTreeMap<String, DropGearScore>,
+    /// Whether the outermost biased table on the path leans to the player's kinds; `None`
+    /// outside of one.
+    leaning: Option<bool>,
 }
 
 impl<F: FnMut(u32) -> u32> Walk<'_, '_, F> {
@@ -874,9 +1175,68 @@ impl<F: FnMut(u32) -> u32> Walk<'_, '_, F> {
             if let Some(limit) = table.limit.as_ref().filter(|_| table.counts_visit) {
                 self.limit_visits.push(limit.clone());
             }
+            let outer = self.leaning;
+            if table.biased && outer.is_none() {
+                self.leaning = self
+                    .context
+                    .bias
+                    .map(|bias| table.always_biased || (self.below)(BIAS_CHANCE_MAX) < bias.chance);
+            }
             self.entries(tables, table);
+            self.leaning = outer;
         }
         self.path.pop();
+    }
+
+    /// The kinds of gear that the roll leans to now; `None` when it leans to nothing.
+    fn wanted(&self) -> Option<u32> {
+        self.context
+            .bias
+            .filter(|_| self.leaning == Some(true))
+            .map(|bias| bias.kinds)
+    }
+
+    /// One entry of the `OR` table `table`.
+    fn one_entry<'t>(&mut self, table: &'t LootTable) -> Option<&'t LootEntry> {
+        let roll = self.draw(table)?;
+        let reached = table
+            .entries
+            .iter()
+            .filter(|entry| entry.threshold <= roll)
+            .map(|entry| entry.threshold)
+            .max();
+        let best: Vec<&LootEntry> = table
+            .entries
+            .iter()
+            .filter(|entry| Some(entry.threshold) == reached)
+            .collect();
+        // Entries with the same threshold share the chance.
+        pick(&best, self.below).copied()
+    }
+
+    /// One entry of the `OR` table `table`. When the roll leans and the entry can only give gear
+    /// of kinds the player does not wear, an entry that can give a worn one takes its place, each
+    /// with its own chance among those; how much gear a table gives stays as it is.
+    fn leaning_entry<'t>(
+        &mut self,
+        tables: &LootTables,
+        table: &'t LootTable,
+    ) -> Option<&'t LootEntry> {
+        let first = self.one_entry(table)?;
+        let Some(wanted) = self.wanted() else {
+            return Some(first);
+        };
+        if tables.kinds_of(&first.item) & (wanted | OTHER_KIND) != 0 || table.kinds & wanted == 0 {
+            return Some(first);
+        }
+        for _ in 0..BIAS_DRAWS {
+            if let Some(entry) = self.one_entry(table)
+                && tables.kinds_of(&entry.item) & wanted != 0
+            {
+                return Some(entry);
+            }
+        }
+        Some(first)
     }
 
     /// The roll of `table`: `None` when its level is not known.
@@ -906,22 +1266,7 @@ impl<F: FnMut(u32) -> u32> Walk<'_, '_, F> {
                 .filter(|entry| self.draw(table).is_some_and(|roll| roll >= entry.threshold))
                 .collect()
         } else {
-            let Some(roll) = self.draw(table) else {
-                return;
-            };
-            let reached = table
-                .entries
-                .iter()
-                .filter(|entry| entry.threshold <= roll)
-                .map(|entry| entry.threshold)
-                .max();
-            let best: Vec<&LootEntry> = table
-                .entries
-                .iter()
-                .filter(|entry| Some(entry.threshold) == reached)
-                .collect();
-            // Entries with the same threshold share the chance.
-            pick(&best, self.below).copied().into_iter().collect()
+            self.leaning_entry(tables, table).into_iter().collect()
         };
         for entry in dropped {
             let count = count_of(entry.quantity, self.below);
@@ -940,24 +1285,25 @@ impl<F: FnMut(u32) -> u32> Walk<'_, '_, F> {
                     entry.perks.clone()
                 },
             };
-            self.entry(tables, entry, count);
+            self.cell(tables, &entry.item, count);
             self.hint = outer;
         }
     }
 
-    /// `count` drops of `entry`: its item, the rolls of its table or the picks of its bucket.
-    fn entry(&mut self, tables: &LootTables, entry: &LootEntry, count: u32) {
-        if let Some(inner) = entry.item.strip_prefix(TABLE_PREFIX) {
+    /// `count` drops of the item cell `cell`: its item, the rolls of its table or the picks of
+    /// its bucket.
+    fn cell(&mut self, tables: &LootTables, cell: &str, count: u32) {
+        if let Some(inner) = cell.strip_prefix(TABLE_PREFIX) {
             for _ in 0..count {
                 if self.steps >= MAX_ROLL_STEPS {
                     break;
                 }
                 self.table(tables, inner);
             }
-        } else if let Some(bucket) = entry.item.strip_prefix(BUCKET_PREFIX) {
+        } else if let Some(bucket) = cell.strip_prefix(BUCKET_PREFIX) {
             self.bucket(tables, bucket, count);
         } else {
-            self.drop(&entry.item, count);
+            self.drop(cell, count);
         }
     }
 
@@ -981,7 +1327,18 @@ impl<F: FnMut(u32) -> u32> Walk<'_, '_, F> {
                 break;
             }
             self.steps += 1;
-            if let Some(entry) = pick(&items, self.below) {
+            let mut picked = pick(&items, self.below).copied();
+            if let Some(wanted) = self.wanted()
+                && picked.is_some_and(|entry| entry.kind != 0 && entry.kind & wanted == 0)
+            {
+                let worn: Vec<&BucketEntry> = items
+                    .iter()
+                    .copied()
+                    .filter(|entry| entry.kind & wanted != 0)
+                    .collect();
+                picked = pick(&worn, self.below).copied().or(picked);
+            }
+            if let Some(entry) = picked {
                 let amount = count_of(entry.quantity, self.below);
                 self.drop(&entry.item, amount);
             }
@@ -1278,8 +1635,10 @@ mod tests {
         content: None,
         player: Some(0),
         poi: None,
+        pvp_rank: None,
         tags: &[],
         reached_limits: &[],
+        bias: None,
     };
 
     fn bucket_item(bucket: &str, item: &str, tags: &str, match_one: bool) -> BucketItem {
@@ -1292,12 +1651,132 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_biased_table_leans_to_the_worn_kinds_and_gives_as_much_gear() {
+        const ROLLS: u32 = 4_000;
+        let row = |id: &str, and_or: &str, cells: &[&str]| LootRow {
+            id: id.to_owned(),
+            and_or: Some(and_or.to_owned()),
+            cells: (1..)
+                .zip(cells.iter().map(|cell| (*cell).to_owned()))
+                .collect(),
+            ..LootRow::default()
+        };
+        let probs = |id: &str, cells: &[&str]| LootRow {
+            max_roll: Some(100),
+            ..row(id, "", cells)
+        };
+        let rows = vec![
+            row(
+                "Chest",
+                "OR",
+                &["WoodT1", "[LTID]Bows", "[LBID]Arms", "[LBID]Armors"],
+            ),
+            probs("Chest_Probs", &["0", "50", "60", "80"]),
+            row("Bows", "OR", &["2hBowT5"]),
+        ];
+        let items = [
+            ("2hBowT5", "Weapon+EquippableTwoHand+Bow+Ranged"),
+            ("1hSwordT5", "Weapon+EquippableMainHand+Sword+Melee"),
+            ("2hAxeT5", "Weapon+EquippableTwoHand+2HAxe+Melee"),
+            ("HeavyChestT5", "Armor+EquippableChest+Heavy"),
+            ("LightChestT5", "Armor+EquippableChest+Light"),
+            ("RingT5", "Jewelry+EquippableRing"),
+        ];
+        let source = LootBiasSource {
+            tables: vec![("Chest".to_owned(), false)],
+            disabled_buckets: vec!["Armors".to_owned()],
+            item_classes: items
+                .iter()
+                .map(|(item, class)| ((*item).to_owned(), (*class).to_owned()))
+                .collect(),
+            chances: vec![70_000, 85_000],
+        };
+        let tables = tables(
+            rows,
+            vec![
+                bucket_item("Arms", "1hSwordT5", "", false),
+                bucket_item("Arms", "2hAxeT5", "", false),
+                bucket_item("Armors", "HeavyChestT5", "", false),
+                bucket_item("Armors", "LightChestT5", "", false),
+            ],
+        )
+        .with_biasing(source);
+        assert_eq!(tables.bias_of(1, ["RingT5"]), None, "a ring is of no kind");
+        let worn = tables
+            .bias_of(70, ["1HSWORDT5", "heavychestt5"])
+            .expect("bias");
+        assert_eq!(worn.chance, 85_000, "the top level's");
+        let count = |bias: Option<LootBias>| {
+            let mut seed = 7_u32;
+            let mut found: BTreeMap<String, u32> = BTreeMap::new();
+            for _ in 0..ROLLS {
+                let context = LootContext { bias, ..LEVELS };
+                let rolled = tables.roll("Chest", context, &mut |n| {
+                    seed = seed.wrapping_mul(LCG_MUL).wrapping_add(LCG_ADD);
+                    (seed >> 8) % n
+                });
+                for (item, count) in rolled.items {
+                    *found.entry(item).or_default() += count;
+                }
+            }
+            found
+        };
+        let near = |count: u32, wanted: u32| count.abs_diff(wanted) < ROLLS / 25;
+        let plain = count(None);
+        assert!(near(plain["1hSwordT5"], 400) && near(plain["2hBowT5"], 400));
+        let leaning = count(Some(worn));
+        assert!(near(leaning["WoodT1"], 2_000), "as much gear: {leaning:?}");
+        assert!(near(leaning["1hSwordT5"], 400 + 680), "{leaning:?}");
+        assert!(
+            leaning["2hAxeT5"] < 120 && leaning["2hBowT5"] < 120,
+            "{leaning:?}"
+        );
+        assert!(near(leaning["LightChestT5"], 400), "no part: {leaning:?}");
+    }
+
     /// The gear score hints of `items` dropped by entries without gear score columns.
     fn plain_hints(items: &[&str]) -> BTreeMap<String, DropGearScore> {
         items
             .iter()
             .map(|item| ((*item).to_owned(), DropGearScore::default()))
             .collect()
+    }
+
+    /// The retail shape of a PvP reward roll: a table that rolls on the PvP rank and a bucket
+    /// whose items hold the `equipped` tag.
+    #[test]
+    fn a_pvp_rank_table_rolls_the_rank_and_a_cell_rolls_its_bucket() {
+        const RANK: u32 = 20;
+        let tables = tables(
+            single("PvPRank", "[LBID]PvP_Weapons", "OR", Some("PvP_XP")),
+            vec![bucket_item("PvP_Weapons", "Sword", "equipped", false)],
+        );
+        let tags = [String::from("equipped")];
+        let ranked = LootContext {
+            pvp_rank: Some(RANK),
+            tags: &tags,
+            ..LEVELS
+        };
+        let mut first = |_: u32| 0;
+        let sword = [("Sword".to_owned(), 1)];
+        for cell in ["[LTID]PvPRank", "[LBID]PvP_Weapons"] {
+            assert_eq!(tables.roll_cell(cell, ranked, &mut first).items, sword);
+        }
+        assert_eq!(
+            tables.roll_cell("PorkT1", LEVELS, &mut first).items,
+            [("PorkT1".to_owned(), 1)]
+        );
+        let unranked = LootContext {
+            pvp_rank: None,
+            ..ranked
+        };
+        assert!(
+            tables
+                .roll("PvPRank", unranked, &mut first)
+                .items
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1617,8 +2096,10 @@ mod tests {
             content: Some(4),
             player: Some(9),
             poi: Some(0),
+            pvp_rank: None,
             tags: &[],
             reached_limits: &[],
+            bias: None,
         };
         let mut first = |_: u32| 0;
         let roll = |table: &str, below: &mut dyn FnMut(u32) -> u32| {
@@ -1908,8 +2389,10 @@ mod tests {
                 content: Some(LEVEL),
                 player: Some(LEVEL),
                 poi: None,
+                pvp_rank: None,
                 tags,
                 reached_limits: &[],
+                bias: None,
             };
             let mut state = 0_u32;
             let mut below = |n: u32| {
@@ -1930,6 +2413,53 @@ mod tests {
         let mut with_territory = drop.tags.clone();
         with_territory.push(TERRITORY_TAG.to_owned());
         assert_eq!(boots_in(&with_territory), ROLLS as usize, "{drop:?}");
+    }
+
+    /// An expedition's own gear and materials need its game mode's `LootTags`, and the raid's
+    /// materials those of its completion event.
+    #[test]
+    fn expedition_and_raid_loot_needs_the_tags_of_its_mode() {
+        const ROLLS: u32 = 4_000;
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let tables = LootTables::from_tables(&bundle.tables);
+        let modes = crate::instances::InstanceCatalog::from_tables(&bundle.tables);
+        let found = |table: &str, level: u32, tags: &[String], want: &str| {
+            let context = LootContext {
+                enemy: Some(level),
+                content: Some(level),
+                player: Some(level),
+                poi: None,
+                pvp_rank: None,
+                tags,
+                reached_limits: &[],
+                bias: None,
+            };
+            let mut state = 0_u32;
+            let mut below = |n: u32| {
+                state = state.wrapping_mul(LCG_MUL).wrapping_add(LCG_ADD);
+                (state >> LCG_SHIFT) % n.max(1)
+            };
+            (0..ROLLS)
+                .flat_map(|_| tables.roll(table, context, &mut below).items)
+                .filter(|(item, _)| item.to_lowercase().contains(want))
+                .count()
+        };
+        let boss = ["Named".to_owned()];
+        let amrine: Vec<String> = boss
+            .iter()
+            .chain(&modes.by_id("DungeonAmrine").expect("Amrine").loot_tags)
+            .cloned()
+            .collect();
+        assert_eq!(found("CreatureLootMaster", 24, &boss, "dungeon1t3"), 0);
+        assert!(found("CreatureLootMaster", 24, &amrine, "dungeon1t3") > 0);
+        let done = crate::game_mode_rewards::ModeRewards::from_tables(&bundle.tables)
+            .get("HercyneRaid_Reward")
+            .expect("reward")
+            .loot_tags
+            .clone();
+        let raid = "Raid_CompletionRewards";
+        assert_eq!(found(raid, 69, &[], "hercyneraidmaterial"), 0);
+        assert!(found(raid, 69, &done, "hercyneraidmaterial") > 0);
     }
 
     #[test]

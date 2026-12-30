@@ -42,6 +42,13 @@ impl GatewayTracker {
         restarted
     }
 
+    /// Work of a client of `gateway` arrived at `now`: a gateway that is watched is not silent.
+    pub fn heard(&mut self, gateway: &BusId, now: Instant) {
+        if let Some(seen) = self.gateways.get_mut(gateway) {
+            seen.last_seen = seen.last_seen.max(now);
+        }
+    }
+
     /// A join from `gateway` finished at `now`; an unknown gateway is watched from now on.
     pub fn joined(&mut self, gateway: &BusId, now: Instant) {
         self.gateways.entry(gateway.clone()).or_insert(Seen {
@@ -130,6 +137,23 @@ mod tests {
         assert!(gateways.silent(start + limit).is_empty());
         assert_eq!(gateways.silent(start + limit + INTERVAL), vec![id("gw-1")]);
         assert!(gateways.silent(start + limit + INTERVAL).is_empty());
+    }
+
+    /// Live 2026-12-29 14:03:38 CST: the sim dropped a player whose gateway ran on.
+    #[test]
+    fn a_gateway_whose_clients_work_arrives_is_not_silent() {
+        let start = Instant::now();
+        let limit = INTERVAL * MISSES;
+        let mut gateways = GatewayTracker::new(INTERVAL, MISSES);
+        gateways.beat(&beat("gw-1", STARTED_AT_MS), start);
+        gateways.heard(&id("gw-1"), start + limit);
+        gateways.heard(&id("gw-2"), start + limit);
+        assert!(gateways.silent(start + limit + INTERVAL).is_empty());
+        assert_eq!(
+            gateways.silent(start + limit * 2 + INTERVAL),
+            vec![id("gw-1")],
+            "nothing more came from it; one never watched is not in the list"
+        );
     }
 
     #[test]

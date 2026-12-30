@@ -7,72 +7,349 @@
 # quantity  how many are for sale each day, for the whole server. Filled up again at 5 am.
 #           0 takes the item off sale. A change during the day adds or takes the difference.
 
+# Prices: 1000 gold for an hour of gathering. Made by solo-lab/market/make.py (2026-12-29).
+# The merchant also buys every material below, as many a day as it sells, for this share of its
+# selling price (1.005: half a percent more; the two 5 % taxes keep it from printing money). 0: off.
+[gathered]
+buy_share = 1.005
+
 [materials]
-# Raw materials
-FeatherT1                = { price = 0.10, quantity =  500 }   # Feathers
-FiberT1                  = { price = 0.10, quantity = 2000 }   # Fibers
-FlintT1                  = { price = 0.10, quantity = 1000 }   # Flint
-WoodT1                   = { price = 0.10, quantity = 2000 }   # Green Wood
-OreT1                    = { price = 0.10, quantity = 2000 }   # Iron Ore
-PetrifiedFragmentsT1     = { price = 0.50, quantity =  100 }   # Petrified Fragments
-RawhideT1                = { price = 0.10, quantity = 2000 }   # Rawhide
-StoneT1                  = { price = 0.10, quantity = 2000 }   # Stone
-
-# Cooking
-BasilT1                  = { price = 0.10, quantity =  500 }   # Basil
-AppleBitterT1            = { price = 0.10, quantity =  500 }   # Bitter Apple
-CinnamonT1               = { price = 0.10, quantity =  500 }   # Cinnamon
-DillT1                   = { price = 0.10, quantity =  500 }   # Dill
-EggT1                    = { price = 0.10, quantity =  500 }   # Egg
-MeatGameT1               = { price = 0.10, quantity =  500 }   # Game Meat
-GarlicT1                 = { price = 0.10, quantity =  500 }   # Garlic
-GingerT1                 = { price = 0.10, quantity =  500 }   # Ginger
-HoneyT1                  = { price = 0.10, quantity =  500 }   # Honey
-MintT1                   = { price = 0.10, quantity =  500 }   # Mint
-MushroomT1               = { price = 0.10, quantity =  500 }   # Mushroom
-NutT1                    = { price = 0.10, quantity =  500 }   # Nut
-NutmegT1                 = { price = 0.10, quantity =  500 }   # Nutmeg
-OreganoT1                = { price = 0.10, quantity =  500 }   # Oregano
-PaprikaT1                = { price = 0.10, quantity =  500 }   # Paprika
-ParsleyT1                = { price = 0.10, quantity =  500 }   # Parsley
-PeppercornT1             = { price = 0.10, quantity =  500 }   # Peppercorn
-PorkT1                   = { price = 0.10, quantity =  500 }   # Pork
-PoultryT1                = { price = 0.10, quantity =  500 }   # Poultry
-RosemaryT1               = { price = 0.10, quantity =  500 }   # Rosemary
-SaffronT1                = { price = 0.10, quantity =  500 }   # Saffron
-SageT1                   = { price = 0.10, quantity =  500 }   # Sage
-SporeJellyT1             = { price = 0.10, quantity =  500 }   # Spore Jelly
-TarragonT1               = { price = 0.10, quantity =  500 }   # Tarragon
-ThymeT1                  = { price = 0.10, quantity =  500 }   # Thyme
-WaterT1                  = { price = 0.05, quantity = 1000 }   # Water
-
-# Alchemy
-AncientSporesT1          = { price = 0.20, quantity =  500 }   # Ancient-Attuned Spores
-AngryEarthSporesT1       = { price = 0.20, quantity =  500 }   # Angry Earth-Attuned Spores
-BeastSporesT1            = { price = 0.20, quantity =  500 }   # Beast-Attuned Spores
-BriarBudsT1              = { price = 0.20, quantity =  500 }   # Briar Buds
-BulrushCobT1             = { price = 0.20, quantity =  500 }   # Bulrush Cob
-EliteAngryEarthSporesT1  = { price = 0.20, quantity =  500 }   # Growth-Attuned Spores
-HerbT1                   = { price = 0.20, quantity =  500 }   # Hyssop
-EliteBeastSporesT1       = { price = 0.20, quantity =  500 }   # Rage-Attuned Spores
-ReedT1                   = { price = 0.20, quantity =  500 }   # Reeds
-
-# Other
-SaltpeterT1              = { price = 0.20, quantity =  500 }   # Saltpeter
-
-# Cooking ingredients found only in chests and crates (tier 1 to 5)
-MilkT1                   = { price = 0.10, quantity =  200 }   # Milk (tier 1)
-SaltT1                   = { price = 0.10, quantity =  200 }   # Salt (tier 1)
-SugarT1                  = { price = 0.10, quantity =  200 }   # Sugar (tier 1)
-YeastT1                  = { price = 0.10, quantity =  200 }   # Yeast (tier 1)
-OnionT1                  = { price = 0.30, quantity =  200 }   # Onion (tier 3)
-CauliflowerT1            = { price = 0.50, quantity =  200 }   # Cauliflower (tier 4)
-LemonT1                  = { price = 0.50, quantity =  200 }   # Lemon (tier 4)
-OrangeT1                 = { price = 0.50, quantity =  200 }   # Orange (tier 4)
-CoconutT1                = { price = 1.00, quantity =  200 }   # Coconut (tier 5)
-RiceT1                   = { price = 1.00, quantity =  200 }   # Rice (tier 5)
-StringBeanT1             = { price = 1.00, quantity =  200 }   # String Bean (tier 5)
-TomatoT1                 = { price = 1.00, quantity =  200 }   # Tomato (tier 5)
+AncientSporesT1              = { price = 0.44, quantity = 200000 }   # tables
+AngryEarthSporesT1           = { price = 0.66, quantity = 150000 }   # tables
+BeastSporesT1                = { price = 0.44, quantity = 200000 }   # tables
+BriarBudsT1                  = { price = 1.50, quantity = 67000 }   # measured
+BulrushCobT1                 = { price = 0.63, quantity = 160000 }   # measured
+EliteAngryEarthSporesT1      = { price = 0.51, quantity = 200000 }   # tables
+EliteBeastSporesT1           = { price = 0.60, quantity = 170000 }   # tables
+HerbT1                       = { price = 0.29, quantity = 200000 }   # measured
+ReedT1                       = { price = 0.86, quantity = 120000 }   # measured
+AloeGelT1                    = { price = 1.24, quantity = 81000 }   # tables
+LodestoneAirT1               = { price = 51.91, quantity = 1900 }   # mixed
+LodestoneDeathT1             = { price = 5.25, quantity = 19000 }   # mixed
+LodestoneEarthT1             = { price = 10.41, quantity = 9600 }   # measured
+LodestoneFireT1              = { price = 5.85, quantity = 17000 }   # measured
+LodestoneLifeT1              = { price = 4.42, quantity = 23000 }   # mixed
+LodestoneSoulT1              = { price = 11.29, quantity = 8800 }   # measured
+LodestoneWaterT1             = { price = 7.99, quantity = 12000 }   # mixed
+BlightrootT3                 = { price = 500.00, quantity =  500 }   # tables
+DragongloryT3                = { price = 500.00, quantity =  500 }   # mixed
+EarthspineT3                 = { price = 500.00, quantity =  500 }   # tables
+LifebloomT3                  = { price = 125.36, quantity =  700 }   # mixed
+RivercressT3                 = { price = 418.80, quantity =  500 }   # mixed
+ShockbulbT3                  = { price = 500.00, quantity =  500 }   # tables
+SoulsproutT3                 = { price = 500.00, quantity =  500 }   # tables
+AzothWaterT1                 = { price = 1.27, quantity = 79000 }   # measured
+BlightmothDustT1             = { price = 5.58, quantity = 18000 }   # tables
+EarthshellTailT1             = { price = 12.26, quantity = 8100 }   # mixed
+LifemothEyesT1               = { price = 12.50, quantity = 8000 }   # mixed
+LightningBeetleWingsT1       = { price = 9.15, quantity = 11000 }   # mixed
+PoisonStingerT5              = { price = 500.00, quantity =  500 }   # tables
+SalamanderSlimeT1            = { price = 6.77, quantity = 15000 }   # mixed
+SoulwyrmTongueT1             = { price = 4.63, quantity = 22000 }   # mixed
+SpinefishFinsT1              = { price = 6.38, quantity = 16000 }   # mixed
+AlchemyAirT1                 = { price = 1.01, quantity = 100000 }   # measured
+AlchemyDeathT1               = { price = 0.62, quantity = 160000 }   # measured
+AlchemyEarthT1               = { price = 0.68, quantity = 150000 }   # measured
+AlchemyFireT1                = { price = 0.59, quantity = 170000 }   # measured
+AlchemyLifeT1                = { price = 0.55, quantity = 180000 }   # measured
+AlchemySpiritT1              = { price = 0.90, quantity = 110000 }   # measured
+AlchemyWaterT1               = { price = 0.68, quantity = 150000 }   # measured
+AlchemyAirT2                 = { price = 19.41, quantity = 5100 }   # mixed
+AlchemyDeathT2               = { price = 47.76, quantity = 2000 }   # mixed
+AlchemyEarthT2               = { price = 35.32, quantity = 2800 }   # mixed
+AlchemyFireT2                = { price = 27.88, quantity = 3500 }   # mixed
+AlchemyLifeT2                = { price = 21.83, quantity = 4500 }   # mixed
+AlchemySpiritT2              = { price = 88.33, quantity = 1100 }   # mixed
+AlchemyWaterT2               = { price = 23.73, quantity = 4200 }   # mixed
+SaltpeterT1                  = { price = 0.52, quantity = 50000 }   # measured
+ClawT5                       = { price = 27.60, quantity = 3600 }   # measured
+HornT5                       = { price = 65.36, quantity = 1500 }   # mixed
+WaterT1                      = { price = 0.05, quantity = 100000 }   # as today
+AppleBitterT1                = { price = 0.10, quantity = 50000 }   # as today
+BasilT1                      = { price = 28.00, quantity = 3500 }   # measured
+CinnamonT1                   = { price = 28.00, quantity = 3500 }   # measured
+DillT1                       = { price = 28.00, quantity = 3500 }   # measured
+EggT1                        = { price = 37.01, quantity = 2700 }   # mixed
+GarlicT1                     = { price = 28.00, quantity = 3500 }   # measured
+GingerT1                     = { price = 28.00, quantity = 3500 }   # measured
+HoneyT1                      = { price = 2.05, quantity = 50000 }   # measured
+MeatGameT1                   = { price = 7.73, quantity = 13000 }   # measured
+MilkT1                       = { price = 1.16, quantity = 20000 }   # measured
+MintT1                       = { price = 28.00, quantity = 3500 }   # measured
+MushroomT1                   = { price = 5.03, quantity = 20000 }   # measured
+NutmegT1                     = { price = 28.00, quantity = 3500 }   # measured
+NutT1                        = { price = 1.67, quantity = 50000 }   # measured
+OreganoT1                    = { price = 28.00, quantity = 3500 }   # measured
+PaprikaT1                    = { price = 28.00, quantity = 3500 }   # measured
+ParsleyT1                    = { price = 28.00, quantity = 3500 }   # measured
+PeppercornT1                 = { price = 28.00, quantity = 3500 }   # measured
+PorkT1                       = { price = 2.45, quantity = 41000 }   # measured
+PoultryT1                    = { price = 3.89, quantity = 26000 }   # measured
+RosemaryT1                   = { price = 28.00, quantity = 3500 }   # measured
+SaffronT1                    = { price = 28.00, quantity = 3500 }   # measured
+SageT1                       = { price = 28.00, quantity = 3500 }   # measured
+SaltT1                       = { price = 0.10, quantity = 20000 }   # as today
+SporeJellyT1                 = { price = 0.10, quantity = 50000 }   # as today
+SugarT1                      = { price = 0.10, quantity = 20000 }   # as today
+TarragonT1                   = { price = 28.00, quantity = 3500 }   # measured
+ThymeT1                      = { price = 28.00, quantity = 3500 }   # measured
+YeastT1                      = { price = 0.10, quantity = 20000 }   # as today
+CarrotT1                     = { price = 0.56, quantity = 180000 }   # measured
+CornT1                       = { price = 1.12, quantity = 90000 }   # measured
+CranberryT1                  = { price = 2.32, quantity = 43000 }   # mixed
+FishingBassLargeT1           = { price = 89.14, quantity = 1100 }   # fish
+FishingBassMediumT1          = { price = 66.85, quantity = 1400 }   # fish
+FishingBassSmallT1           = { price = 34.51, quantity = 2800 }   # fish
+FishingBluefishLargeT1       = { price = 89.14, quantity = 1100 }   # fish
+FishingBluefishMediumT1      = { price = 66.85, quantity = 1400 }   # fish
+FishingBluefishSmallT1       = { price = 34.51, quantity = 2800 }   # fish
+FishingFlounderLargeT1       = { price = 89.14, quantity = 1100 }   # fish
+FishingFlounderMediumT1      = { price = 66.85, quantity = 1400 }   # fish
+FishingFlounderSmallT1       = { price = 34.51, quantity = 2800 }   # fish
+FishingHakeLargeT1           = { price = 89.14, quantity = 1100 }   # fish
+FishingHakeMediumT1          = { price = 66.85, quantity = 1400 }   # fish
+FishingHakeSmallT1           = { price = 34.51, quantity = 2800 }   # fish
+FishingMackerelLargeT1       = { price = 89.14, quantity = 1100 }   # fish
+FishingMackerelMediumT1      = { price = 66.85, quantity = 1400 }   # fish
+FishingMackerelSmallT1       = { price = 34.51, quantity = 2800 }   # fish
+FishingPerchLargeT1          = { price = 89.14, quantity = 1100 }   # fish
+FishingPerchMediumT1         = { price = 66.85, quantity = 1400 }   # fish
+FishingPerchSmallT1          = { price = 34.51, quantity = 2800 }   # fish
+FishingPikeLargeT1           = { price = 89.14, quantity = 1100 }   # fish
+FishingPikeMediumT1          = { price = 66.85, quantity = 1400 }   # fish
+FishingPikeSmallT1           = { price = 34.51, quantity = 2800 }   # fish
+FishingSalmonFatT1           = { price = 213.92, quantity =  500 }   # fish
+FishingSalmonLargeT1         = { price = 89.14, quantity = 1100 }   # fish
+FishingSalmonMediumT1        = { price = 66.85, quantity = 1400 }   # fish
+FishingSalmonSmallT1         = { price = 34.51, quantity = 2800 }   # fish
+FishingSnapperLargeT1        = { price = 89.14, quantity = 1100 }   # fish
+FishingSnapperMediumT1       = { price = 66.85, quantity = 1400 }   # fish
+FishingSnapperSmallT1        = { price = 34.51, quantity = 2800 }   # fish
+FishingSunfishLargeT1        = { price = 89.14, quantity = 1100 }   # fish
+FishingSunfishMediumT1       = { price = 66.85, quantity = 1400 }   # fish
+FishingSunfishSmallT1        = { price = 34.51, quantity = 2800 }   # fish
+FishingTroutLargeT1          = { price = 89.14, quantity = 1100 }   # fish
+FishingTroutMediumT1         = { price = 66.85, quantity = 1400 }   # fish
+FishingTroutSmallT1          = { price = 34.51, quantity = 2800 }   # fish
+RedMeatT1                    = { price = 1.87, quantity = 54000 }   # measured
+SquashT1                     = { price = 0.26, quantity = 200000 }   # measured
+StrawberryT1                 = { price = 0.59, quantity = 170000 }   # measured
+BarleyT1                     = { price = 0.71, quantity = 140000 }   # mixed
+BerryT1                      = { price = 0.24, quantity = 200000 }   # measured
+BlueberryT1                  = { price = 0.24, quantity = 200000 }   # measured
+CabbageT1                    = { price = 0.48, quantity = 200000 }   # measured
+CactusFleshT1                = { price = 5.07, quantity = 20000 }   # mixed
+FishingCatfishLargeT2        = { price = 534.80, quantity =  500 }   # fish
+FishingCatfishMediumT2       = { price = 267.40, quantity =  500 }   # fish
+FishingCatfishSmallT2        = { price = 213.92, quantity =  500 }   # fish
+FishingClamsSmallT2          = { price = 213.92, quantity =  500 }   # fish
+FishingCodLargeT2            = { price = 534.80, quantity =  500 }   # fish
+FishingCodMediumT2           = { price = 267.40, quantity =  500 }   # fish
+FishingCodSmallT2            = { price = 213.92, quantity =  500 }   # fish
+FishingHalibutLargeT2        = { price = 534.80, quantity =  500 }   # fish
+FishingHalibutMediumT2       = { price = 267.40, quantity =  500 }   # fish
+FishingHalibutSmallT2        = { price = 213.92, quantity =  500 }   # fish
+FishingSquidLargeT2          = { price = 534.80, quantity =  500 }   # fish
+FishingSquidMediumT2         = { price = 267.40, quantity =  500 }   # fish
+FishingSquidSmallT2          = { price = 213.92, quantity =  500 }   # fish
+FishingSturgeonLargeT2       = { price = 534.80, quantity =  500 }   # fish
+FishingSturgeonMediumT2      = { price = 267.40, quantity =  500 }   # fish
+FishingSturgeonSmallT2       = { price = 213.92, quantity =  500 }   # fish
+HamHockT1                    = { price = 35.71, quantity = 2800 }   # mixed
+MelonT1                      = { price = 37.18, quantity = 2600 }   # measured
+OnionT1                      = { price = 0.30, quantity = 20000 }   # as today
+PotatoT1                     = { price = 0.74, quantity = 140000 }   # measured
+VenisonT1                    = { price = 2.67, quantity = 38000 }   # measured
+WormwoodT1                   = { price = 28.00, quantity = 3500 }   # measured
+BroccoliT1                   = { price = 0.73, quantity = 140000 }   # measured
+CauliflowerT1                = { price = 0.50, quantity = 20000 }   # as today
+FishingDragonFishLargeT3     = { price = 534.80, quantity =  500 }   # fish
+FishingDragonFishMediumT3    = { price = 356.53, quantity =  500 }   # fish
+FishingDragonFishSmallT3     = { price = 356.53, quantity =  500 }   # fish
+FishingFrogfishLargeT3       = { price = 534.80, quantity =  500 }   # fish
+FishingFrogfishMediumT3      = { price = 356.53, quantity =  500 }   # fish
+FishingFrogfishSmallT3       = { price = 356.53, quantity =  500 }   # fish
+FishingPaddlefishLargeT3     = { price = 534.80, quantity =  500 }   # fish
+FishingPaddlefishMediumT3    = { price = 356.53, quantity =  500 }   # fish
+FishingPaddlefishSmallT3     = { price = 356.53, quantity =  500 }   # fish
+FishingPearlOysterSmallT3    = { price = 356.53, quantity =  500 }   # fish
+FishingPiranhaLargeT3        = { price = 534.80, quantity =  500 }   # fish
+FishingPiranhaMediumT3       = { price = 356.53, quantity =  500 }   # fish
+FishingPiranhaSmallT3        = { price = 356.53, quantity =  500 }   # fish
+FishingSculpinLargeT3        = { price = 534.80, quantity =  500 }   # fish
+FishingSculpinMediumT3       = { price = 356.53, quantity =  500 }   # fish
+FishingSculpinSmallT3        = { price = 356.53, quantity =  500 }   # fish
+FishingSpeartoothSharkLargeT3 = { price = 534.80, quantity =  500 }   # fish
+FishingSpeartoothSharkMediumT3 = { price = 356.53, quantity =  500 }   # fish
+FishingSpeartoothSharkSmallT3 = { price = 356.53, quantity =  500 }   # fish
+FishingStingRayLargeT3       = { price = 534.80, quantity =  500 }   # fish
+FishingStingRayMediumT3      = { price = 356.53, quantity =  500 }   # fish
+FishingStingRaySmallT3       = { price = 356.53, quantity =  500 }   # fish
+FishingSwordfishLargeT3      = { price = 534.80, quantity =  500 }   # fish
+FishingSwordfishMediumT3     = { price = 356.53, quantity =  500 }   # fish
+FishingSwordfishSmallT3      = { price = 356.53, quantity =  500 }   # fish
+LemonT1                      = { price = 0.50, quantity = 20000 }   # as today
+OrangeT1                     = { price = 0.50, quantity = 20000 }   # as today
+TurkeyBreastT1               = { price = 378.05, quantity =  500 }   # mixed
+VenisonTenderloinT1          = { price = 32.63, quantity = 3000 }   # mixed
+WheatT1                      = { price = 5.04, quantity = 20000 }   # mixed
+AppleT1                      = { price = 19.39, quantity = 5100 }   # measured
+ArmadilloMeatT5              = { price = 339.29, quantity =  500 }   # tables
+BananaT1                     = { price = 4.60, quantity = 22000 }   # measured
+BearFlankT1                  = { price = 31.78, quantity = 3100 }   # mixed
+CoconutT1                    = { price = 1.00, quantity = 20000 }   # as today
+FishingAbaiaT5               = { price = 267.40, quantity =  500 }   # fish
+FishingAnglerFishT5          = { price = 267.40, quantity =  500 }   # fish
+FishingAnmisemaT5            = { price = 267.40, quantity =  500 }   # fish
+FishingBishopFishT5          = { price = 267.40, quantity =  500 }   # fish
+FishingEgedeSerpeT5          = { price = 267.40, quantity =  500 }   # fish
+FishingHafgufaT5             = { price = 267.40, quantity =  500 }   # fish
+FishingMandjeMandjeT5        = { price = 267.40, quantity =  500 }   # fish
+FishingMerlionT5             = { price = 267.40, quantity =  500 }   # fish
+FishingMerrowT5              = { price = 267.40, quantity =  500 }   # fish
+FishingMishipeshuT5          = { price = 267.40, quantity =  500 }   # fish
+FishingMoragT5               = { price = 267.40, quantity =  500 }   # fish
+FishingNamazuT5              = { price = 267.40, quantity =  500 }   # fish
+FishingOgopogoT5             = { price = 267.40, quantity =  500 }   # fish
+FishingPrismaticT52          = { price = 267.40, quantity =  500 }   # fish
+FishingSelkieT5              = { price = 267.40, quantity =  500 }   # fish
+FishingTessieT5              = { price = 267.40, quantity =  500 }   # fish
+MycodendraFleshT1            = { price = 0.16, quantity = 200000 }   # tables
+PorkBellyT1                  = { price = 51.00, quantity = 1900 }   # tables
+RabbitT1                     = { price = 366.59, quantity =  500 }   # mixed
+RiceT1                       = { price = 1.00, quantity = 20000 }   # as today
+ScorpionMeatT5               = { price = 5.83, quantity = 17000 }   # mixed
+StringBeanT1                 = { price = 1.00, quantity = 20000 }   # as today
+TomatoT1                     = { price = 1.00, quantity = 20000 }   # as today
+TurkeyThighT1                = { price = 53.74, quantity = 1800 }   # mixed
+UnpetrifiedFleshT1           = { price = 88.47, quantity = 1100 }   # tables
+PigmentBlack                 = { price = 3.00, quantity = 33000 }   # mixed
+PigmentBlue                  = { price = 1.20, quantity = 84000 }   # tables
+PigmentBrown                 = { price = 1.20, quantity = 84000 }   # tables
+PigmentCyan                  = { price = 1.20, quantity = 84000 }   # tables
+PigmentGreen                 = { price = 1.20, quantity = 84000 }   # tables
+PigmentMagenta               = { price = 1.20, quantity = 84000 }   # tables
+PigmentOrange                = { price = 1.20, quantity = 84000 }   # tables
+PigmentPurple                = { price = 1.20, quantity = 84000 }   # tables
+PigmentRed                   = { price = 1.20, quantity = 84000 }   # tables
+PigmentTurquoise             = { price = 1.44, quantity = 70000 }   # mixed
+PigmentWhite                 = { price = 2.81, quantity = 36000 }   # mixed
+PigmentYellow                = { price = 1.20, quantity = 84000 }   # tables
+FeatherT1                    = { price = 0.76, quantity = 130000 }   # measured
+OilT1                        = { price = 1.01, quantity = 99000 }   # measured
+FiberT1                      = { price = 0.10, quantity = 200000 }   # measured
+FlintT1                      = { price = 1.77, quantity = 57000 }   # measured
+OreT1                        = { price = 0.24, quantity = 200000 }   # measured
+PetrifiedFragmentsT1         = { price = 2.47, quantity = 40000 }   # tables
+PristineBearClawT1           = { price = 500.00, quantity =  500 }   # tables
+PristineBearPeltT1           = { price = 500.00, quantity =  500 }   # tables
+PristineWolfClawT1           = { price = 500.00, quantity =  500 }   # tables
+RabbitsFootT1                = { price = 500.00, quantity =  500 }   # mixed
+RawhideT1                    = { price = 0.43, quantity = 200000 }   # measured
+StoneT1                      = { price = 0.22, quantity = 200000 }   # measured
+WoodT1                       = { price = 0.16, quantity = 200000 }   # measured
+AmberT1                      = { price = 43.87, quantity = 2200 }   # measured
+AmethystT1                   = { price = 43.87, quantity = 2200 }   # measured
+AquamarineT1                 = { price = 43.87, quantity = 2200 }   # measured
+CarnelianT1                  = { price = 43.87, quantity = 2200 }   # measured
+DiamondT1                    = { price = 43.87, quantity = 2200 }   # measured
+EmeraldT1                    = { price = 43.87, quantity = 2200 }   # measured
+FaeIronT1                    = { price = 29.76, quantity = 3300 }   # mixed
+JadeT1                       = { price = 43.87, quantity = 2200 }   # measured
+JasperT1                     = { price = 43.87, quantity = 2200 }   # measured
+MalachiteT1                  = { price = 43.87, quantity = 2200 }   # measured
+MoonstoneT1                  = { price = 43.87, quantity = 2200 }   # measured
+OnyxT1                       = { price = 43.87, quantity = 2200 }   # measured
+OpalT1                       = { price = 43.87, quantity = 2200 }   # measured
+OrePreciousT1                = { price = 0.15, quantity = 200000 }   # measured
+PetrifiedHeartT1             = { price = 88.47, quantity = 1100 }   # tables
+PetrifiedWoodT1              = { price = 13.67, quantity = 7300 }   # mixed
+RagehideT1                   = { price = 27.60, quantity = 3600 }   # measured
+RubyT1                       = { price = 43.87, quantity = 2200 }   # measured
+SapphireT1                   = { price = 43.87, quantity = 2200 }   # measured
+ShadeclothT1                 = { price = 10.45, quantity = 9500 }   # measured
+TopazT1                      = { price = 43.87, quantity = 2200 }   # measured
+TurquoiseT1                  = { price = 43.87, quantity = 2200 }   # measured
+WoodT2                       = { price = 0.30, quantity = 200000 }   # measured
+AmberT2                      = { price = 107.72, quantity =  900 }   # mixed
+AmethystT2                   = { price = 107.72, quantity =  900 }   # mixed
+AquamarineT2                 = { price = 107.72, quantity =  900 }   # mixed
+CarnelianT2                  = { price = 107.72, quantity =  900 }   # mixed
+DiamondT2                    = { price = 107.72, quantity =  900 }   # mixed
+EmeraldT2                    = { price = 107.72, quantity =  900 }   # mixed
+JadeT2                       = { price = 107.72, quantity =  900 }   # mixed
+JasperT2                     = { price = 107.72, quantity =  900 }   # mixed
+MalachiteT2                  = { price = 107.72, quantity =  900 }   # mixed
+MoonstoneT2                  = { price = 107.72, quantity =  900 }   # mixed
+OnyxT2                       = { price = 107.72, quantity =  900 }   # mixed
+OpalT2                       = { price = 107.72, quantity =  900 }   # mixed
+OrePreciousT2                = { price = 0.16, quantity = 200000 }   # measured
+PhasefiberT1                 = { price = 28.49, quantity = 3500 }   # measured
+RatTail                      = { price = 16.48, quantity = 6000 }   # tables
+RubyT2                       = { price = 107.72, quantity =  900 }   # mixed
+SapphireT2                   = { price = 107.72, quantity =  900 }   # mixed
+ShadowfurT1                  = { price = 4.91, quantity = 20000 }   # mixed
+SulfurChunk                  = { price = 2.56, quantity = 39000 }   # tables
+TopazT2                      = { price = 107.72, quantity =  900 }   # mixed
+TurquoiseT2                  = { price = 107.72, quantity =  900 }   # mixed
+VoidsteelT1                  = { price = 52.30, quantity = 1900 }   # tables
+WhisperwoodT1                = { price = 55.94, quantity = 1700 }   # mixed
+AmberT3                      = { price = 25.92, quantity = 3800 }   # measured
+AmethystT3                   = { price = 25.92, quantity = 3800 }   # measured
+AquamarineT3                 = { price = 25.92, quantity = 3800 }   # measured
+AzuriteChunkT1               = { price = 20.54, quantity = 4800 }   # mixed
+CarnelianT3                  = { price = 25.92, quantity = 3800 }   # measured
+DiamondT3                    = { price = 25.92, quantity = 3800 }   # measured
+EbonwoodT1                   = { price = 13.47, quantity = 7400 }   # mixed
+EmeraldT3                    = { price = 25.92, quantity = 3800 }   # measured
+FiberT4                      = { price = 0.15, quantity = 200000 }   # measured
+JadeT3                       = { price = 25.92, quantity = 3800 }   # measured
+JasperT3                     = { price = 25.92, quantity = 3800 }   # measured
+MalachiteT3                  = { price = 25.92, quantity = 3800 }   # measured
+MoonstoneT3                  = { price = 25.92, quantity = 3800 }   # measured
+OnyxT3                       = { price = 25.92, quantity = 3800 }   # measured
+OpalT3                       = { price = 25.92, quantity = 3800 }   # measured
+OrePreciousT3                = { price = 0.18, quantity = 200000 }   # measured
+OreT4                        = { price = 0.38, quantity = 200000 }   # measured
+RawhideT4                    = { price = 0.36, quantity = 200000 }   # measured
+RubyT3                       = { price = 25.92, quantity = 3800 }   # measured
+SapphireT3                   = { price = 25.92, quantity = 3800 }   # measured
+ScalecordT1                  = { price = 11.33, quantity = 8800 }   # mixed
+StoneT4                      = { price = 0.56, quantity = 180000 }   # measured
+TopazT3                      = { price = 25.92, quantity = 3800 }   # measured
+TurquoiseT3                  = { price = 25.92, quantity = 3800 }   # measured
+WoodT4                       = { price = 0.27, quantity = 200000 }   # measured
+AmberT4                      = { price = 237.89, quantity =  500 }   # mixed
+AmethystT4                   = { price = 237.89, quantity =  500 }   # mixed
+AquamarineT4                 = { price = 237.89, quantity =  500 }   # mixed
+CarnelianT4                  = { price = 237.89, quantity =  500 }   # mixed
+ChitinHideT5                 = { price = 4.30, quantity = 23000 }   # mixed
+CinnabarT1                   = { price = 71.33, quantity = 1400 }   # tables
+DiamondT4                    = { price = 237.89, quantity =  500 }   # mixed
+EmeraldT4                    = { price = 237.89, quantity =  500 }   # mixed
+FeatherBlackT1               = { price = 500.00, quantity =  500 }   # mixed
+FiberT5                      = { price = 0.19, quantity = 200000 }   # measured
+FiberT52                     = { price = 0.13, quantity = 200000 }   # measured
+JadeT4                       = { price = 237.89, quantity =  500 }   # mixed
+JasperT4                     = { price = 237.89, quantity =  500 }   # mixed
+MalachiteT4                  = { price = 237.89, quantity =  500 }   # mixed
+MoonstoneT4                  = { price = 237.89, quantity =  500 }   # mixed
+OnyxT4                       = { price = 237.89, quantity =  500 }   # mixed
+OpalT4                       = { price = 237.89, quantity =  500 }   # mixed
+OreT5                        = { price = 0.33, quantity = 200000 }   # measured
+OreT52                       = { price = 0.43, quantity = 200000 }   # tables
+RawhideT5                    = { price = 0.27, quantity = 200000 }   # measured
+RawhideT52                   = { price = 0.48, quantity = 200000 }   # measured
+RubyT4                       = { price = 237.89, quantity =  500 }   # mixed
+Sandstone                    = { price = 4.35, quantity = 23000 }   # measured
+SapphireT4                   = { price = 237.89, quantity =  500 }   # mixed
+ScaleclothT1                 = { price = 43.72, quantity = 2200 }   # tables
+ScarhideT1                   = { price = 40.62, quantity = 2400 }   # mixed
+TopazT4                      = { price = 237.89, quantity =  500 }   # mixed
+TurquoiseT4                  = { price = 237.89, quantity =  500 }   # mixed
+WildwoodT1                   = { price = 36.52, quantity = 2700 }   # tables
+WoodT5                       = { price = 0.26, quantity = 200000 }   # measured
+WoodT52                      = { price = 0.37, quantity = 200000 }   # tables
 
 # CRAFTED ITEMS - the merchant pays more the higher the seller's own crafting level is.
 #
@@ -93,13 +370,807 @@ stack_share = 0.05
 gear_per_day = 5
 stack_per_day = 50
 
-# Items with a value of their own (coins, by a beginner); 0: the merchant does not buy it.
+# Items with a price of their own, the same for every crafting level and rarity; 0: not bought.
+# Materials at the prices above, both trading taxes and 10 % profit.
 [crafted.item_value]
-# These meals cost little to cook from bought ingredients; more would print money.
-FoodManaT4 = 0.25
-FoodHealthRecoveryT4 = 0.25
-FoodManaT5 = 0.50
-FoodHealthRecoveryT5 = 0.50
+1hElementalGauntlet_IceT2 = 28.78
+1hElementalGauntlet_IceT3 = 59.81
+1hElementalGauntlet_IceT4 = 287.41
+1hElementalGauntlet_IceT5 = 407.14
+1hElementalGauntlet_IceT52 = 1350.69
+1hFlail_HeavyKnightT5 = 11391.57
+1hFlail_Regiment_T4 = 1267.84
+1hFlailT2 = 26.30
+1hFlailT3 = 107.64
+1hFlailT4 = 264.36
+1hFlailT5 = 648.18
+1hFlailT52 = 1402.46
+1hGauntletIce_AdeptCryomancersGauntletT2_V2 = 123.13
+1hGauntletIce_ArcticDuskT3_V2 = 665.06
+1hGauntletIce_BrineOfTheFrostyShoreT4_V2 = 1160.86
+1hGauntletIce_SubduersWrathT4_V2 = 1160.86
+1hGauntletIce_ThundersnowT4_V2 = 1160.86
+1hGauntletIce_WhisperFromTheFrozenValeT3_V2 = 631.82
+1hGauntletVoid_AdeptVoidmageT2_V2 = 121.67
+1hGauntletVoid_ATerribleEchoT4_V2 = 1131.68
+1hGauntletVoid_NewMoonsCurseT4_V2 = 1131.68
+1hGauntletVoid_SurgingHatredT3_V2 = 624.52
+1hGauntletVoid_VileMercyT3_V2 = 657.76
+1hGauntletVoid_WeepingRageT4_V2 = 1131.68
+1hGauntletVoidT2 = 28.35
+1hGauntletVoidT3 = 59.37
+1hGauntletVoidT4 = 286.97
+1hGauntletVoidT5 = 406.70
+1hGauntletVoidT52 = 1350.25
+1hHatchetT2 = 11.81
+1hHatchetT3 = 78.05
+1hHatchetT4 = 228.39
+1hHatchetT5 = 637.19
+1hHatchetT52 = 1391.47
+1hLongsword_BalanceOfTimeT3_V2 = 545.56
+1hLongsword_SaplingBrandT2_V2 = 183.04
+1hLongsword_TheFirstOfManyT3_V2 = 545.56
+1hLongsword_TidalReaverT3_V2 = 545.56
+1hRapier_BalancedBladeT3_V2 = 545.56
+1hRapier_DeceitoftheDefilerT3_V2 = 545.56
+1hRapier_TwigoftheAzothTreeT2_V2 = 183.04
+1hShieldAT2 = 11.81
+1hShieldAT3 = 78.05
+1hShieldAT4 = 228.39
+1hShieldAT5 = 637.19
+1hShieldAT52 = 1391.47
+1hShieldBT3 = 87.35
+1hShieldBT4 = 253.37
+1hShieldBT5 = 700.55
+1hShieldBT52 = 1530.25
+1hShieldDT4 = 303.31
+1hShieldDT5 = 827.25
+1hShieldDT52 = 1807.81
+1hSickleT2 = 11.81
+1hSickleT3 = 78.05
+1hSickleT4 = 228.39
+1hSickleT5 = 637.19
+1hSickleT52 = 1391.47
+1hSkinningKnifeT2 = 11.81
+1hSkinningKnifeT3 = 78.05
+1hSkinningKnifeT4 = 228.39
+1hSkinningKnifeT5 = 637.19
+1hSkinningKnifeT52 = 1391.47
+1HswordBT2 = 11.81
+1HswordBT3 = 78.05
+1HswordBT4 = 228.39
+1HswordBT5 = 637.19
+1HswordBT52 = 1391.47
+1hSwordT2 = 11.81
+1hSwordT3 = 78.05
+1hSwordT4 = 228.39
+1hSwordT5 = 637.19
+1hSwordT52 = 1391.47
+1hThrowingAxe_CorruptedRemnantT3_V2 = 545.56
+1hThrowingAxe_CrowsNestT3_V2 = 545.56
+1hThrowingAxe_SandscribeT4_V2 = 1008.58
+1hThrowingAxe_SaplingsFuryT2_V2 = 183.04
+2hAxeT2 = 20.52
+2hAxeT3 = 127.42
+2hAxeT4 = 356.12
+2hAxeT5 = 956.83
+2hAxeT52 = 2088.25
+2hBlunderbuss_Exorciser4000T4_V2 = 1258.29
+2hBlunderbuss_SlapdashT4_V2 = 1258.29
+2hBlunderbussT2 = 18.57
+2hBlunderbussT3 = 84.81
+2hBlunderbussT4 = 210.96
+2hBlunderbussT5 = 581.37
+2hBlunderbussT52 = 1260.22
+2hBow_BowoftheDarkRangerT3_V2 = 785.95
+2hBow_LongbowoftheArcaneEyeT4_V2 = 1183.81
+2hBow_SirensCallT4_V2 = 1112.10
+2hBow_ThreadOfFateT3_V2 = 634.00
+2hBow_VenerableRecurveT2_V2 = 102.70
+2hBow_WatchfulEyeT4_V2 = 1112.10
+2hBowT2 = 16.58
+2hBowT3 = 111.71
+2hBowT4 = 236.51
+2hBowT5 = 673.25
+2hBowT52 = 1773.84
+2hCelestialStaff_LifeT2 = 24.43
+2hCelestialStaff_LifeT3 = 82.50
+2hCelestialStaff_LifeT4 = 149.22
+2hCelestialStaff_LifeT5 = 373.41
+2hCelestialStaff_LifeT52 = 960.40
+2hElementalStaff_FireT2 = 24.72
+2hElementalStaff_FireT3 = 82.79
+2hElementalStaff_FireT4 = 149.51
+2hElementalStaff_FireT5 = 373.70
+2hElementalStaff_FireT52 = 960.69
+2hFishingPoleT2 = 16.58
+2hFishingPoleT3 = 111.71
+2hFishingPoleT4 = 236.51
+2hFishingPoleT5 = 673.25
+2hFishingPoleT52 = 1773.84
+2hGreataxe_EarthBatteredAxeT2_V2 = 206.24
+2hGreataxe_GreataxeoftheCollosalBreachT3_V2 = 711.13
+2hGreataxe_TippingPointT3_V2 = 711.13
+2hGreatAxeT2 = 20.52
+2hGreatAxeT3 = 127.42
+2hGreatAxeT4 = 356.12
+2hGreatAxeT5 = 956.83
+2hGreatAxeT52 = 2088.25
+2hGreatSword_BaneOfCorruptionT4_V2 = 1040.98
+2hGreatSword_GirasolT4_V2 = 1123.63
+2hGreatSword_IronBloodedBladeT4_V2 = 1226.23
+2hGreatSword_ResultsT4_V2 = 1156.82
+2hGreatSword_TheSimpleBladeT4_V2 = 1226.23
+2hGreatSwordT2 = 22.46
+2hGreatSwordT3 = 121.23
+2hGreatSwordT4 = 334.26
+2hGreatSwordT5 = 896.59
+2hGreatSwordT52 = 1952.58
+2hInstrumentDrumT2 = 67.33
+2hInstrumentFluteT2 = 67.33
+2hInstrumentGuitarT2 = 67.33
+2hInstrumentMandolinT2 = 67.33
+2hInstrumentUprightBassT2 = 67.33
+2hMusket_CalamityT3_V2 = 657.64
+2hMusket_HuntersLongshotT2_V2 = 193.11
+2hMusket_MusketoftheCorruptedGuardianT3_V2 = 657.64
+2hMusketT2 = 20.52
+2hMusketT3 = 127.42
+2hMusketT4 = 356.12
+2hMusketT5 = 956.83
+2hMusketT52 = 2088.25
+2hPickT2 = 20.52
+2hPickT3 = 127.42
+2hPickT4 = 356.12
+2hPickT5 = 956.83
+2hPickT52 = 2088.25
+2hSpear_DryadWalkingStickT2_V2 = 193.11
+2hSpear_LastLightT3_V2 = 657.64
+2hSpear_SpreadofMaliceT3_V2 = 809.59
+2hSpearT2 = 17.79
+2hSpearT3 = 98.41
+2hSpearT4 = 206.53
+2hSpearT5 = 587.22
+2hSpearT52 = 1541.07
+2hStaffFire_BreachHuntersFireStaffT3_V2 = 573.87
+2hStaffFire_EruptionT4_V2 = 946.75
+2hStaffFire_InsatiableWantT4_V2 = 946.75
+2hStaffFire_MagmaCoreStaffT4_V2 = 946.75
+2hStaffFire_PurestIntentionsT3_V2 = 540.63
+2hStaffFire_SparklightT2_V2 = 101.25
+2hStaffLife_BalanceofLifeT4_V2 = 961.68
+2hStaffLife_CorruptedLifeStaffT3_V2 = 590.43
+2hStaffLife_DevoutWorryT4_V2 = 961.68
+2hStaffLife_GaiasWhimT3_V2 = 518.07
+2hStaffLife_GraspingLightT4_V2 = 961.68
+2hStaffLife_ShamanInitiatesStaffT2_V2 = 178.52
+2hWarhammer_CrystallineCrusherT3_V2 = 711.13
+2hWarhammer_DefenderofDarknessT3_V2 = 711.13
+2hWarhammer_EarthenSmasherT2_V2 = 206.24
+2hWarhammerT2 = 20.52
+2hWarhammerT3 = 127.42
+2hWarhammerT4 = 356.12
+2hWarhammerT5 = 956.83
+2hWarhammerT52 = 2088.25
+AlchemyAirT3 = 24.55
+AlchemyDeathT3 = 15.07
+AlchemyEarthT3 = 16.53
+AlchemyFireT3 = 14.34
+AlchemyLifeT3 = 13.37
+AlchemySpiritT3 = 21.88
+AlchemyWaterT3 = 16.53
+AlkahestT1 = 0.76
+AlkahestT2 = 1.47
+AlkahestT3 = 2.17
+AlkahestT4 = 2.88
+AlkahestT5 = 5.13
+AmberCutT1 = 54.99
+AmberCutT2 = 149.27
+AmberCutT3 = 74.62
+AmberCutT4 = 376.06
+AmethystCutT1 = 55.52
+AmethystCutT2 = 151.94
+AmethystCutT3 = 85.32
+AmethystCutT4 = 440.26
+Amulet_EtherealT2 = 7.29
+Amulet_EtherealT3 = 81.98
+Amulet_EtherealT4 = 254.87
+Amulet_EtherealT5 = 823.61
+Amulet_Mythril_T52 = 2220.51
+AmuletT2 = 7.29
+AmuletT3 = 48.36
+AmuletT4 = 152.32
+AmuletT5 = 510.48
+AquaeRejyaT1 = 75.33
+AquamarineCutT1 = 54.99
+AquamarineCutT2 = 149.27
+AquamarineCutT3 = 74.62
+AquamarineCutT4 = 376.06
+BlockT2 = 1.06
+BlockT3 = 9.30
+BlockT4 = 27.70
+BlockT5 = 233.41
+BlockT51 = 1177.49
+BlockT52 = 876.69
+BlockT53 = 5581.04
+Blunderbuss_EtherealT2 = 8.70
+Blunderbuss_EtherealT3 = 82.73
+Blunderbuss_EtherealT4 = 235.36
+Blunderbuss_EtherealT5 = 544.61
+Bow_EtherealT2 = 7.24
+Bow_EtherealT3 = 68.57
+Bow_EtherealT4 = 215.91
+Bow_EtherealT5 = 499.19
+BreadT1 = 1.84
+ButterT1 = 2.82
+CarnelianCutT1 = 54.77
+CarnelianCutT2 = 148.18
+CarnelianCutT3 = 70.24
+CarnelianCutT4 = 349.80
+CharcoalT1 = 0.38
+ChargedSandT5 = 1867.24
+CheeseT1 = 2.94
+ChitinLeatherT5 = 115.68
+ChitinPadding = 2805.27
+ClothT2 = 0.48
+ClothT3 = 6.96
+ClothT4 = 20.04
+ClothT5 = 46.96
+ClothT51 = 346.15
+ClothT52 = 100.84
+ClothT53 = 1374.74
+CoatingAeternianT5 = 9.59
+CoatingAncientT5 = 9.59
+CoatingAngryEarthT5 = 9.48
+CoatingBeastT5 = 9.99
+CoatingCorruptedT5 = 9.59
+CoatingLostT5 = 9.43
+DiamondCutT1 = 54.67
+DiamondCutT2 = 147.69
+DiamondCutT3 = 68.30
+DiamondCutT4 = 338.13
+DyeB100 = 10.89
+DyeB101 = 8.93
+DyeB102 = 8.93
+DyeB103 = 8.93
+DyeB104 = 8.93
+DyeB105 = 8.93
+DyeB106 = 8.93
+DyeB107 = 6.74
+DyeB108 = 4.55
+DyeB109 = 4.55
+DyeB110 = 4.55
+DyeB111 = 4.85
+DyeB112 = 4.55
+DyeB113 = 6.51
+DyeB114 = 4.55
+DyeB115 = 4.55
+DyeB116 = 4.55
+DyeB117 = 4.55
+DyeB118 = 4.55
+DyeB119 = 4.55
+DyeB120 = 4.55
+DyeB121 = 4.55
+DyeB122 = 6.51
+DyeB123 = 6.74
+DyeB124 = 4.55
+DyeB125 = 4.55
+DyeB126 = 4.55
+DyeB127 = 4.85
+DyeB128 = 4.55
+DyeB129 = 4.55
+DyeB130 = 6.51
+DyeB131 = 6.74
+DyeB132 = 4.55
+DyeB133 = 4.55
+DyeB134 = 4.85
+DyeB135 = 4.55
+DyeB136 = 6.51
+DyeB137 = 4.55
+DyeB138 = 4.55
+DyeB140 = 6.74
+DyeB141 = 4.55
+DyeB142 = 4.55
+DyeB143 = 4.55
+DyeB144 = 4.55
+DyeB145 = 4.85
+DyeB147 = 5.14
+DyeB148 = 5.14
+DyeB149 = 5.14
+DyeB150 = 5.14
+DyeB151 = 5.14
+DyeB152 = 4.55
+DyeB153 = 6.74
+DyeB154 = 4.85
+DyeB155 = 6.51
+DyeB156 = 6.51
+DyeB157 = 4.55
+DyeB158 = 4.55
+DyeB159 = 6.74
+DyeB160 = 4.85
+DyeB161 = 4.55
+DyeB162 = 4.55
+DyeB163 = 6.74
+DyeB164 = 4.55
+DyeB165 = 4.85
+DyeB166 = 4.55
+DyeB168 = 4.55
+DyeB169 = 4.55
+DyeB170 = 4.55
+DyeB171 = 6.74
+DyeB172 = 6.51
+DyeB173 = 4.55
+DyeB174 = 6.51
+DyeB175 = 4.55
+Earring_EtherealT2 = 7.29
+Earring_EtherealT3 = 81.98
+Earring_EtherealT4 = 254.87
+Earring_EtherealT5 = 823.61
+Earring_Mythril_T52 = 2220.51
+EarringT2 = 7.29
+EarringT3 = 48.36
+EarringT4 = 152.32
+EarringT5 = 510.48
+EmeraldCutT1 = 54.99
+EmeraldCutT2 = 149.27
+EmeraldCutT3 = 74.62
+EmeraldCutT4 = 376.06
+EssenceAirT1 = 73.67
+EssenceDeathT1 = 45.22
+EssenceEarthT1 = 49.60
+EssenceFireT1 = 43.03
+EssenceLifeT1 = 40.12
+EssenceSpiritT1 = 65.65
+EssenceWaterT1 = 49.60
+Ethereal_MountFood = 0.60
+Flail_EtherealT2 = 9.48
+Flail_EtherealT3 = 75.96
+Flail_EtherealT4 = 216.41
+Flail_EtherealT5 = 500.61
+FlourT1 = 1.72
+FoodArcanistT5 = 80.72
+FoodArmorerT5 = 38.05
+FoodCONT2 = 41.83
+FoodCONT3 = 80.58
+FoodCONT5 = 518.41
+FoodCONT52 = 244.71
+FoodDEXT2 = 81.11
+FoodDEXT3 = 115.90
+FoodDEXT52 = 149.67
+FoodDOTT5 = 91.41
+FoodFOCT2 = 72.86
+FoodFOCT4 = 465.41
+FoodFOCT5 = 332.44
+FoodHarvesterT52 = 544.40
+FoodHealthRecoveryT1 = 0.12
+FoodHealthRecoveryT2 = 0.26
+FoodHealthRecoveryT3 = 0.32
+FoodHealthRecoveryT4 = 0.58
+FoodHealthRecoveryT5 = 0.40
+FoodHunterT52 = 332.01
+FoodINTT3 = 95.85
+FoodINTT5 = 331.48
+FoodINTT52 = 235.54
+FoodLumberjackT5 = 45.78
+FoodMacOMal = 146.59
+FoodMAGT5 = 465.40
+FoodManaT1 = 0.12
+FoodManaT2 = 0.26
+FoodManaT3 = 0.32
+FoodManaT4 = 0.58
+FoodManaT5 = 0.40
+FoodMinerT5 = 74.27
+FoodSTRT3 = 103.68
+FoodSTRT4 = 332.56
+FoodSTRT5 = 395.21
+FoodSTRT52 = 241.20
+GatherPasteT1 = 1.82
+GauntletIce_EtherealT2 = 11.67
+GauntletIce_EtherealT3 = 86.07
+GauntletIce_EtherealT4 = 232.11
+GauntletIce_EtherealT5 = 526.58
+GauntletVoid_EtherealT2 = 11.67
+GauntletVoid_EtherealT3 = 86.07
+GauntletVoid_EtherealT4 = 232.11
+GauntletVoid_EtherealT5 = 526.58
+GemstoneDustT2 = 160.01
+GemstoneDustT3 = 392.89
+GemstoneDustT4 = 94.53
+GemstoneDustT5 = 623.18
+GreatAxe_EtherealT2 = 9.87
+GreatAxe_EtherealT3 = 77.22
+GreatAxe_EtherealT4 = 247.69
+GreatAxe_EtherealT5 = 573.64
+GreatSword_EtherealT2 = 10.26
+GreatSword_EtherealT3 = 93.29
+GreatSword_EtherealT4 = 266.64
+GreatSword_EtherealT5 = 681.00
+GunpowderT2 = 1.37
+Hatchet_EtherealT2 = 6.37
+Hatchet_EtherealT3 = 58.62
+Hatchet_EtherealT4 = 166.17
+Hatchet_EtherealT5 = 446.93
+HeavyChest_ChitinT5_V3 = 3963.13
+HeavyChest_EtherealT2 = 23.34
+HeavyChest_EtherealT3 = 175.62
+HeavyChest_EtherealT4 = 484.04
+HeavyChest_EtherealT5 = 1106.64
+HeavyChest_PlateT2 = 47.17
+HeavyChest_PlateT3 = 177.31
+HeavyChest_PlateT4 = 428.05
+HeavyChest_PlateT5 = 1042.17
+HeavyFeet_ChitinT5_V3 = 3244.49
+HeavyFeet_EtherealT2 = 4.91
+HeavyFeet_EtherealT3 = 38.95
+HeavyFeet_EtherealT4 = 108.81
+HeavyFeet_EtherealT5 = 250.16
+HeavyFeet_PlateT2 = 12.59
+HeavyFeet_PlateT3 = 53.26
+HeavyFeet_PlateT4 = 131.62
+HeavyFeet_PlateT5 = 323.53
+HeavyHands_ChitinT5_V3 = 3183.22
+HeavyHands_EtherealT2 = 7.00
+HeavyHands_EtherealT3 = 52.33
+HeavyHands_EtherealT4 = 143.23
+HeavyHands_EtherealT5 = 326.64
+HeavyHands_PlateT2 = 13.51
+HeavyHands_PlateT3 = 46.05
+HeavyHands_PlateT4 = 108.74
+HeavyHands_PlateT5 = 262.27
+HeavyHead_ChitinT5_V3 = 3442.28
+HeavyHead_EtherealT2 = 11.91
+HeavyHead_EtherealT3 = 91.29
+HeavyHead_EtherealT4 = 252.04
+HeavyHead_EtherealT5 = 576.80
+HeavyHead_PlateT2 = 23.82
+HeavyHead_PlateT3 = 88.89
+HeavyHead_PlateT4 = 214.27
+HeavyHead_PlateT5 = 521.33
+HeavyLegs_ChitinT5_V3 = 3568.02
+HeavyLegs_EtherealT2 = 12.59
+HeavyLegs_EtherealT3 = 93.62
+HeavyLegs_EtherealT4 = 259.16
+HeavyLegs_EtherealT5 = 593.19
+HeavyLegs_PlateT2 = 25.19
+HeavyLegs_PlateT3 = 106.52
+HeavyLegs_PlateT4 = 263.24
+HeavyLegs_PlateT5 = 647.06
+HoningStoneT2 = 2.54
+HoningStoneT3 = 16.65
+HoningStoneT4 = 57.12
+HoningStoneT5 = 321.68
+IncenseT2 = 35.56
+IncenseT3 = 42.82
+IncenseT4 = 57.84
+IncenseT5 = 88.46
+IngotPreciousT1 = 0.72
+IngotPreciousT2 = 7.45
+IngotPreciousT3 = 21.23
+IngotT2 = 1.16
+IngotT3 = 9.30
+IngotT4 = 27.17
+IngotT5 = 63.35
+IngotT51 = 496.01
+IngotT52 = 138.78
+IngotT53 = 1905.48
+Instrument_EbonyFingerboardT3 = 109.03
+Instrument_HarmoniusReedT3 = 109.56
+Instrument_IridescentInlayT3 = 173.57
+Instrument_ResonantHideT3 = 184.08
+JadeCutT1 = 54.99
+JadeCutT2 = 149.27
+JadeCutT3 = 74.62
+JadeCutT4 = 376.06
+JasperCutT1 = 55.79
+JasperCutT2 = 153.28
+JasperCutT3 = 90.67
+JasperCutT4 = 472.35
+KiteShield_EtherealT3 = 58.62
+KiteShield_EtherealT4 = 193.34
+KiteShield_EtherealT5 = 446.93
+LeatherT2 = 2.09
+LeatherT3 = 13.38
+LeatherT4 = 34.41
+LeatherT5 = 76.48
+LeatherT51 = 486.21
+LeatherT52 = 167.32
+LeatherT53 = 2514.25
+LightChest_ChitinT5_V3 = 3980.47
+LightChest_ClothT2 = 36.96
+LightChest_ClothT3 = 179.52
+LightChest_ClothT4 = 329.30
+LightChest_ClothT5 = 1059.51
+LightChest_DressT2 = 36.96
+LightChest_DressT3 = 179.52
+LightChest_DressT4 = 329.30
+LightChest_DressT5 = 1059.51
+LightChest_EtherealT2 = 19.06
+LightChest_EtherealT3 = 166.24
+LightChest_EtherealT4 = 454.21
+LightChest_EtherealT5 = 1038.89
+LightFeet_ChitinT5_V3 = 3163.22
+LightFeet_ClothT2 = 9.87
+LightFeet_ClothT3 = 42.27
+LightFeet_ClothT4 = 76.31
+LightFeet_ClothT5 = 242.27
+LightFeet_DressT2 = 9.87
+LightFeet_DressT3 = 42.27
+LightFeet_DressT4 = 76.31
+LightFeet_DressT5 = 242.27
+LightFeet_EtherealT2 = 4.23
+LightFeet_EtherealT3 = 36.61
+LightFeet_EtherealT4 = 101.68
+LightFeet_EtherealT5 = 233.77
+LightHands_ChitinT5_V3 = 3118.35
+LightHands_ClothT2 = 11.47
+LightHands_ClothT3 = 37.39
+LightHands_ClothT4 = 64.63
+LightHands_ClothT5 = 197.39
+LightHands_DressT2 = 11.47
+LightHands_DressT3 = 37.39
+LightHands_DressT4 = 64.63
+LightHands_DressT5 = 197.39
+LightHands_EtherealT2 = 6.32
+LightHands_EtherealT3 = 50.00
+LightHands_EtherealT4 = 136.10
+LightHands_EtherealT5 = 310.25
+LightHead_ChitinT5_V3 = 3451.29
+LightHead_ClothT2 = 19.06
+LightHead_ClothT3 = 90.34
+LightHead_ClothT4 = 165.23
+LightHead_ClothT5 = 530.33
+LightHead_DressT2 = 19.06
+LightHead_DressT3 = 90.34
+LightHead_DressT4 = 165.23
+LightHead_DressT5 = 530.33
+LightHead_EtherealT2 = 9.87
+LightHead_EtherealT3 = 84.29
+LightHead_EtherealT4 = 230.67
+LightHead_EtherealT5 = 527.64
+LightLegs_ChitinT5_V3 = 3405.49
+LightLegs_ClothT2 = 19.74
+LightLegs_ClothT3 = 84.54
+LightLegs_ClothT4 = 152.63
+LightLegs_ClothT5 = 484.54
+LightLegs_DressT2 = 19.74
+LightLegs_DressT3 = 84.54
+LightLegs_DressT4 = 152.63
+LightLegs_DressT5 = 484.54
+LightLegs_EtherealT2 = 9.87
+LightLegs_EtherealT3 = 84.29
+LightLegs_EtherealT4 = 230.67
+LightLegs_EtherealT5 = 527.64
+LoggingAxe_EtherealT2 = 9.87
+LoggingAxe_EtherealT3 = 77.22
+LoggingAxe_EtherealT4 = 247.69
+LoggingAxe_EtherealT5 = 573.64
+Longsword_EtherealT2 = 6.37
+Longsword_EtherealT3 = 58.62
+Longsword_EtherealT4 = 166.17
+Longsword_EtherealT5 = 446.93
+LootPasteT1 = 1.82
+MalachiteCutT1 = 55.52
+MalachiteCutT2 = 151.94
+MalachiteCutT3 = 85.32
+MalachiteCutT4 = 440.26
+MediumChest_ChitinT5_V3 = 4210.03
+MediumChest_EtherealT2 = 27.08
+MediumChest_EtherealT3 = 198.34
+MediumChest_EtherealT4 = 526.07
+MediumChest_EtherealT5 = 1186.48
+MediumChest_LeatherT2 = 53.00
+MediumChest_LeatherT3 = 138.33
+MediumChest_LeatherT4 = 764.22
+MediumChest_LeatherT5 = 1093.48
+MediumFeet_ChitinT5_V3 = 3219.41
+MediumFeet_EtherealT2 = 5.83
+MediumFeet_EtherealT3 = 43.03
+MediumFeet_EtherealT4 = 116.05
+MediumFeet_EtherealT5 = 263.29
+MediumFeet_LeatherT2 = 13.08
+MediumFeet_LeatherT3 = 32.47
+MediumFeet_LeatherT4 = 174.72
+MediumFeet_LeatherT5 = 249.55
+MediumHands_ChitinT5_V3 = 3219.41
+MediumHands_EtherealT2 = 6.32
+MediumHands_EtherealT3 = 50.00
+MediumHands_EtherealT4 = 136.10
+MediumHands_EtherealT5 = 310.25
+MediumHands_LeatherT2 = 11.47
+MediumHands_LeatherT3 = 26.99
+MediumHands_LeatherT4 = 140.78
+MediumHands_LeatherT5 = 200.65
+MediumHead_ChitinT5_V3 = 3516.69
+MediumHead_EtherealT2 = 13.08
+MediumHead_EtherealT3 = 97.12
+MediumHead_EtherealT4 = 259.41
+MediumHead_EtherealT5 = 586.67
+MediumHead_LeatherT2 = 27.08
+MediumHead_LeatherT3 = 69.74
+MediumHead_LeatherT4 = 382.69
+MediumHead_LeatherT5 = 547.32
+MediumLegs_ChitinT5_V3 = 3517.86
+MediumLegs_EtherealT2 = 13.08
+MediumLegs_EtherealT3 = 97.12
+MediumLegs_EtherealT4 = 259.41
+MediumLegs_EtherealT5 = 586.67
+MediumLegs_LeatherT2 = 26.16
+MediumLegs_LeatherT3 = 64.94
+MediumLegs_LeatherT4 = 349.44
+MediumLegs_LeatherT5 = 499.10
+MiningPick_EtherealT2 = 9.87
+MiningPick_EtherealT3 = 77.22
+MiningPick_EtherealT4 = 247.69
+MiningPick_EtherealT5 = 573.64
+MoonstoneCutT1 = 54.84
+MoonstoneCutT2 = 148.54
+MoonstoneCutT3 = 71.70
+MoonstoneCutT4 = 358.56
+MountConsum_GruelT0 = 4.82
+MultiUsePotionHealthT5 = 1.98
+Musket_EtherealT2 = 9.87
+Musket_EtherealT3 = 77.22
+Musket_EtherealT4 = 247.69
+Musket_EtherealT5 = 573.64
+OakfleshBalmT2 = 2.88
+OakfleshBalmT3 = 9.49
+OakfleshBalmT4 = 34.29
+OakfleshBalmT5 = 100.43
+OnyxCutT1 = 54.67
+OnyxCutT2 = 147.69
+OnyxCutT3 = 68.30
+OnyxCutT4 = 338.13
+OpalCutT1 = 55.52
+OpalCutT2 = 151.94
+OpalCutT3 = 85.32
+OpalCutT4 = 440.26
+PastaT1 = 46.72
+PastryCrustT1 = 1.90
+PetrificationCharmT2 = 634.11
+PotionBoostArcaneAbsT5 = 9.73
+PotionBoostFireAbsT5 = 10.13
+PotionBoostIceAbsT5 = 9.62
+PotionBoostLightningAbsT5 = 9.62
+PotionBoostNatureAbsT5 = 9.73
+PotionBoostVoidAbsT5 = 9.66
+PotionBurstRegenT5 = 7.28
+PotionEncumbranceT3 = 54.74
+PotionFamiliyWardAncientT5 = 9.73
+PotionFamilyWardAeternianT5 = 9.66
+PotionFamilyWardAngryEarthT5 = 9.62
+PotionFamilyWardBeastT5 = 9.73
+PotionFamilyWardCorruptedT5 = 9.58
+PotionFamilyWardLostT5 = 10.13
+PotionGritT5 = 7.47
+PotionHealthT1 = 1.53
+PotionHealthT2 = 2.23
+PotionHealthT3 = 3.76
+PotionHealthT4 = 5.56
+PotionHealthT5 = 7.81
+PotionLifestealT5 = 7.47
+PotionManaT1 = 2.58
+PotionManaT2 = 3.29
+PotionManaT3 = 5.22
+PotionManaT4 = 7.02
+PotionManaT5 = 9.27
+PotionRegenT1 = 2.90
+PotionRegenT2 = 3.61
+PotionRegenT3 = 5.41
+PotionRegenT4 = 7.65
+PotionShieldT5 = 7.84
+ProficiencyBoosterT5 = 140.87
+Rapier_EtherealT2 = 6.37
+Rapier_EtherealT3 = 58.62
+Rapier_EtherealT4 = 166.17
+Rapier_EtherealT5 = 446.93
+Ring_EtherealT2 = 7.29
+Ring_EtherealT3 = 81.98
+Ring_EtherealT4 = 254.87
+Ring_EtherealT5 = 823.61
+Ring_Mythril_T52 = 2220.51
+RingT2 = 7.29
+RingT3 = 48.36
+RingT4 = 152.32
+RingT5 = 510.48
+RoundShield_EtherealT2 = 6.37
+RoundShield_EtherealT3 = 58.62
+RoundShield_EtherealT4 = 166.17
+RoundShield_EtherealT5 = 446.93
+RubyCutT1 = 54.77
+RubyCutT2 = 148.18
+RubyCutT3 = 70.24
+RubyCutT4 = 349.80
+SandT4 = 31.46
+SapphireCutT1 = 54.84
+SapphireCutT2 = 148.54
+SapphireCutT3 = 71.70
+SapphireCutT4 = 358.56
+SausageT1 = 2.51
+SeasoningBlendT1 = 0.36
+SerumRegenT5 = 99.91
+Sickle_EtherealT2 = 6.37
+Sickle_EtherealT3 = 58.62
+Sickle_EtherealT4 = 166.17
+Sickle_EtherealT5 = 446.93
+SkinningKnife_EtherealT2 = 6.37
+SkinningKnife_EtherealT3 = 58.62
+SkinningKnife_EtherealT4 = 166.17
+SkinningKnife_EtherealT5 = 446.93
+SourCreamT1 = 3.42
+Spear_EtherealT2 = 8.31
+Spear_EtherealT3 = 72.16
+Spear_EtherealT4 = 227.14
+Spear_EtherealT5 = 525.25
+SporeJellyT2 = 9.73
+SporeJellyT3 = 14.35
+SporeJellyT4 = 452.00
+SporeJellyT5 = 894.67
+StaffFire_EtherealT2 = 9.62
+StaffFire_EtherealT3 = 77.51
+StaffFire_EtherealT4 = 215.43
+StaffFire_EtherealT5 = 494.38
+StaffLife_EtherealT2 = 9.62
+StaffLife_EtherealT3 = 77.51
+StaffLife_EtherealT4 = 215.43
+StaffLife_EtherealT5 = 494.38
+SulfurT1 = 20.58
+TimberT2 = 0.77
+TimberT3 = 8.03
+TimberT4 = 23.06
+TimberT5 = 53.67
+TimberT51 = 362.20
+TimberT52 = 117.77
+TimberT53 = 1560.02
+TinctureAcidT5 = 217.15
+TinctureBlightT5 = 9.04
+TinctureCorruptionT5 = 8.64
+TopazCutT1 = 55.79
+TopazCutT2 = 153.28
+TopazCutT3 = 90.67
+TopazCutT4 = 472.35
+TowerShield_EtherealT4 = 220.51
+TowerShield_EtherealT5 = 510.29
+Trinket_BandT2 = 3.64
+Trinket_BandT3 = 44.71
+Trinket_BandT4 = 148.67
+Trinket_BandT5 = 506.83
+Trinket_BandT51 = 3968.14
+Trinket_BandT52 = 1110.25
+Trinket_BandT53 = 3810.96
+Trinket_ChainT2 = 3.64
+Trinket_ChainT3 = 44.71
+Trinket_ChainT4 = 148.67
+Trinket_ChainT5 = 506.83
+Trinket_ChainT51 = 3968.14
+Trinket_ChainT52 = 1110.25
+Trinket_ChainT53 = 3810.96
+Trinket_HookT2 = 3.64
+Trinket_HookT3 = 44.71
+Trinket_HookT4 = 148.67
+Trinket_HookT5 = 506.83
+Trinket_HookT51 = 3968.14
+Trinket_HookT52 = 1110.25
+Trinket_HookT53 = 3810.96
+Trinket_SettingT2 = 2.91
+Trinket_SettingT3 = 29.81
+Trinket_SettingT4 = 84.95
+Trinket_SettingT5 = 253.41
+Trinket_SettingT51 = 1984.07
+Trinket_SettingT52 = 555.12
+Trinket_SettingT53 = 1905.48
+TurquoiseCutT1 = 54.99
+TurquoiseCutT2 = 149.27
+TurquoiseCutT3 = 74.62
+TurquoiseCutT4 = 376.06
+VinegarT1 = 0.60
+Warhammer_EtherealT2 = 9.87
+Warhammer_EtherealT3 = 77.22
+Warhammer_EtherealT4 = 247.69
+Warhammer_EtherealT5 = 573.64
+WoodStainT2 = 2.39
+WoodStainT3 = 5.51
+WoodStainT4 = 5.51
+WoodStainT5 = 5.51
 
 [loot]
 # true: the merchant also buys unbound loot, and crafted items from players who did not craft them.

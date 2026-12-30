@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The hit reaction (stagger) of a player that a mob hits (player hit reaction study,
-//! 2026-11-12; notes in `local-data/notes/2026-11-12-combat-left.md`).
+//! The hit reaction (stagger) of a player that a mob hits (findings
+//! `2026-11-11-package-1-combat-truth.md`, part "Player hit reaction on the wire").
 //!
 //! Observed (`playeractions_reaction.actionlist`, build 25810808), the two full-body actions the
 //! server starts:
@@ -13,6 +13,16 @@
 //! - `Reaction_Knockdown`: an unblocked hit of power level 4 or more, not `Uninterruptible`, not
 //!   `Frozen`.
 //!
+//! A hit with no reaction (flag `08`, as each one that grit holds) starts neither, whatever its power
+//! level: the lists' damage tests fail on it by themselves. Of these two only the guard break of
+//! `Reaction` gets through, as its tests say `FailOnNoReactionDamage="false"`. So do the tests of
+//! `Pushable`, `Gather`, `TeamWipe_Death_Reaction`, the end of the road sprint boost, the four
+//! `RapierHitDetected` and `Rune_BeastMode_AddCharge`, which start no hit reaction of this file.
+//! The compiled script asks the same (`FUN_142179300`, `FUN_142178fd0`). The reaction table's rows
+//! for a block write `FailifDamageSettoNoReaction`, a name the client does not read, so they fail on
+//! such a guard break and it plays the side row of its power level. Not seen in retail: none of the
+//! 39 guard breaks in 15,641 hits has the flag.
+//!
 //! Both clear the attack, aim, ability and quick slot inputs on their start, take
 //! `InstantSwap_Cooldown` off, put the sprint delay of the equip load on a melee hit that was not
 //! blocked, hold the movement keys (`CharacterRelativeMovement` speed 0) and move the body by
@@ -23,8 +33,9 @@
 //! start again at the fragment's `CanTransition` marker, else at its end.
 //!
 //! - `UpperBodyReaction` (additive, holds nothing): a blocked hit that kept the guard, a hit of
-//!   level 0 that broke no guard, a hit above level 0 while grit holds, or a hit of level 10
-//!   while a reaction plays. It plays in the fourth slot (`super::slayer`, `upper_reaction`).
+//!   level 0 that broke no guard, or a hit of level 10 while a reaction plays. Of the hits with no
+//!   reaction only that one of level 10 (the compiled `FUN_142179750`; the list does not say it), so
+//!   the test for a hit above level 0 while grit holds never passes. It plays in the fourth slot (`super::slayer`, `upper_reaction`).
 //!
 //! A dodge breaks a reaction out (`Dodge_Stunlock`) once the reaction count reached its
 //! breakout ([`ReactionCount`]). The level-10 breakout of `Reaction` (not `Equal 10` with
@@ -35,15 +46,18 @@
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
-use nw_content::player_attacks::{AttackMotion, ReactionEntry, hit_stun_ms, stance_key};
+use nw_content::player_attacks::stance_key;
 use nw_content::status_effects::StatusEffectRules;
 use nw_formats::mannequin::{CageWorld, EngineTest, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
-use nw_sim_core::cage_body::{BodyFacts, Damage, GritLevel};
+use nw_messages::player_components::{HitReactionState, hit_reaction_member};
+use nw_sim_core::hit_tests::{Damage, GritLevel, STUNNED_TEST};
+use nw_sim_core::slayer_script::components::PlayerHit;
 use nw_sim_core::{EquipLoad, yaw_gap, yaw_toward};
 
 use super::attack::{Blow, INPUT_RECORD_MS, Vitals};
 use super::gear::Gear;
+use super::script_step::ScriptTags;
 use super::stamina::Guard;
 use super::status_effects::StatusEffects;
 use super::{Body, Player, Position, SimWorld};
@@ -59,8 +73,6 @@ const STAGGER_POWER_LEVELS: std::ops::RangeInclusive<u32> = 1..=3;
 const GRIT_POWER_LEVEL: u32 = 0;
 /// The power level of the breakout hit (`UpperBodyReaction`: `Equal 10` in a reaction).
 const BREAKOUT_POWER_LEVEL: u32 = 10;
-/// `StunToBreakout` of `Dodge_Stunlock` (`playeractions_dodge.actionlist`).
-const DODGE_BREAKOUT: f32 = 2.0;
 
 /// The status effect categories the reaction actions read (lowercase, as the rules hold them).
 mod category {
@@ -100,6 +112,9 @@ mod effect {
 pub(super) struct Grit {
     value: f32,
     last_hit_ms: Option<u64>,
+    /// The hits that took it from above 0 to 0, counted round from 255 to 0 (the own and
+    /// remote states' `gritBrokenCounter`, `nw_messages::PlayerExtras::grit_breaks`).
+    breaks: u8,
 }
 
 /// `m_initMax`.
@@ -112,7 +127,14 @@ impl Grit {
     pub(super) const FULL: Self = Self {
         value: GRIT_MAX,
         last_hit_ms: None,
+        breaks: 0,
     };
+
+    /// The script fills it again; the breaks stay counted.
+    pub(super) const fn fill(&mut self) {
+        self.value = GRIT_MAX;
+        self.last_hit_ms = None;
+    }
 
     /// Its value at `now_ms`.
     pub(super) fn value_at(self, now_ms: u64) -> f32 {
@@ -124,52 +146,67 @@ impl Grit {
 
     /// A hit of `stagger` at `now_ms` while grit is on: the value left.
     fn take(&mut self, stagger: f32, now_ms: u64) -> f32 {
-        self.value = (self.value_at(now_ms) - stagger).max(0.0);
+        let before = self.value_at(now_ms);
+        self.value = (before - stagger).max(0.0);
         self.last_hit_ms = Some(now_ms);
+        if before > 0.0 && self.value <= 0.0 {
+            self.breaks = self.breaks.wrapping_add(1);
+        }
         self.value
+    }
+
+    /// The hits that took it from above 0 to 0 ([`Grit`]).
+    pub(super) const fn breaks(self) -> u8 {
+        self.breaks
     }
 }
 
-/// A player's reaction count (`IfCanBreakReaction StunToBreakout`). Observed (action lists of
-/// build 25810808): `Dodge_Stunlock` (the dodge out of a reaction) needs `StunToBreakout=2`, the
-/// only
-/// `ResetReactionCount` is the dodge's (`Reset` on its start and its end), and the damage rows'
-/// `StunBreakoutIncrement` cells are 0 to 1. Inferred: the count is the sum of the increments of
-/// the hits that started a full-body reaction, and `StunToBreakout=n` holds from a count of
-/// `n` on. Unknown: the client's test itself (the `re-sweep` holds only the readers of
-/// `StunToBreakout`, `FUN_142bfd450`, and of `ResetReactionCount`, `FUN_142b52090`).
+/// The count of a player's hits in a row (`IfCanBreakReaction StunToBreakout`): the sum of the damage
+/// rows' `StunBreakoutIncrement` cells (0 to 1). A dodge ends the row, and so does the end of the last
+/// hit reaction. Observed in 30 retail ledgers: each hit adds its row's cell, with a flinch (982
+/// hits) as with a stagger (824), and the count is 0 again in the record in which the reaction ends.
+/// A hit in that same record still adds to it (22 of 28): the client drops the count at the end of
+/// its update. 2 records later a new hit starts at its own cell (24 of 30).
+/// A hit that grit holds starts no reaction: with none on, nothing keeps the count and it is 0 in the
+/// next record (29 of 42 that did not kill, 5 more in their own); one that plays goes on and keeps
+/// it (a flinch with 3 records or more to go ended at once in 2 of 70). A hit of a `NoReaction` row
+/// starts the light reaction for one record, which cuts a flinch that plays (62 of 76), but no stagger.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub(super) struct ReactionCount(f32);
+pub(super) struct ReactionCount {
+    count: f32,
+    /// When the last flinch ends. A hit adds to the count until this and [`Self::stagger_until_ms`]
+    /// are over.
+    flinch_until_ms: u64,
+    /// When the last full-body reaction ends.
+    stagger_until_ms: u64,
+}
 
 impl ReactionCount {
     /// No hit since the last dodge.
-    pub(super) const NONE: Self = Self(0.0);
+    pub(super) const NONE: Self = Self {
+        count: 0.0,
+        flinch_until_ms: 0,
+        stagger_until_ms: 0,
+    };
 
-    /// A full-body reaction of a hit of `increment` started.
-    fn add(&mut self, increment: f32) {
-        self.0 += increment;
+    /// The flinch of the last hit goes on until `until_ms`.
+    fn flinches_until(&mut self, until_ms: u64) {
+        self.flinch_until_ms = self.flinch_until_ms.max(until_ms);
     }
 
-    /// Whether a dodge breaks the reaction out (`StunToBreakout=2`).
-    pub(super) fn dodge_breaks_out(self) -> bool {
-        self.0 >= DODGE_BREAKOUT
+    /// The full-body reaction of the last hit goes on until `until_ms`.
+    fn staggers_until(&mut self, until_ms: u64) {
+        self.stagger_until_ms = self.stagger_until_ms.max(until_ms);
     }
 
-    /// Whole consecutive hit reactions since the last dodge (`IfCanBreakReaction`).
-    pub(super) fn count(self) -> u8 {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            self.0.floor().clamp(0.0, f32::from(u8::MAX)) as u8
+    /// The count that a hit at `now_ms` adds to.
+    fn at(self, now_ms: u64) -> f32 {
+        if now_ms <= self.flinch_until_ms.max(self.stagger_until_ms) {
+            self.count
+        } else {
+            0.0
         }
     }
-}
-
-/// A full-body hit reaction that holds the player.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PlayerReaction {
-    /// When its keys may start the movement, the attacks, the dodge and the block again
-    /// ([`reaction_times`]).
-    pub(super) free_ms: u64,
 }
 
 /// Which full-body reaction action starts.
@@ -188,6 +225,9 @@ struct HitFacts {
     blocked: bool,
     /// The block took the last stamina.
     depleted: bool,
+    /// It plays no reaction (flag `08`): grit holds it, its row has `NoReaction`, or the script
+    /// says so.
+    no_reaction: bool,
     /// Grit is on with a value above 0.
     grit_holds: bool,
     /// Grit is on with a value of 0.
@@ -195,7 +235,8 @@ struct HitFacts {
     stunned: bool,
     uninterruptible: bool,
     frozen: bool,
-    /// A full-body reaction plays (the `Reaction` tag).
+    /// A reaction plays, a full-body or an additive one (the tags `Reaction` and `Reaction_UB`;
+    /// the compiled `FUN_142179750` takes both).
     reacting: bool,
 }
 
@@ -204,22 +245,23 @@ struct HitFacts {
 /// RequireDamageWasBlocked`; `damaged_front`: `IfDamagedByAngle`; `GRIT_Broken`: `IfGritValue`;
 /// `Stagger_Resisted`: grit, `IsStunned` and the `Uninterruptible` and `Frozen` categories;
 /// `allow_additive`: no `AttackAction`, `AimDownSights`, `HipAim` or `Reaction` tag), and each
-/// test has the answer the player's script runner gives it: the same rules over the same facts.
+/// test has the answer the client's own test gives over the same facts.
 struct HitAnswers<'a> {
-    /// The hit, as the runner took it ([`super::slayer::SlayerTrack::cage_hit`]).
+    /// The hit.
     damage: &'a Damage,
-    /// The body facts the rows test: the status effects' control (`IsStunned`) and the grit
-    /// after the hit (`IfGritValue`); the rest at rest.
-    body: BodyFacts,
-    /// The Mannequin tags of the player's script runner.
-    tags: &'a [String],
+    /// A status effect stuns the player (`IsStunned`).
+    stunned: bool,
+    /// The grit after the hit (`IfGritValue`).
+    grit: GritLevel,
+    /// The tags of the player's script.
+    tags: ScriptTags,
     /// The player's status effects, their rules and the player's number (`IfHasStatusEffect`).
     effects: (&'a StatusEffects, &'a StatusEffectRules, u64),
 }
 
 impl CageWorld for HitAnswers<'_> {
     fn tag(&self, tag: &str) -> bool {
-        self.tags.iter().any(|own| own.eq_ignore_ascii_case(tag))
+        self.tags.holds(tag)
     }
 
     fn marker(&self, _marker: &str) -> bool {
@@ -242,28 +284,36 @@ impl CageWorld for HitAnswers<'_> {
     fn other(&self, test: &EngineTest) -> bool {
         self.damage
             .answer(test)
-            .or_else(|| self.body.answer(test))
-            .unwrap_or(false)
+            .or_else(|| self.grit.answer(test))
+            .unwrap_or(self.stunned && test.name == STUNNED_TEST)
     }
 }
 
 impl HitFacts {
+    /// Whether it starts the light reaction for one record, which cuts a flinch that plays
+    /// (`FUN_142178e50`).
+    fn cuts_flinch(self) -> bool {
+        self.no_reaction && !self.grit_holds && !self.uninterruptible
+    }
+
     /// The full-body action a hit of `power_level` starts; `None`: none (an upper-body shake
     /// or nothing).
     fn action(self, power_level: u32) -> Option<ReactionAction> {
-        let not_blocked = !self.blocked;
+        let guard_broke = self.blocked && self.depleted;
+        let reacts = !self.no_reaction;
         if power_level >= KNOCKDOWN_POWER_LEVEL
-            && not_blocked
+            && reacts
+            && !self.blocked
             && !self.uninterruptible
             && !self.frozen
         {
             return Some(ReactionAction::Knockdown);
         }
-        let shakes = (self.blocked && self.depleted)
-            || (not_blocked && STAGGER_POWER_LEVELS.contains(&power_level))
-            || (power_level == GRIT_POWER_LEVEL && self.grit_broken);
+        let shakes = guard_broke
+            || (reacts && !self.blocked && STAGGER_POWER_LEVELS.contains(&power_level))
+            || (reacts && power_level == GRIT_POWER_LEVEL && self.grit_broken);
         let unresisted = !self.grit_holds || self.stunned;
-        let interruptible = !self.uninterruptible || (self.blocked && self.depleted);
+        let interruptible = !self.uninterruptible || (guard_broke && reacts);
         (shakes && unresisted && interruptible && !self.frozen).then_some(ReactionAction::Stagger)
     }
 
@@ -271,46 +321,36 @@ impl HitFacts {
     /// reaction (`UpperBodyReaction`'s activation).
     fn upper_body(self, power_level: u32) -> bool {
         let guard_broke = self.blocked && self.depleted;
-        (self.blocked && !self.depleted)
-            || (power_level == GRIT_POWER_LEVEL && !guard_broke)
-            || (power_level > GRIT_POWER_LEVEL && self.grit_holds)
-            || (power_level == BREAKOUT_POWER_LEVEL && self.reacting)
+        (power_level == BREAKOUT_POWER_LEVEL && self.reacting)
+            || (!self.no_reaction
+                && ((self.blocked && !self.depleted)
+                    || (power_level == GRIT_POWER_LEVEL && !guard_broke)))
     }
 }
 
-/// When a reaction that stuns for `stun_ms` ends on the wire (`16=2d`) and when its records
-/// start states again, ms after the hit: its end state goes out in the record before the stun
-/// is over (the hit's record counts as the stun's first), and the press of that end record
-/// starts the attack (Observed, newchar 2026-09-18: `2960` of a `HitStun` 18 hit ended 17
-/// records after its start, `17=1e13`, and the press in record 7699 started the press start in
-/// the state after; the guard break `2125` ended 14 records after its start, its marker at 15
-/// frames, and the press of the end record 11794 started the light attack).
-fn reaction_times(stun_ms: u64) -> (u64, u64) {
-    let frame = u64::from(INPUT_RECORD_MS);
-    let end_after_ms = stun_ms.saturating_sub(frame);
-    (end_after_ms, end_after_ms.saturating_sub(frame))
+/// When a reaction that stuns for `stun_ms` ends on the wire (`16=2d`), ms after the hit: in the
+/// record before the stun is over (the hit's record counts as the stun's first; Observed, newchar
+/// 2026-09-18: `2960` of a `HitStun` 18 hit ended 17 records after its start).
+fn reaction_end_ms(stun_ms: u64) -> u64 {
+    stun_ms.saturating_sub(u64::from(INPUT_RECORD_MS))
 }
 
-/// The motion of a reaction entry that holds the keys for `held_ms`: its root motion, else a
-/// still body for that time (the keys stay held all the same).
-fn reaction_motion(entry: &ReactionEntry, held_ms: u64) -> Arc<AttackMotion> {
-    Arc::new(entry.motion.clone().unwrap_or_else(|| AttackMotion {
-        // A reaction holds for a few seconds at most.
-        #[allow(clippy::cast_precision_loss)]
-        step_ms: held_ms as f32,
-        offsets: vec![[0.0; 2]; 2],
-        inherit_velocity: false,
-        inherit_max_mps: None,
-        decel_mps2: [0.0; 2],
-    }))
+/// The unit vector from the attacker at `from` to the player at `to`; none when they stand on
+/// one point.
+fn way_of_hit(from: Position, to: Position) -> [f32; 3] {
+    let way = [to.x - from.x, to.y - from.y, to.z - from.z];
+    let length = way.map(|part| part * part).iter().sum::<f32>().sqrt();
+    if length <= f32::EPSILON {
+        return [0.0; 3];
+    }
+    way.map(|part| part / length)
 }
 
 impl SimWorld {
     /// Plays the hit reaction of the hit `blow` of `attacker` (a mob, or a player's PvP hit)
     /// that landed on player `entity` at `now_ms`, which `guard` met
-    /// ([`super::attack::SimWorld::defend`]). The player's script runner takes the hit
-    /// ([`super::slayer::SlayerTrack::cage_hit`]): its `Reaction` and `UpperBodyReaction` actions
-    /// play it on the wire. A full-body reaction here: the held keys and the motion, the dropped
+    /// ([`super::attack::SimWorld::defend`]). The player's script takes the hit
+    /// ([`super::script_step::PlayerScript`]) and plays its reaction on the wire. A full-body reaction here: the held keys and the motion, the dropped
     /// combo step and the cancelled quick slot use, the sprint delay, the reaction count
     /// ([`ReactionCount`]) and, for a player who blocked, no stamina regen until its end. An
     /// upper-body reaction: the sprint delay; it holds nothing. A hit with no reaction entry in
@@ -326,19 +366,28 @@ impl SimWorld {
         let data = Arc::clone(&self.combat.data);
         let [x, y, z] = self.attacker_position(attacker);
         let from = Position { x, y, z };
+        let changed = self.incoming_hit(attacker, entity, &blow);
+        let blow = changed.map_or(blow, |(hit, _)| Blow {
+            power_level: hit.power_level,
+            hit_stun: hit.hit_stun,
+            ..blow
+        });
+        // the client changes the hit by the same rule, and only when it hears a level
+        let attacker_level = changed.map_or(0, |(_, level)| u8::try_from(level).unwrap_or(u8::MAX));
         let rules = &self.content.status_effects;
         let Some(player) = self.world.get::<Player>(entity) else {
             return;
         };
         let number = player.number;
         let held = player.status_effects.held_view(rules);
-        let has = |name: &str| held.categories.iter().any(|own| own == name);
+        let has = |name: &str| held.category_stacks(name) > 0;
         let (stunned, uninterruptible, frozen) = (
             has(category::STUN) || held.control.stunned,
             has(category::UNINTERRUPTIBLE),
             has(category::FROZEN),
         );
-        let grit_on = player.grit_on(now_ms);
+        let (grit_on, reactions_off) = (player.script.grit, player.script.no_reaction);
+        let tags = player.slayer.script_tags();
         let facing = player.view.map(|view| view.yaw);
         // The stance of the drawn weapon; a sheathed one plays the reactions of no weapon.
         let drawn = player.gear.as_ref().and_then(Gear::drawn).is_some();
@@ -357,7 +406,10 @@ impl SimWorld {
         };
         let grit_left = grit_on.then(|| vitals.grit.take(blow.stagger, now_ms));
         let grit_value = vitals.grit.value_at(now_ms);
-        let reacting = vitals.reaction.is_some();
+        let grit_holds = grit_left.is_some_and(|left| left > 0.0);
+        let impact_row = blow.row.and_then(|row| Some((row, data.impact(row)?)));
+        let row_reacts = impact_row.is_none_or(|(_, impact)| !impact.no_reaction);
+        let no_reaction = grit_holds || reactions_off || !row_reacts;
         // The script runner's damage tests read every hit ([`Damage`]): its side in degrees
         // clockwise of the facing (`IfDamagedByAngle`: `damaged_right` is 45 to 135), its grit
         // (`m_setNoReactionWhenActive`: grit that holds plays no reaction). The sim marks no head
@@ -372,29 +424,91 @@ impl SimWorld {
             deflected: false,
             critical: blow.critical,
             ranged: blow.ranged,
-            no_reaction: grit_left.is_some_and(|left| left > 0.0),
+            no_reaction,
             hit_volume: None,
             angle_deg,
-            stun_ms: hit_stun_ms(blow.hit_stun),
         };
         let hit = HitFacts {
             blocked: guard.is_some(),
             depleted: guard == Some(Guard::Broken),
-            grit_holds: grit_left.is_some_and(|left| left > 0.0),
+            no_reaction,
+            grit_holds,
             grit_broken: grit_left.is_some_and(|left| left <= 0.0),
             stunned,
             uninterruptible,
             frozen,
-            reacting,
+            reacting: tags.reacting || tags.upper_reacting,
         };
         let action = hit.action(blow.power_level);
+        let breakout = vitals.reaction_count.at(now_ms) + blow.breakout;
+        vitals.reaction_count.count = breakout;
+        if no_reaction {
+            // no reaction plays: the script hears the hit in the next record and drops the count
+            let count = &mut vitals.reaction_count;
+            if hit.cuts_flinch() {
+                count.flinch_until_ms = 0;
+            }
+            count.flinches_until(now_ms + u64::from(INPUT_RECORD_MS));
+        }
         // The row of the reaction table: the first whose power level and tests hold, each test
         // with the runner's answer ([`HitAnswers`]).
         let row = {
             let Some(mut player) = self.world.get_mut::<Player>(entity) else {
                 return;
             };
-            player.slayer.cage_hit(damage.clone());
+            let impact = impact_row
+                .map(|(_, impact)| impact.of_hit(hit.blocked, blow.critical))
+                .unwrap_or_default();
+            // The stun a level gap set holds for each outcome (`FUN_14683ebe0`).
+            let stun = if impact_row.is_some() && changed.is_none() {
+                impact.stun
+            } else {
+                blow.hit_stun
+            };
+            let push_scale = player.standing.push_scale(hit.blocked);
+            // Metres and rates of a table cell.
+            #[allow(clippy::cast_possible_truncation, reason = "a push of a few metres")]
+            let (push_m, push_decay) = (
+                impact.push_m.map(|metres| (metres * push_scale) as f32),
+                impact.decay as f32,
+            );
+            let taken = PlayerHit {
+                breakout,
+                power_level: blow.power_level.try_into().unwrap_or(i32::MAX),
+                blocked: hit.blocked,
+                depleted_stamina: hit.depleted,
+                deflected: false,
+                no_reaction,
+                critical: blow.critical,
+                ranged: blow.ranged,
+                forced: blow.forced,
+                hit_volume: None,
+                angle_deg,
+                // observed: every hit that grit holds has it, 305 of 305. inferred for reactions
+                // that the script turned off: no retail hit shows them without grit
+                no_push: grit_holds || reactions_off,
+                way: at.map_or([0.0; 3], |at| way_of_hit(from, at)),
+                push_m,
+                push_decay,
+                stun_frames: stun as f32,
+            };
+            // The client runs the same script: it must hear of the hit to move with the server.
+            if let Some((row, impact)) = impact_row {
+                let count = player.script.hits_told.checked_add(1).unwrap_or(1);
+                player.script.hits_told = count;
+                let state = HitReactionState {
+                    count,
+                    damage_table: row.table,
+                    damage_row: impact.index,
+                    way: taken.way,
+                    push_m,
+                    stun_to_breakout: breakout,
+                    flags: taken.flags(),
+                    attacker_level,
+                };
+                player.extra_members.push(hit_reaction_member(&state));
+            }
+            player.script.hit = Some(taken);
             if action.is_none() && !hit.upper_body(blow.power_level) {
                 return;
             }
@@ -404,16 +518,13 @@ impl SimWorld {
             };
             let answers = HitAnswers {
                 damage: &damage,
-                body: BodyFacts {
-                    control: player.status_effects.control(rules),
-                    grit: GritLevel {
-                        active: grit_on,
-                        value: f64::from(grit_value),
-                        max: f64::from(GRIT_MAX),
-                    },
-                    ..BodyFacts::default()
+                stunned: player.status_effects.control(rules).stunned,
+                grit: GritLevel {
+                    active: grit_on,
+                    value: f64::from(grit_value),
+                    max: f64::from(GRIT_MAX),
                 },
-                tags: player.slayer.cage_tags(),
+                tags,
                 effects: (&player.status_effects, rules, number),
             };
             stance.reaction(blow.power_level, |test| test.holds_in(&answers))
@@ -437,8 +548,11 @@ impl SimWorld {
         };
         let melee_unblocked = !blow.ranged && guard.is_none();
         let Some(action) = action else {
-            // `UpperBodyReaction`: its end goes out a record before the fragment is over.
-            let (end_after_ms, _) = reaction_times(entry.length_ms);
+            // `UpperBodyReaction`: it plays its whole fragment
+            let end_after_ms = entry.length_ms;
+            if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
+                vitals.reaction_count.flinches_until(now_ms + end_after_ms);
+            }
             tracing::info!(
                 player = number,
                 attacker,
@@ -452,22 +566,17 @@ impl SimWorld {
                 "upper-body hit reaction"
             );
             if melee_unblocked {
-                self.add_sprint_delay(entity, attacker, &effect::STAGGER_SPRINT_DELAYS, now_ms);
+                self.add_sprint_delay(entity, attacker, &effect::STAGGER_SPRINT_DELAYS);
             }
             return;
         };
-        let (end_after_ms, free_after_ms) = reaction_times(entry.stun_ms(blow.hit_stun));
+        let stun_ms = entry.stun_ms(blow.hit_stun);
+        let end_after_ms = reaction_end_ms(stun_ms);
         let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
             return;
         };
-        vitals.reaction = Some(PlayerReaction {
-            free_ms: now_ms.saturating_add(free_after_ms),
-        });
-        vitals.reaction_count.add(blow.breakout);
-        // `ClearInput`: the attack key's charge and buffered step, a waiting dodge.
-        vitals.drop_attack_keys();
-        // Who staggers or knocks down a player, from where, and for how long (player report
-        // 2026-12-25: enemy hits push the player about).
+        // the count goes on a record longer than the reaction on the wire
+        vitals.reaction_count.staggers_until(now_ms + stun_ms);
         tracing::info!(
             player = number,
             attacker,
@@ -477,20 +586,13 @@ impl SimWorld {
             blocked = guard.is_some(),
             attacker_at = ?(from.x, from.y, from.z),
             body = ?at.map(|at| (at.x, at.y, at.z)),
-            free_after_ms,
             end_after_ms,
             "hit reaction"
         );
-        let motion = reaction_motion(entry, free_after_ms);
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
         let player = &mut *player;
-        player.attack_playing = None;
-        player.ability_playing = None;
-        // A fragment's time is a few seconds of milliseconds.
-        #[allow(clippy::cast_precision_loss)]
-        player.tracked.start_reaction(motion, free_after_ms as f32);
         player
             .status_effects
             .remove(lowercase_crc32(effect::INSTANT_SWAP_COOLDOWN));
@@ -500,26 +602,20 @@ impl SimWorld {
                 .stamina
                 .hold_regen_until(now_ms.saturating_add(end_after_ms));
         }
-        let connection = player.connection.clone();
         if melee_unblocked {
             let delays: &[&str] = match action {
                 ReactionAction::Stagger => &effect::STAGGER_SPRINT_DELAYS,
                 ReactionAction::Knockdown => &effect::KNOCKDOWN_SPRINT_DELAYS,
             };
-            self.add_sprint_delay(entity, attacker, delays, now_ms);
+            self.add_sprint_delay(entity, attacker, delays);
         }
-        // `ClearInput` of the quick slots: a use not taken yet is dropped; the attack that ran
-        // stops before its hit, and an ability's strike stops at once.
-        self.drinks.retain(|(drinker, _, _)| *drinker != number);
-        self.player_swings
-            .retain(|swing| !swing.is_of(&connection) || swing.opened(now_ms));
-        self.cut_ability_strike(entity, None, now_ms);
     }
 
     /// Puts on player `entity` the sprint delay of `delays` (fast, normal, slow) for its equip
     /// load (none when overburdened, or when `delays` has none for its load), from `attacker`'s
-    /// hit at `now_ms`.
-    fn add_sprint_delay(&mut self, entity: Entity, attacker: u64, delays: &[&str], now_ms: u64) {
+    /// hit now.
+    fn add_sprint_delay(&mut self, entity: Entity, attacker: u64, delays: &[&str]) {
+        let server_ms = self.server_ms;
         let rules = &self.content.status_effects;
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
@@ -534,21 +630,9 @@ impl SimWorld {
         if let Some(delay) = delay
             && !player
                 .status_effects
-                .add_by_id(rules, delay, effect::POTENCY, attacker, now_ms)
+                .add_by_id(rules, delay, effect::POTENCY, attacker, server_ms)
         {
             tracing::debug!(player = number, delay, "sprint delay not in the data");
-        }
-    }
-
-    /// Lets player `entity` act again when its hit reaction reached its free point by `now_ms`
-    /// (each input message asks before its keys count).
-    pub(super) fn end_free_reaction(&mut self, entity: Entity, now_ms: u64) {
-        if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity)
-            && vitals
-                .reaction
-                .is_some_and(|reaction| now_ms >= reaction.free_ms)
-        {
-            vitals.reaction = None;
         }
     }
 }
@@ -562,28 +646,21 @@ pub(super) mod test_support {
     /// The great sword's stance (its retail `MannequinTag`).
     pub(crate) const GREATSWORD_STANCE: &str = "2H_Melee,GreatSword";
 
-    /// The stances of the retail player attack table (`player-attacks-25810808.json`).
-    fn retail_stances() -> Vec<Stance> {
-        serde_json::from_str(crate::combat::test_support::TEST_PLAYER_ATTACKS)
-            .expect("player attack table")
-    }
-
     /// The great sword's stance of the retail table: its reaction rows are the guard break,
     /// the held block, the reactions of each power level and side, and the shakes (the
     /// sequences Observed in newchar 2026-09-18, [`super::super::slayer`] `upper_reaction`).
     pub(crate) fn greatsword() -> Stance {
         let key = stance_key(GREATSWORD_STANCE);
-        retail_stances()
+        crate::combat::test_support::test_stances()
             .into_iter()
             .find(|stance| stance_key(&stance.tags) == key)
             .expect("the great sword stance")
     }
 
-    /// `data` with the great sword's reaction rows in every stance of the retail attack table,
-    /// and the test sequence table.
+    /// `data` with the great sword's reaction rows in every stance of the retail attack table.
     pub(crate) fn with_reactions(data: CombatData) -> CombatData {
         let rows = greatsword().reactions;
-        let stances = retail_stances()
+        let stances = crate::combat::test_support::test_stances()
             .into_iter()
             .map(|stance| Stance {
                 reactions: rows.clone(),
@@ -591,21 +668,60 @@ pub(super) mod test_support {
             })
             .collect();
         crate::combat::test_support::with_runner_tables(
-            data.with_player_attacks(PlayerAttacks::of_stances(stances))
-                .with_player_sequences(crate::combat::test_support::test_player_sequences()),
+            data.with_player_attacks(PlayerAttacks::of_stances(stances)),
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+    use nw_formats::objectstream::lowercase_crc32;
+
     use super::*;
-    use nw_content::status_effects::Control;
+    use crate::world::tests::{NOW, join, runner_world};
+
+    /// The retail `Sprint_Delay_Combat_Timer_Light` row lasts 0.85 s. The sim's own clock gave
+    /// it an end in the year 2000, so the next tick took it off.
+    #[test]
+    fn a_hit_keeps_a_light_player_from_sprinting_for_its_delay() {
+        const DELAY: &str = effect::STAGGER_SPRINT_DELAYS[0];
+        const DELAY_S: f64 = 0.85;
+        const DELAY_MS: u64 = 850;
+        const SERVER_MS: u64 = 849_398_400_000;
+        const PLAYER: u64 = 1;
+        const ATTACKER: u64 = 2;
+        let mut world = runner_world();
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: DELAY.to_owned(),
+                    base_duration_s: Some(DELAY_S),
+                    ..EffectSourceRow::default()
+                }],
+                ..StatusEffectSource::default()
+            });
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.tracked.set_equip_load(EquipLoad::Fast);
+        world.server_ms = SERVER_MS;
+        world.add_sprint_delay(entity, ATTACKER, &effect::STAGGER_SPRINT_DELAYS);
+        let mut held_at = |server_ms: u64| {
+            world.server_ms = server_ms;
+            world.tick_status_effects(NOW);
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.status_effects.holds(lowercase_crc32(DELAY))
+        };
+        assert!(held_at(SERVER_MS + DELAY_MS - 1));
+        assert!(!held_at(SERVER_MS + DELAY_MS));
+    }
 
     /// A hit that no block, grit or effect met.
     const PLAIN: HitFacts = HitFacts {
         blocked: false,
         depleted: false,
+        no_reaction: false,
         grit_holds: false,
         grit_broken: false,
         stunned: false,
@@ -614,10 +730,12 @@ mod tests {
         reacting: false,
     };
 
-    /// The side of a hit from the left: degrees clockwise of the facing (`IfDamagedByAngle`).
-    const FROM_LEFT_DEG: f32 = -90.0;
-    /// A test player's number.
-    const PLAYER: u64 = 1;
+    /// A hit that grit holds: it plays no reaction.
+    const HELD: HitFacts = HitFacts {
+        no_reaction: true,
+        grit_holds: true,
+        ..PLAIN
+    };
 
     #[test]
     fn the_upper_body_reaction_starts_as_the_action_list_says() {
@@ -636,35 +754,36 @@ mod tests {
             .upper_body(0),
             "a guard break is the full reaction"
         );
+        for level in [0, 3] {
+            assert!(!HELD.upper_body(level), "no shake when grit holds");
+        }
         assert!(
-            HitFacts {
-                grit_holds: true,
-                ..PLAIN
+            !HitFacts {
+                blocked: true,
+                ..HELD
             }
-            .upper_body(3),
-            "grit holds the stagger to a shake"
+            .upper_body(2),
+            "nor behind a block"
         );
         let reacting = HitFacts {
             reacting: true,
             ..PLAIN
         };
         assert!(reacting.upper_body(BREAKOUT_POWER_LEVEL));
+        assert!(
+            HitFacts {
+                reacting: true,
+                ..HELD
+            }
+            .upper_body(BREAKOUT_POWER_LEVEL),
+            "even a hit with no reaction"
+        );
         assert!(!PLAIN.upper_body(BREAKOUT_POWER_LEVEL));
         assert_eq!(
             PLAIN.action(BREAKOUT_POWER_LEVEL),
             Some(ReactionAction::Knockdown),
             "level 10 is past the knockdown's level"
         );
-    }
-
-    #[test]
-    fn the_reaction_count_lets_the_dodge_break_out_from_two() {
-        let mut count = ReactionCount::NONE;
-        count.add(1.0);
-        count.add(0.5);
-        assert!(!count.dodge_breaks_out());
-        count.add(0.5);
-        assert!(count.dodge_breaks_out());
     }
 
     #[test]
@@ -687,24 +806,38 @@ mod tests {
             Some(ReactionAction::Stagger),
             "a guard break"
         );
-        let gritty = HitFacts {
-            grit_holds: true,
-            ..PLAIN
+        for level in [0, 3, 4, 5, BREAKOUT_POWER_LEVEL] {
+            assert_eq!(HELD.action(level), None, "grit holds level {level}");
+            // the list lets a stun past the grit, but its power level test still fails
+            let stunned = HitFacts {
+                stunned: true,
+                ..HELD
+            };
+            assert_eq!(stunned.action(level), None, "stunned, level {level}");
+        }
+        let held_break = HitFacts {
+            blocked: true,
+            depleted: true,
+            ..HELD
         };
-        assert_eq!(gritty.action(3), None, "grit holds the stagger");
+        assert_eq!(held_break.action(2), None, "and a guard break");
         assert_eq!(
             HitFacts {
                 stunned: true,
-                ..gritty
+                ..held_break
             }
-            .action(3),
+            .action(2),
             Some(ReactionAction::Stagger),
-            "not while stunned"
+            "but not that one while stunned"
         );
         assert_eq!(
-            gritty.action(4),
-            Some(ReactionAction::Knockdown),
-            "grit holds no knockdown"
+            HitFacts {
+                no_reaction: true,
+                ..broken
+            }
+            .action(0),
+            Some(ReactionAction::Stagger),
+            "a guard break needs no reaction of the hit"
         );
         let grit_broken = HitFacts {
             grit_broken: true,
@@ -736,124 +869,21 @@ mod tests {
         );
     }
 
-    /// The fragment of the retail great sword row that a hit `damage` picks on a player with
-    /// body facts `body` and Mannequin tags `tags`, no status effect held.
-    fn picked(damage: &Damage, body: BodyFacts, tags: &[&str]) -> Option<String> {
-        let tags: Vec<String> = tags.iter().map(|&tag| tag.to_owned()).collect();
-        let (effects, rules) = (StatusEffects::default(), StatusEffectRules::default());
-        let answers = HitAnswers {
-            damage,
-            body,
-            tags: &tags,
-            effects: (&effects, &rules, PLAYER),
-        };
-        test_support::greatsword()
-            .reaction(damage.power_level, |test| test.holds_in(&answers))
-            .map(|row| row.fragment.clone())
-    }
-
-    /// Grit on at `value`.
-    fn grit(value: f32) -> BodyFacts {
-        BodyFacts {
-            grit: GritLevel {
-                active: true,
-                value: f64::from(value),
-                max: f64::from(GRIT_MAX),
-            },
-            ..BodyFacts::default()
-        }
-    }
-
-    /// The retail table's named conditions come resolved into the runner's tests (`blocked`:
-    /// `IfDamaged RequireDamageWasBlocked`, `damaged_left`: `IfDamagedByAngle`, `GRIT_Broken`
-    /// and `Stagger_Resisted`: `IfGritValue` and `IsStunned`, `allow_additive`: no
-    /// `AttackAction`, `AimDownSights`, `HipAim` or `Reaction` tag), and each answers as the
-    /// runner does.
-    #[test]
-    fn the_runners_answers_pick_the_retail_reaction_rows() {
-        let front = |power_level: u32| Damage {
-            power_level,
-            ..Damage::default()
-        };
-        let at_rest = BodyFacts::default;
-        let pick = |damage: &Damage, body: BodyFacts| picked(damage, body, &[]);
-        assert_eq!(pick(&front(2), at_rest()).as_deref(), Some("r_R2_F"));
-        let left = Damage {
-            angle_deg: FROM_LEFT_DEG,
-            ..front(2)
-        };
-        assert_eq!(pick(&left, at_rest()).as_deref(), Some("r_R2_L"));
-        let blocked = Damage {
-            blocked: true,
-            ..front(2)
-        };
-        assert_eq!(pick(&blocked, at_rest()).as_deref(), Some("r_B0"));
-        let broken = Damage {
-            depleted_stamina: true,
-            ..blocked
-        };
-        assert_eq!(pick(&broken, at_rest()).as_deref(), Some("r_B0_Break"));
-        assert_eq!(
-            pick(&front(3), grit(GRIT_MAX)).as_deref(),
-            Some("r_R0_F"),
-            "grit that holds resists the stagger"
-        );
-        let stunned = BodyFacts {
-            control: Control {
-                stunned: true,
-                ..Control::default()
-            },
-            ..grit(GRIT_MAX)
-        };
-        assert_eq!(
-            pick(&front(3), stunned).as_deref(),
-            Some("r_R3_F"),
-            "not while stunned"
-        );
-        assert_eq!(
-            pick(&front(0), grit(0.0)).as_deref(),
-            Some("r_R2_F"),
-            "broken grit staggers a level 0 hit"
-        );
-        assert_eq!(pick(&front(0), at_rest()).as_deref(), Some("r_R0_F"));
-        assert_eq!(
-            picked(&front(0), at_rest(), &["AttackAction"]),
-            None,
-            "no shake over an attack"
-        );
-    }
-
     #[test]
     fn grit_takes_each_hits_stagger_and_is_whole_again_after_a_quiet_spell() {
         const STAGGER: f32 = 4_000.0;
         let mut grit = Grit::FULL;
         assert!((grit.take(STAGGER, 0) - (GRIT_MAX - STAGGER)).abs() < f32::EPSILON);
         assert!(grit.take(STAGGER, 1_000) > 0.0);
+        assert_eq!(grit.breaks(), 0);
         assert!(grit.take(STAGGER, 2_000) <= 0.0, "the third breaks it");
+        assert_eq!(grit.breaks(), 1, "the break counts");
+        assert!(grit.take(STAGGER, 2_500) <= 0.0);
+        assert_eq!(grit.breaks(), 1, "a hit on broken grit breaks nothing more");
         assert!(
-            (grit.take(STAGGER, 2_000 + GRIT_REFILL_AFTER_MS) - (GRIT_MAX - STAGGER)).abs()
+            (grit.take(STAGGER, 2_500 + GRIT_REFILL_AFTER_MS) - (GRIT_MAX - STAGGER)).abs()
                 < f32::EPSILON,
             "whole again after the no-hit time"
         );
-    }
-
-    #[test]
-    fn a_stun_of_18_frames_ends_in_its_17th_record_whose_keys_start_again() {
-        let (end_after_ms, free_after_ms) = reaction_times(600);
-        assert_eq!(end_after_ms, 567);
-        assert_eq!(free_after_ms, 534);
-    }
-
-    #[test]
-    fn a_reaction_without_root_motion_holds_the_body_still_for_its_length() {
-        let entry = ReactionEntry {
-            animations: "unarmed_r2_f".to_owned(),
-            length_ms: 800,
-            can_transition_ms: None,
-            motion: None,
-        };
-        let motion = reaction_motion(&entry, 600);
-        assert!((motion.length_ms() - 600.0).abs() < f32::EPSILON);
-        assert_eq!(motion.offset_at(300.0), [0.0; 2]);
     }
 }

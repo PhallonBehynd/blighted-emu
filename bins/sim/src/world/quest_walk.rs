@@ -787,6 +787,7 @@ impl SimWorld {
                 y: at.y,
                 z: at.z,
             },
+            facing: None,
             login: true,
             handoffs: 0,
             bundles_sent: 0,
@@ -798,9 +799,11 @@ impl SimWorld {
             progression: PlayerProgression::default(),
             game_master: false,
             account_in_probation: false,
+            steam_id: None,
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
             holds: nw_bus::StaffHolds::default(),
+            layer: nw_bus::PlayerLayer::default(),
         };
         self.admit(&admit, *now_ms, *now_ms)
             .map_err(|error| format!("the character was not admitted: {error}"))?;
@@ -2598,7 +2601,13 @@ impl SimWorld {
                                 .kill_types
                                 .of(lowercase_crc32(&mob.vitals_id))
                                 .is_some_and(|(vitals_id, categories)| {
-                                    kills_count(enemy, vitals_id, categories, &[])
+                                    let spawner = lowercase_crc32(&mob.category_id);
+                                    kills_count(
+                                        enemy,
+                                        vitals_id,
+                                        categories,
+                                        &self.content.kill_types.spawn_categories(Some(spawner)),
+                                    )
                                 })
                         })?;
                     Some((
@@ -2611,8 +2620,11 @@ impl SimWorld {
                                 .first()
                                 .copied()
                                 .unwrap_or(encounter.position),
+                            yaw_rad: 0.0,
                             is_encounter: true,
                             territory_ids: Vec::new(),
+                            respawn: None,
+                            luck: None,
                         },
                         encounter.slice.clone(),
                     ))
@@ -2765,8 +2777,10 @@ impl SimWorld {
             content: None,
             player: None,
             poi: None,
+            pvp_rank: None,
             tags: &[],
             reached_limits: &[],
+            bias: None,
         };
         let mut hits = 0;
         for _ in 0..SOURCE_ROLLS {
@@ -4089,7 +4103,7 @@ impl SimWorld {
                                 let spawns_object =
                                     encounter.targets.get(spawn.target).is_some_and(|target| {
                                         target.slices.iter().any(|slice| {
-                                            self.encounter_objects.is_kind(&slice.path)
+                                            self.encounter_objects.spawns_object(slice)
                                         })
                                     });
                                 let spawned_at = if spawn.locations.is_empty() {
@@ -4487,7 +4501,8 @@ mod tests {
     use crate::login::WorldIds;
     use crate::objectives::{KillTypes, TaskBook, TaskRow};
     use crate::placed_points::PlacedPoints;
-    use crate::player_content::{LoreNote, LoreNotes, ObjectiveRow, PlayerContent, QuestBook};
+    use crate::player_content::{LoreNotes, ObjectiveRow, PlayerContent, QuestBook};
+    use nw_content::lore::LoreNote;
 
     const NPC: &str = "Walk_Npc";
     const CAMP: &str = "walk_camp";
@@ -4912,7 +4927,7 @@ mod tests {
                         loot_container: false,
                         tradeskill: Some(super::super::gathering::SKINNING_TRADESKILL.to_owned()),
                         tool_required: false,
-                        by_hand: false,
+                        gathering_type: Some("Mining".to_owned()),
                         game_event: None,
                         action: None,
                         fragment: None,
@@ -4925,7 +4940,7 @@ mod tests {
                         loot_container: false,
                         tradeskill: None,
                         tool_required: false,
-                        by_hand: true,
+                        gathering_type: None,
                         game_event: Some(RESCUE_EVENT.to_owned()),
                         action: None,
                         fragment: None,
@@ -5383,7 +5398,7 @@ mod tests {
                 loot_container: false,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: None,
                 action: None,
                 fragment: None,
@@ -5461,7 +5476,7 @@ mod tests {
                 loot_container: false,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: None,
                 action: None,
                 fragment: None,
@@ -6175,6 +6190,9 @@ mod tests {
                             [0.0, 0.0, 1.0, 184.5],
                         ],
                     },
+                    off: false,
+                    script: 0,
+                    struck: false,
                 }],
                 ..LevelScript::default()
             },
@@ -6416,7 +6434,7 @@ mod tests {
             loot_container: false,
             tradeskill: tradeskill.map(str::to_owned),
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(format!("{id}_Interact")),
             action: None,
             fragment: None,
@@ -6492,7 +6510,7 @@ mod tests {
                 loot_container: false,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: Some(format!("{START}_Interact")),
                 action: None,
                 fragment: None,
@@ -6650,7 +6668,7 @@ mod tests {
                     loot_container: false,
                     tradeskill: None,
                     tool_required: false,
-                    by_hand: true,
+                    gathering_type: None,
                     game_event: Some(format!("{START}_Interact")),
                     action: None,
                     fragment: None,
@@ -6768,7 +6786,7 @@ mod tests {
                 loot_container: true,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: Some(format!("{SWITCH}_Interact")),
                 action: None,
                 fragment: None,
@@ -6881,7 +6899,7 @@ mod tests {
                 loot_container: true,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: event,
                 action: None,
                 fragment: None,
@@ -6947,9 +6965,8 @@ mod tests {
         content.gather_rules = GatherRules::build([(
             FIRE.to_owned(),
             GatherRule {
-                required_rank: 0,
                 required_item: Some((WATER_ITEM.to_owned(), WATER_FOR_A_FIRE)),
-                ffa_flag_required: false,
+                ..GatherRule::default()
             },
         )]);
         world.content = Arc::new(content);
@@ -7019,7 +7036,7 @@ mod tests {
                 loot_container: false,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: Some(BOARD_EVENT.to_owned()),
                 action: None,
                 fragment: None,
@@ -7108,7 +7125,7 @@ mod tests {
                 loot_container: true,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: Some(format!("{KILL}_Interact")),
                 action: None,
                 fragment: None,
@@ -7203,7 +7220,7 @@ mod tests {
             loot_container: true,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(format!("{id}_Interact")),
             action: None,
             fragment: None,
@@ -7254,7 +7271,7 @@ mod tests {
             loot_container: true,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(format!("{id}_Interact")),
             action: None,
             fragment: None,
@@ -7542,7 +7559,7 @@ mod tests {
                 loot_container: true,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: None,
                 action: None,
                 fragment: None,
@@ -7592,15 +7609,15 @@ mod tests {
                 loot_container: false,
                 tradeskill: Some(super::super::gathering::SKINNING_TRADESKILL.to_owned()),
                 tool_required: false,
-                by_hand: false,
+                gathering_type: Some("Mining".to_owned()),
                 game_event: None,
                 action: None,
                 fragment: None,
             }]);
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{}","sub_id":2,
-                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
-                "seen":1}}]"#,
+                "alc_component":5,"vitals_component":9,"look_component":null,"first_members":[],"death_members":[],
+                "drawn_members":[]}}]"#,
             lowercase_crc32(TEST_MOB),
             hex::encode(PIG_ASSET)
         );
@@ -7618,11 +7635,17 @@ mod tests {
                     default_tags: Vec::new(),
                     fragment_ticks: std::collections::BTreeMap::new(),
                     reaction_paces: std::collections::BTreeMap::new(),
+                    reactions: None,
+                    falls: Vec::new(),
+                    grit_windows: std::collections::BTreeMap::new(),
+                    passes_players: false,
                     collider_radius_mm: None,
                     collider_offset_mm: None,
                     collider_line_mm: None,
+                    collider_heights_mm: None,
+                    named_bodies: Vec::new(),
+                    repulsors: Vec::new(),
                     hit_volumes: Vec::new(),
-                    skinnable: true,
                     skin_gatherable: Some(PIG_GATHERABLE.to_owned()),
                     spawned_vitals: Vec::new(),
                     weapon_animation_database: None,
@@ -7710,7 +7733,7 @@ mod tests {
                 loot_container: true,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: None,
                 action: None,
                 fragment: None,
@@ -7947,7 +7970,7 @@ mod tests {
             loot_container: false,
             tradeskill: Some("None".to_owned()),
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(TRAIL_EVENT.to_owned()),
             action: None,
             fragment: None,
@@ -8001,7 +8024,7 @@ mod tests {
             loot_container: false,
             tradeskill: Some("None".to_owned()),
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some("IO_17_IQ_CorruptionTrail_01".to_owned()),
             action: None,
             fragment: None,
@@ -8188,7 +8211,7 @@ mod tests {
             loot_container: false,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
             action: None,
             fragment: None,
@@ -8227,8 +8250,7 @@ mod tests {
             TREE.to_owned(),
             nw_content::gathering::GatherRule {
                 required_rank: 1,
-                required_item: None,
-                ffa_flag_required: false,
+                ..Default::default()
             },
         )]);
         world.content = Arc::new(content);
@@ -8382,7 +8404,6 @@ mod syndicate_chain {
     const START_MS: u64 = 1_000_000;
     /// The cell size of the test's one-sim table, metres.
     const CELL_M: f32 = 2048.0;
-    const TABLE_VERSION: u64 = 1;
     /// A hit that kills any wolf of the encounter at once.
     const KILLING_HIT: u32 = 1_000_000;
     const HIT_THREAT: u64 = 1;
@@ -8400,18 +8421,9 @@ mod syndicate_chain {
     /// The table of one sim, `world`, that owns every cell of its level.
     fn own_every_cell(world: &mut SimWorld) {
         let bounds = world.settings.bounds;
-        let grid = super::super::CellGrid::new(bounds.max_x, bounds.max_y, CELL_M).expect("grid");
-        let table = nw_bus::CellTable {
-            version: TABLE_VERSION,
-            cell_size_m: CELL_M,
-            columns: grid.columns(),
-            rows: grid.rows(),
-            sims: vec![world.me.clone()],
-            owners: super::super::CellOwners::columns(grid, &[0])
-                .cells()
-                .to_vec(),
-            maintenance_left_ms: None,
-        };
+        let grid = nw_sim_core::CellGrid::new(bounds.max_x, bounds.max_y, CELL_M).expect("grid");
+        let size = (grid.columns(), grid.rows());
+        let table = nw_bus::CellTable::one_sim(world.me.clone(), size, CELL_M);
         world.set_table(&table).expect("table");
     }
 

@@ -32,6 +32,8 @@ const HEX_RADIX: u32 = 16;
 pub const LEVEL_TABLE: &str = "XPLevels";
 /// What the shown level adds to the zero-based level.
 const SHOWN_LEVEL_OFFSET: u32 = 1;
+/// The experience of one veteran level, past the start of the top level (user 2026-12-29).
+const VETERAN_LEVEL_EXPERIENCE: u32 = 100_000;
 /// The rank table of the weapon masteries (`javelindata_weaponmastery`).
 pub const WEAPON_MASTERY_RANK_TABLE: &str = "WeaponMastery";
 
@@ -797,6 +799,32 @@ impl Progression {
         self.level_of(experience).saturating_add(SHOWN_LEVEL_OFFSET)
     }
 
+    /// The veteran level of a total of `experience`: one for each
+    /// [`VETERAN_LEVEL_EXPERIENCE`] past the start of the top level, 0 before (user
+    /// 2026-12-29: PhallonWorld's own, no game rule reads it).
+    pub fn veteran_level_of(&self, experience: u32) -> u32 {
+        self.experience_for_level(self.max_level())
+            .map_or(0, |top| experience.saturating_sub(top) / VETERAN_LEVEL_EXPERIENCE)
+    }
+
+    /// The level (zero-based) that menus and lists are told: the veteran levels go on counting
+    /// from the top one. The launcher's changed copy of the game shows what is above the top
+    /// level in a laurel.
+    pub fn listed_level_of(&self, experience: u32) -> u32 {
+        self.level_of(experience) + self.veteran_level_of(experience)
+    }
+
+    /// how many levels an attacker of level `attacker` stands above a player of `experience`
+    /// (below 0: under), the key of the player's `LevelDisparityData` row. it takes the shown
+    /// level, and a shown level above [`Self::max_level`] (retail: 70 over 69) has no row at all.
+    /// Observed, client build 25810808: `FUN_14683ebe0` and `FUN_146891750` ask with level + 1 and
+    /// the limit, `FUN_14443c720` gives nothing over it; retail 21 of 21 level 70 players killed by
+    /// level 80 mobs went to death's door
+    pub fn level_gap(&self, experience: u32, attacker: u32) -> Option<i64> {
+        let own = self.shown_level_of(experience);
+        (own <= self.max_level()).then(|| i64::from(attacker) - i64::from(own))
+    }
+
     /// The total experience at which `level` (zero-based) starts; `None` above the top level.
     pub fn experience_for_level(&self, level: u32) -> Option<u32> {
         self.level_starts.get(usize::try_from(level).ok()?).copied()
@@ -1081,6 +1109,13 @@ fn progression_sources(tables: &Tables) -> Vec<ProgressionSource> {
             .collect();
         (table.unique_id.to_lowercase(), rows)
     });
+    // The PvP rank table (`PvPRankData`): the progression holds the points of the rank, past its
+    // cap too (`AllowOverflow`; Observed: retail held 12,207 of 10,000). The rank is the reward
+    // track's to raise ([`crate::pvp_track`]), so the points have no cap here.
+    let pvp_points = (
+        crate::pvp_track::PVP_RANK_TABLE.to_lowercase(),
+        vec![(0, i64::from(u32::MAX))],
+    );
     let rank_tables: HashMap<String, Vec<(i64, i64)>> = tables
         .categorical_progression_rank_data
         .iter()
@@ -1099,6 +1134,7 @@ fn progression_sources(tables: &Tables) -> Vec<ProgressionSource> {
         })
         .chain(season_levels)
         .chain(pvp_ranks)
+        .chain([pvp_points])
         .collect();
     tables
         .categorical_progression_data
@@ -1142,6 +1178,34 @@ pub(crate) mod tests {
         )
     }
 
+    /// retail's table: zero-based levels 0 to 69, shown as 1 to 70
+    #[test]
+    fn the_level_gap_takes_the_shown_level_and_ends_at_the_last_one() {
+        const LAST_LEVEL: u32 = 69;
+        const EXPERIENCE_PER_LEVEL: u32 = 100;
+        let progression = Progression::build(
+            (0..=LAST_LEVEL)
+                .map(|level| (i64::from(level), i64::from(level * EXPERIENCE_PER_LEVEL))),
+            [],
+            std::iter::empty::<(&str, i64)>(),
+        );
+        for (shown, attacker, gap) in [
+            (55, 65, Some(10)),
+            (55, 50, Some(-5)),
+            (69, 80, Some(11)),
+            (69, 79, Some(10)),
+            (70, 80, None),
+            (70, 60, None),
+        ] {
+            let experience = (shown - 1) * EXPERIENCE_PER_LEVEL;
+            assert_eq!(
+                progression.level_gap(experience, attacker),
+                gap,
+                "level {shown} against {attacker}"
+            );
+        }
+    }
+
     #[test]
     fn the_level_follows_the_total_experience() {
         let progression = progression();
@@ -1158,6 +1222,10 @@ pub(crate) mod tests {
         );
         assert_eq!(progression.shown_level_of(150), 2);
         assert_eq!(progression.max_level(), 5);
+        let top = progression.experience_for_level(5).expect("the top level");
+        for (experience, veteran) in [(0, 0), (top, 0), (top + 99_999, 0), (top + 100_000, 1), (top + 2_550_000, 25)] {
+            assert_eq!(progression.veteran_level_of(experience), veteran, "{experience}");
+        }
         assert_eq!(progression.experience_for_level(3), Some(1080));
         assert_eq!(progression.experience_for_level(6), None);
     }

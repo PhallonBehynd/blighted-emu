@@ -23,19 +23,21 @@
 //!   and with the first hit, to 92.1 %, in `12-9_demonstorm2` (1790516556.715 s); his card
 //!   showed phase 3 at his death (1796043272.301 s, 1790516579.728 s), no phase 2.
 //!
-//! **Phase keys.** Each entry counts in its key (`m_blackboardPhaseKey`: `Intro_Phase` or
-//! `Boss_Phase`); a key's value is how many phases of that key ended. Observed: the trial's
+//! **Phase keys.** Each entry counts in its key (`m_blackboardPhaseKey`: `Intro_Phase`,
+//! `Boss_Phase` or a key of the boss's own, `Stage2Transition_Phase` and `Stage3Transition_Phase`
+//! of `isabella_lair_phase2`, `Phase` of `werewolf_lord`); a key's value is how many phases of
+//! that key ended. Observed: the trial's
 //! `Phase1 - Fight to 90` waits for boss phase 1 and ended with `Lost_Monarch`'s first
 //! `Boss_Phase` phase (218.133 s), `Phase3 - Fight to 55` waits for 3 and ended with his third
 //! (266.732 s); Asena's `Phase 2b - Fight` waits for 3 and ended with her third (her phase 5,
 //! 1401.973 s); Valoth's `Sub-Phase_00 - Fight Boss to 50` waits for 1 (his first). The base tree
 //! of `Lost_Monarch` picks its branch from `$Boss_Phase` 0 to 4.
 //!
-//! **Intro rules.** The bosses of [`INTRO_RULES`] take no hits in the phases it names, without
-//! the "Immune" display, and stand by while a phase of key [`INTRO_PHASE_KEY`] runs: no tree of
-//! ours plays their intro.
+//! **Intro rules.** The bosses of [`INTRO_RULES`] take no hits in the phases it names and while
+//! the stages of their encounter it names run, without the "Immune" display, and stand by while
+//! a phase of key [`INTRO_PHASE_KEY`] runs: no tree of ours plays their intro.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nw_ai::value::Value;
 use nw_formats::objectstream::lowercase_crc32;
@@ -48,8 +50,7 @@ use crate::mobs::Invulnerable;
 
 /// The phase key of a boss's intro phases (`m_blackboardPhaseKey`).
 const INTRO_PHASE_KEY: &str = "Intro_Phase";
-/// The phase keys every boss's tree may read; a boss's own entries name the others
-/// ([`keys_of`]).
+/// The phase keys a tree reads of a boss with no entry of the key, too: 0.
 const PHASE_KEYS: [&str; 2] = [INTRO_PHASE_KEY, BOSS_PHASE_KEY];
 /// A health share in percent.
 const PERCENT: f64 = 100.0;
@@ -57,13 +58,49 @@ const PERCENT: f64 = 100.0;
 const UNTOUCHABLE: Invulnerable = Invulnerable {
     display_immune: false,
 };
-/// The bosses whose intro no tree of ours plays, by vitals row, with the phases in which each
-/// takes no hits. Observed for `Lost_Monarch` (`12a_msq_24_defeatgawain-Lost-Legacy`): his vitals
-/// sent `invulnerability` 1 at his card (139.905 s, phase 0), 0 at 150.135 s (phase 1, his intro
+/// A boss whose intro no tree of ours plays ([`INTRO_RULES`]).
+#[derive(Debug)]
+pub(super) struct IntroRule {
+    /// Its vitals row.
+    vitals: &'static str,
+    /// The phases in which it takes no hits.
+    phases: &'static [u32],
+    /// The stages of its encounter in which it takes no hits.
+    stages: &'static [&'static str],
+}
+
+/// The bosses whose intro no tree of ours plays, and when each takes no hits.
+///
+/// Observed for `Lost_Monarch` (`12a_msq_24_defeatgawain-Lost-Legacy`): his vitals sent
+/// `invulnerability` 1 at his card (139.905 s, phase 0), 0 at 150.135 s (phase 1, his intro
 /// cutscene), 1 at 206.119 s (phase 2) and 0 at 209.235 s (phase 3) to his death, never
 /// `displayImmuneWhenInvulnerable`; his first hit on the player came at 211.68 s, after his
 /// intro phases (0 to 2).
-const INTRO_RULES: [(&str, &[u32]); 1] = [("Lost_Monarch", &[0, 2])];
+///
+/// Observed for `Werewolf_Asena_MSQ_Pt2` (`quest_18018-The-Wolf-s-Den`, scratch
+/// `asena-mobinv.txt`, `asena/encstates.txt`): `invulnerability` 1 at her card (1280.144 s,
+/// phase 0) to 1327.041 s, 1346.541 to 1371.806 s and 1402.873 to 1452.935 s, never
+/// `displayImmuneWhenInvulnerable`: her intro phases 0 and 1 (to 1295.64 s) and the stages
+/// `Phase 1a - Channel` (1295.64 to 1329.54 s), `Phase 2a - Channel` (1346.51 to 1374.31 s) and
+/// `Phase 3a - Morgaine` (1401.97 to 1452.00 s). Retail ends each channel 2.5 s before its
+/// stage, at her `Pounce` (it takes her `Werewolf_Lord_Trial2_Heal` away at 1327.110 s); the
+/// stage end is ours. Her short windows in a fight (0.8 s, 1330.475 s) are her moves.
+const INTRO_RULES: [IntroRule; 2] = [
+    IntroRule {
+        vitals: "Lost_Monarch",
+        phases: &[0, 2],
+        stages: &[],
+    },
+    IntroRule {
+        vitals: "Werewolf_Asena_MSQ_Pt2",
+        phases: &[0, 1],
+        stages: &[
+            "Phase 1a - Channel",
+            "Phase 2a - Channel",
+            "Phase 3a - Morgaine",
+        ],
+    },
+];
 
 /// The phase of a boss of phase entries `phases` at `share` of its max health (0: dead), whose
 /// encounter's user waves ended as `waves_ended` says (by wave number): the number of its entries
@@ -86,17 +123,6 @@ fn phase_of(phases: &[BossPhaseConfig], share: f64, waves_ended: &[bool]) -> u32
     u32::try_from(ended).unwrap_or(u32::MAX)
 }
 
-/// The phase keys of a boss of entries `phases`: the two common ones and those its entries name.
-/// Bug before: the common ones alone were set. Isabella of the Dynasty Shipyard changes her stage
-/// by `Stage2Transition_Phase` and `Stage3Transition_Phase`: she fought to her death in her first
-/// stage, her tigers never came and the way on stayed shut (live 2026-12-27 17:08-17:22 UTC).
-fn keys_of(phases: &[BossPhaseConfig]) -> BTreeSet<&str> {
-    PHASE_KEYS
-        .into_iter()
-        .chain(phases.iter().map(|entry| entry.key.as_str()))
-        .collect()
-}
-
 /// How many phases of key `key` ended before phase `phase` of entries `phases` (module text).
 fn ended_of_key(phases: &[BossPhaseConfig], phase: u32, key: &str) -> u32 {
     let ended = phases
@@ -107,31 +133,42 @@ fn ended_of_key(phases: &[BossPhaseConfig], phase: u32, key: &str) -> u32 {
     u32::try_from(ended).unwrap_or(u32::MAX)
 }
 
-/// The phases in which the boss of vitals row `vitals` (CRC-32 of the lowercase row) takes no
-/// hits, when it has an intro rule ([`INTRO_RULES`]).
-pub(super) fn intro_rule(vitals: u32) -> Option<&'static [u32]> {
-    INTRO_RULES
-        .iter()
-        .find(|(row, _)| lowercase_crc32(row) == vitals)
-        .map(|(_, phases)| *phases)
+/// The phase facts of a boss of entries `phases` in phase `phase`: how many phases of each key
+/// ended, for the keys of its entries and [`PHASE_KEYS`].
+fn phase_facts(phases: &[BossPhaseConfig], phase: u32) -> BTreeMap<&str, u32> {
+    PHASE_KEYS
+        .into_iter()
+        .chain(phases.iter().map(|entry| entry.key.as_str()))
+        .map(|key| (key, ended_of_key(phases, phase, key)))
+        .collect()
 }
 
-/// What the intro rule of invulnerable phases `invulnerable` gives a living boss of entries
-/// `phases` in phase `phase`: how it takes no hits (`None`: it takes them), and whether it stands
-/// by (a phase of key [`INTRO_PHASE_KEY`] runs).
+/// The intro rule of the boss of vitals row `vitals` (CRC-32 of the lowercase row), when it has
+/// one ([`INTRO_RULES`]).
+pub(super) fn intro_rule(vitals: u32) -> Option<&'static IntroRule> {
+    INTRO_RULES
+        .iter()
+        .find(|rule| lowercase_crc32(rule.vitals) == vitals)
+}
+
+/// What intro rule `rule` gives a living boss of entries `phases` in phase `phase` while the
+/// stages `running` of its encounter run: how it takes no hits (`None`: it takes them), and
+/// whether it stands by (a phase of key [`INTRO_PHASE_KEY`] runs).
 fn intro_orders(
-    invulnerable: &[u32],
+    rule: &IntroRule,
     phases: &[BossPhaseConfig],
     phase: u32,
+    running: &[String],
 ) -> (Option<Invulnerable>, bool) {
     let in_intro = usize::try_from(phase)
         .ok()
         .and_then(|phase| phases.get(phase))
         .is_some_and(|entry| entry.key == INTRO_PHASE_KEY);
-    (
-        invulnerable.contains(&phase).then_some(UNTOUCHABLE),
-        in_intro,
-    )
+    let untouchable = rule.phases.contains(&phase)
+        || running
+            .iter()
+            .any(|stage| rule.stages.contains(&stage.as_str()));
+    (untouchable.then_some(UNTOUCHABLE), in_intro)
 }
 
 impl SimWorld {
@@ -161,11 +198,11 @@ impl SimWorld {
             self.boss_fight_phases
                 .insert(boss.mob, ended_of_key(&boss.phases, phase, BOSS_PHASE_KEY));
             self.set_phase_facts(boss.mob, &boss.phases, phase);
-            let Some(invulnerable) = self.mobs.vitals_of(boss.mob).and_then(intro_rule) else {
+            let Some(rule) = self.mobs.vitals_of(boss.mob).and_then(intro_rule) else {
                 continue;
             };
             let (wanted, stands_by) = if health > 0 {
-                intro_orders(invulnerable, &boss.phases, phase)
+                intro_orders(rule, &boss.phases, phase, &boss.running_stages)
             } else {
                 (None, false)
             };
@@ -179,14 +216,14 @@ impl SimWorld {
         self.mobs.set_standing_by(standing_by);
     }
 
-    /// Sets the phase keys of boss `mob`'s tree ([`PHASE_KEYS`]) for phase `phase` of entries
+    /// Sets the phase keys of boss `mob`'s tree ([`phase_facts`]) for phase `phase` of entries
     /// `phases`, each when it changed: a changed fact runs the tree at once.
     fn set_phase_facts(&mut self, mob: u64, phases: &[BossPhaseConfig], phase: u32) {
-        for name in keys_of(phases) {
+        for (name, ended) in phase_facts(phases, phase) {
             let Some(key) = self.mobs.ai().data().key(name) else {
                 continue;
             };
-            let value = Value::Int(i64::from(ended_of_key(phases, phase, name)));
+            let value = Value::Int(i64::from(ended));
             let Some(mind) = self.mobs.tree_mut(mob) else {
                 return;
             };
@@ -288,8 +325,6 @@ mod tests {
             .zip(keys)
             .map(|(wave, key)| entry(key, BossPhaseEnd::WaveEnded(wave)))
             .collect();
-        let known: Vec<&str> = keys_of(&phases).into_iter().collect();
-        assert_eq!(known, [BOSS_PHASE_KEY, INTRO_PHASE_KEY, STAGE_2, STAGE_3]);
         let phase = phase_of(&phases, 0.6, &[true, true, true]);
         assert_eq!(phase, 3);
         assert_eq!(ended_of_key(&phases, phase, STAGE_2), 1);
@@ -309,6 +344,7 @@ mod tests {
                     vitals_id: vitals_id.to_owned(),
                     category_id: String::new(),
                     level: TEST_LEVEL,
+                    buckets: None,
                 }),
                 ..TargetSlice::default()
             }],
@@ -532,18 +568,126 @@ mod tests {
         assert_eq!(ended_of_key(&phases, 2, INTRO_PHASE_KEY), 2);
     }
 
+    /// A boss's own phase keys reach its tree: `isabella_lair_phase2` changes her stage at
+    /// `Stage2Transition_Phase` 1 (its phase data, a key her tree reads).
+    #[test]
+    fn a_boss_s_tree_takes_the_phase_keys_of_its_own() {
+        const STAGE_KEY: &str = "Stage2Transition_Phase";
+        const STAGE_WAVE: u32 = 2;
+        const FIGHT_TO_70: f32 = 70.0;
+        const FIGHT_TO_40: f32 = 40.0;
+        let phases = vec![
+            entry(INTRO_PHASE_KEY, BossPhaseEnd::WaveEnded(0)),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::HealthBelow(FIGHT_TO_70)),
+            entry(STAGE_KEY, BossPhaseEnd::WaveEnded(STAGE_WAVE)),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::HealthBelow(FIGHT_TO_40)),
+        ];
+        let facts = |phase| phase_facts(&phases, phase).into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            facts(2),
+            [(BOSS_PHASE_KEY, 1), (INTRO_PHASE_KEY, 1), (STAGE_KEY, 0)]
+        );
+        assert_eq!(
+            facts(4),
+            [(BOSS_PHASE_KEY, 2), (INTRO_PHASE_KEY, 1), (STAGE_KEY, 1)]
+        );
+        assert_eq!(
+            phase_facts(&[], 0).into_iter().collect::<Vec<_>>(),
+            [(BOSS_PHASE_KEY, 0), (INTRO_PHASE_KEY, 0)],
+            "a boss with no phase data"
+        );
+    }
+
     /// The Lost Legacy boss takes no hits in his phases 0 and 2, shown without "Immune", and
     /// stands by in his intro phases 0 to 2 (module text, [`INTRO_RULES`]).
     #[test]
     fn the_lost_legacy_boss_takes_no_hits_and_stands_by_in_his_intro() {
-        let invulnerable = intro_rule(lowercase_crc32("Lost_Monarch")).expect("his rule");
+        let rule = intro_rule(lowercase_crc32("Lost_Monarch")).expect("his rule");
         let phases = gawain_phases();
         for phase in 0..=GAWAIN_PHASES {
-            let (shown, stands_by) = intro_orders(invulnerable, &phases, phase);
+            let (shown, stands_by) = intro_orders(rule, &phases, phase, &[]);
             let wanted = matches!(phase, 0 | 2).then_some(UNTOUCHABLE);
             assert_eq!(shown, wanted, "phase {phase}");
             assert_eq!(stands_by, phase <= 2, "phase {phase}");
         }
         assert!(intro_rule(lowercase_crc32(VALOTH_ID)).is_none());
+    }
+
+    /// Asena takes no hits in her intro phases 0 and 1 and while her channel stages and the
+    /// Morgaine stage run, never shown as "Immune"; she stands by in her intro phases only
+    /// (module text, [`INTRO_RULES`]).
+    #[test]
+    fn asena_takes_no_hits_in_her_intro_her_channels_and_the_morgaine_stage() {
+        const INTRO_WAVES: [u32; 2] = [0, 1];
+        const FIGHT_WAVES: [u32; 3] = [2, 3, 6];
+        const FIGHT_TO_25: f32 = 25.0;
+        let [wave_0, wave_1] = INTRO_WAVES;
+        let [wave_2, wave_3, wave_6] = FIGHT_WAVES;
+        let phases = vec![
+            entry(INTRO_PHASE_KEY, BossPhaseEnd::WaveEnded(wave_0)),
+            entry(INTRO_PHASE_KEY, BossPhaseEnd::WaveEnded(wave_1)),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::WaveEnded(wave_2)),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::WaveEnded(wave_3)),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::HealthBelow(FIGHT_TO_25)),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::WaveEnded(wave_6)),
+        ];
+        let rule = intro_rule(lowercase_crc32("Werewolf_Asena_MSQ_Pt2")).expect("her rule");
+        let running = |stage: &str| vec![stage.to_owned()];
+        for (phase, stage, untouchable, stands_by) in [
+            (0, "Intro 0 - Wait", true, true),
+            (1, "Intro 0.1 - Play", true, true),
+            (2, "Phase 1a - Channel", true, false),
+            (3, "Phase 1b - Fight", false, false),
+            (4, "Phase 2a - Channel", true, false),
+            (4, "Phase 2b - Fight", false, false),
+            (5, "Phase 3a - Morgaine", true, false),
+            (6, "Phase 3c - Fight", false, false),
+        ] {
+            let orders = intro_orders(rule, &phases, phase, &running(stage));
+            assert_eq!(
+                orders,
+                (untouchable.then_some(UNTOUCHABLE), stands_by),
+                "{stage}"
+            );
+            assert!(
+                orders.0.is_none_or(|shown| !shown.display_immune),
+                "{stage}: no Immune"
+            );
+        }
+    }
+
+    /// The stages of every intro rule are stages of its boss's level script (local data).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_intro_rule_stage_is_a_stage_of_its_boss_s_encounter() {
+        use nw_world::dungeon_scripts::DungeonScripts;
+        let scripts =
+            DungeonScripts::load(&nw_content::layout::repo_layout()).expect("dungeon scripts file");
+        for rule in &INTRO_RULES {
+            let encounter = scripts
+                .game_modes
+                .values()
+                .flat_map(|level| &level.encounters)
+                .find(|encounter| {
+                    encounter
+                        .targets
+                        .iter()
+                        .flat_map(|target| &target.slices)
+                        .any(|slice| {
+                            slice
+                                .mob
+                                .as_ref()
+                                .is_some_and(|mob| mob.vitals_id.eq_ignore_ascii_case(rule.vitals))
+                        })
+                })
+                .expect(rule.vitals);
+            for stage in rule.stages {
+                assert!(
+                    encounter.stages.iter().any(|known| known.name == *stage),
+                    "{} {stage}",
+                    rule.vitals
+                );
+            }
+        }
     }
 }

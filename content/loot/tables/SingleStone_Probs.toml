@@ -1,0 +1,5 @@
+schema = 1
+kind = "loot_table"
+action = "override"
+id = "SingleStone_Probs"
+item = { 2 = "80000" }

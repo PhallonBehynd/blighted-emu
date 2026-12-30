@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The economy of this sim's players (economy note `local-data/scratch-work/run15/economy`):
-//! the trading post, player trades, the store flag and the season and reward calls.
+//! The economy of this sim's players (economy note
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`): the trading post, player
+//! trades, the store flag and the season and reward calls.
 //!
 //! The trading post's orders are the world's (world database, [`nw_db::post_order`] and the
 //! other order calls): a call becomes an [`EconomyJob`] that the loop runs in its own task, and
@@ -32,6 +33,7 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, ItemState, PlayerShopPurchase};
 use nw_common::time::unix_ms;
+use nw_content::character_points::TRADING_TAX_BONUS;
 use nw_content::progression::Mastery;
 use nw_db::{
     CharacterOrders, CharacterSave, Completed, DbError, Delivery, DeliveryNotice, MARKET_CHARACTER,
@@ -857,6 +859,15 @@ fn transfer_check_orders(character: Uuid) -> CharacterOrders {
     }
 }
 
+impl Player {
+    /// Adds `coins` to its coins, at most to `cap`: what did not fit.
+    fn take_in(&mut self, coins: u64, cap: Option<u64>, reason: CoinReason) -> u64 {
+        let before = self.coins;
+        self.set_coins(with_coins(before, coins, cap), reason);
+        coins - (self.coins - before)
+    }
+}
+
 impl SimWorld {
     /// The economy work queued since the last call, for the loop.
     pub fn take_economy_jobs(&mut self) -> Vec<EconomyJob> {
@@ -1323,6 +1334,33 @@ impl SimWorld {
         }
     }
 
+    /// Pays `coins` to `character`: at once when it plays here and is not frozen for its handoff.
+    /// What it cannot take now waits as a delivery of the world database.
+    pub(super) fn pay_coins(&mut self, character: Uuid, coins: u64, reason: CoinReason) {
+        let wallet_cap = self.content.gameplay.wallet_cap;
+        let here = self.by_connection.values().copied().find(|entity| {
+            self.moves_goods_here(*entity)
+                && self
+                    .world
+                    .get::<Player>(*entity)
+                    .is_some_and(|player| player.character == character)
+        });
+        let left = here
+            .and_then(|entity| self.world.get_mut::<Player>(entity))
+            .map_or(coins, |mut player| {
+                player.take_in(coins, wallet_cap, reason)
+            });
+        if left > 0 {
+            let owed = Refund {
+                coins: left,
+                ..Refund::default()
+            };
+            self.economy.jobs.push(EconomyJob::Return {
+                deliveries: vec![owed.delivery(character)],
+            });
+        }
+    }
+
     /// Gives `delivery`'s coins (under the wallet cap) and items to player `entity`: the items
     /// into storage `storage` when it names one, else into the bag; what does not fit comes
     /// back. The items of a completion show [`SYNC_TRADING_POST_BOUGHT`]; those given back (a
@@ -1346,12 +1384,7 @@ impl SimWorld {
             ..delivery.clone()
         };
         if delivery.coins > 0 {
-            let before = player.coins;
-            player.set_coins(
-                with_coins(before, delivery.coins, wallet_cap),
-                CoinReason::TradingPost,
-            );
-            leftover.coins = delivery.coins - (player.coins - before).min(delivery.coins);
+            leftover.coins = player.take_in(delivery.coins, wallet_cap, CoinReason::TradingPost);
         }
         if let Some((item, quantity)) = delivery.item {
             let reason = if delivery.completed_count > 0 {
@@ -1695,13 +1728,17 @@ impl SimWorld {
     /// the tax a completer paid followed the completer, 2.35 % for one and 5 % for the other, 4
     /// of 4. A player without an opened trading post pays the order's rate (Inferred: the rate of
     /// the order's settlement).
-    fn completer_rate(&self, entity: Entity, order: &Order) -> f64 {
-        self.world
-            .get::<Player>(entity)
-            .and_then(|player| self.economy.posts.get(&player.number))
-            .map_or(order.tax_rate, |outpost| {
-                self.content.trading_post.tax_at(*outpost)
-            })
+    /// The points of its standing in that territory lower it
+    /// ([`TRADING_TAX_BONUS`]).
+    fn completer_rate(&mut self, entity: Entity, order: &Order) -> f64 {
+        let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
+            return order.tax_rate;
+        };
+        let Some(outpost) = self.economy.posts.get(&number).copied() else {
+            return order.tax_rate;
+        };
+        let rate = self.content.trading_post.tax_at(outpost);
+        rate * (1.0 - self.standing_bonus(number, TRADING_TAX_BONUS))
     }
 
     /// Gives the taken deliveries to their players with their notices (2964 then 1117 for a
@@ -1812,8 +1849,13 @@ impl SimWorld {
 
     fn store_call(&mut self, entity: Entity, call: &StoreCall) {
         match call {
+            // Retail answers only a change: a 4908 of 0 while the flag is 0 gets nothing (354
+            // calls of 0, 23 changes).
             StoreCall::SetIsInStore { in_store, .. } => {
-                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                if let Some(mut player) = self.world.get_mut::<Player>(entity)
+                    && player.in_store.unwrap_or_default() != *in_store
+                {
+                    player.in_store = Some(*in_store);
                     put_is_in_store(&mut player.extra_members, *in_store);
                 }
                 count_call("store_flag", true);
@@ -1825,15 +1867,10 @@ impl SimWorld {
                 header,
                 entitlement,
             } => self.claim_entitlement(entity, *header, *entitlement),
-            StoreCall::PurchaseReward { item, cost, .. } => {
-                // The reward track state of every player is empty: no reward is offered.
-                count_call("reward_track_purchase", false);
-                tracing::info!(item, cost, "reward track purchase refused: no track here");
-            }
-            StoreCall::ResetRewardTrack { .. } => {
-                count_call("reward_track_reset", false);
-                tracing::info!("reward track reset refused: no track here");
-            }
+            StoreCall::PurchaseReward {
+                slot, item, cost, ..
+            } => self.take_track_reward(entity, *slot, *item, *cost),
+            StoreCall::ResetRewardTrack { .. } => self.pvp_rank_up(entity),
             StoreCall::AppearanceChange(request) => self.barber_change(entity, request),
             StoreCall::TokenDebit { entitlement, .. } => self.token_debit(entity, entitlement),
         }
@@ -3849,6 +3886,70 @@ pub(super) mod tests {
             .iter()
             .find(|record| record.item_index == index && record.quantity > 0)
             .map(|record| record.sync_reason)
+    }
+
+    /// Two trading tax cards take 9.5 % off the tax in their territory; even the most cards leave
+    /// enough of it that buying from the merchant and selling back at 0.5 % more loses.
+    #[test]
+    fn trading_tax_cards_lower_the_tax_in_their_territory_only() {
+        const TAX: f64 = 0.05;
+        const TERRITORY: u16 = 12;
+        let (mut world, _, buyer) = traders(TAX);
+        let content = Arc::make_mut(&mut world.content);
+        content.progression = std::mem::take(&mut content.progression).with_progressions([
+            nw_content::progression::ProgressionSource {
+                id: TERRITORY.to_string(),
+                max_level: 0,
+                auto_rank_up: false,
+                ranks: vec![(0, 1_000)],
+            },
+        ]);
+        let order = market_order();
+        let mut with = |cards: u16, inside: bool| {
+            {
+                let mut player = world.world.get_mut::<Player>(buyer).expect("buyer");
+                player.masteries =
+                    std::mem::take(&mut player.masteries).with_territory_points(&[(
+                        nw_content::character_points::territory_pool_crc("12"),
+                        lowercase_crc32(TRADING_TAX_BONUS),
+                        cards,
+                    )]);
+            }
+            world.territory_changed(buyer, TERRITORY, inside);
+            world.completer_rate(buyer, &order)
+        };
+        assert!((with(2, true) - TAX * 0.905).abs() < 1e-9);
+        assert!((with(2, false) - TAX).abs() < 1e-9, "another place");
+        let least = with(101, true);
+        assert!(least >= TAX / 2.0);
+        assert!(1.005 * (1.0 - least) < 1.0 + least, "no money from nothing");
+    }
+
+    /// An order at [`OUTPOST`], at the settlement's tax.
+    fn market_order() -> Order {
+        Order {
+            id: Uuid::new_v4(),
+            kind: OrderKind::Sell,
+            status: OrderStatus::Available,
+            version: 1,
+            creator: Uuid::new_v4(),
+            outpost: OUTPOST,
+            item: trading_content(0.05)
+                .trading
+                .items()
+                .next()
+                .expect("an item")
+                .order_item(0, Vec::new(), 0, SavedItemRolls::default()),
+            price: 100,
+            posted: 1,
+            open: 1,
+            end: nw_db::OrderEnd::None,
+            tax_rate: 0.05,
+            created_ms: NOW,
+            expires_ms: NOW + MS_PER_DAY,
+            completed_ms: None,
+            updated_ms: NOW,
+        }
     }
 
     /// Retail sync reasons: 19 on the stack a sell order takes, 10 on what a buyer receives, 0

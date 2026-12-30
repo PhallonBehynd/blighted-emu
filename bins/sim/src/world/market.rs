@@ -4,10 +4,11 @@
 //!
 //! - `[materials]`: gathered materials the merchant sells, each with a price and a quantity that
 //!   is filled up at the daily reset (05:00 in the server's region).
+//! - `[gathered]`: the merchant also buys those materials, at `buy_share` of its price.
 //! - `[crafted]`: the merchant buys crafted items from the player who crafted them. One unit is
 //!   worth `tier_value[tier] * share * (1 + level_bonus * level / top level)`: `share` is 1 for
 //!   gear and `stack_share` for an item that stacks, `level` is the seller's level in the
-//!   tradeskill that makes the item.
+//!   tradeskill that makes the item. An item of `[crafted.item_value]` has that price for everyone.
 //!
 //! The orders are orders of the trading post ([`nw_db::fill_market`]), so a client shows them in
 //! its own window. The merchant trades in every settlement: each player sees its orders at the
@@ -45,6 +46,9 @@ const RARITIES: usize = 5;
 const MAX_PRICE: f64 = 500_000.0;
 /// The most units a line may have.
 const MAX_UNITS: u32 = 1_000_000;
+/// The most the merchant may pay for a material, as a share of its selling price: at 5 % tax for
+/// the buyer and for the seller, above 1.105 buying and selling back would print money.
+const MAX_BUY_SHARE: f64 = 1.1;
 /// How long a failed fill waits for its next try, ms.
 const RETRY_MS: u64 = 30_000;
 
@@ -74,7 +78,7 @@ pub struct Crafted {
     pub gear_per_day: u32,
     /// How many of each item that stacks it buys a day.
     pub stack_per_day: u32,
-    /// Items with their own value at level 0, coins; 0: not bought.
+    /// Items with their own price, coins, the same at every level and rarity; 0: not bought.
     pub item_value: BTreeMap<String, f64>,
 }
 
@@ -119,12 +123,23 @@ pub struct Loot {
     pub share: f64,
 }
 
+/// `[gathered]`: what the merchant pays for the materials it sells.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Gathered {
+    /// The price it pays, as a share of its own selling price (1.005: half a percent more), for
+    /// as many units a day as it sells. 0: it does not buy them.
+    pub buy_share: f64,
+}
+
 /// `config/market.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MarketConfig {
     /// The materials on sale, by item id.
     pub materials: BTreeMap<String, Material>,
+    /// What it pays for those materials.
+    pub gathered: Gathered,
     /// The crafted items bought.
     pub crafted: Crafted,
     /// The loot bought.
@@ -164,6 +179,11 @@ fn rarity_price(price: u64, values: &[f64; RARITIES], rarity: u32) -> u64 {
 }
 
 impl MarketConfig {
+    /// Whether `item` has a price of its own: its crafter's level and its rarity do not change it.
+    fn has_own_price(&self, item: &str) -> bool {
+        self.crafted.item_value.contains_key(item) || self.materials.contains_key(item)
+    }
+
     fn check(&self) -> Result<(), String> {
         let price = |value: f64| value.is_finite() && (0.0..=MAX_PRICE).contains(&value);
         for (item, line) in &self.materials {
@@ -177,6 +197,11 @@ impl MarketConfig {
                     "[materials] {item}: the quantity must be at most {MAX_UNITS}"
                 ));
             }
+        }
+        if !(0.0..=MAX_BUY_SHARE).contains(&self.gathered.buy_share) {
+            return Err(format!(
+                "[gathered] buy_share must be from 0 to {MAX_BUY_SHARE}"
+            ));
         }
         let crafted = &self.crafted;
         if !crafted
@@ -223,12 +248,20 @@ impl MarketConfig {
         for (id, material) in &self.materials {
             let known = content.trading.by_id(id);
             match known.filter(|item| content.kits.item(&item.item_id).is_some()) {
-                Some(item) if material.quantity > 0 => lines.push(MarketLine {
-                    kind: OrderKind::Sell,
-                    item: item.order_item(0, Vec::new(), 0, plain()),
-                    price: hundredths(material.price),
-                    quantity: material.quantity,
-                }),
+                Some(item) if material.quantity > 0 => {
+                    let line = |kind, price| MarketLine {
+                        kind,
+                        item: item.order_item(0, Vec::new(), 0, plain()),
+                        price,
+                        quantity: material.quantity,
+                    };
+                    lines.push(line(OrderKind::Sell, hundredths(material.price)));
+                    // Rounded down: a dearer hundredth would be 10 % on a price of 0.10.
+                    let pays = hundredths(material.price * self.gathered.buy_share);
+                    if pays > 0 {
+                        lines.push(line(OrderKind::Buy, pays));
+                    }
+                }
                 Some(_) => {}
                 None => unknown.push(id.clone()),
             }
@@ -489,7 +522,11 @@ impl SimWorld {
     /// Gear is worth more by the rarity of the piece the sale takes: the one of `gear_score`
     /// (0: none named), as [`super::gear::Gear::stack_to_sell`] chooses it. The window shows the
     /// price of the piece that would go next.
+    /// An item with a price of its own (`[crafted.item_value]`) costs that for everyone.
     pub(super) fn market_price(&self, entity: Entity, order: &Order, gear_score: u32) -> u64 {
+        if self.market.config.has_own_price(&order.item.item_id) {
+            return order.price;
+        }
         let price = self.skill_price(entity, order);
         let item = &order.item.item_id;
         let Some(row) = self.content.item_rolls.item(item).filter(|row| row.rolls()) else {
@@ -641,6 +678,145 @@ mod tests {
         );
         config.rarity.value[4] = -1.0;
         assert!(config.check().is_err());
+    }
+
+    #[test]
+    fn the_merchant_buys_its_materials_for_half_a_percent_more_and_nobody_profits_from_it() {
+        const TAX: f64 = 0.05;
+        let content = crate::world::economy::tests::trading_content(TAX);
+        let item = content
+            .trading
+            .items()
+            .next()
+            .expect("an item")
+            .item_id
+            .clone();
+        let with = |price, buy_share| MarketConfig {
+            materials: BTreeMap::from([(
+                item.clone(),
+                Material {
+                    price,
+                    quantity: 40,
+                },
+            )]),
+            gathered: Gathered { buy_share },
+            ..MarketConfig::default()
+        };
+        let lines = |config: &MarketConfig| -> Vec<(OrderKind, u64, u32)> {
+            let lines = config.lines(&content).0;
+            lines
+                .iter()
+                .map(|line| (line.kind, line.price, line.quantity))
+                .collect()
+        };
+        assert_eq!(
+            lines(&with(36.0, 1.005)),
+            [(OrderKind::Sell, 3_600, 40), (OrderKind::Buy, 3_618, 40)]
+        );
+        assert_eq!(
+            lines(&with(36.0, 0.0)),
+            [(OrderKind::Sell, 3_600, 40)],
+            "without the setting it only sells"
+        );
+        assert!(with(36.0, 1.005).has_own_price(&item));
+        assert!(with(36.0, 1.2).check().is_err());
+        for hundredth in 1..60_000_u32 {
+            let config = with(f64::from(hundredth) / HUNDREDTHS, 1.005);
+            let sells = hundredths(config.materials[&item].price);
+            let pays = hundredths(config.materials[&item].price * config.gathered.buy_share);
+            for units in [1, 7, 40] {
+                let spent = sells * units + nw_db::tax_of(sells * units, TAX);
+                let got = pays * units - nw_db::tax_of(pays * units, TAX);
+                assert!(
+                    got <= spent,
+                    "{units} at {sells}: {spent} spent, {got} back"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_item_with_its_own_price_costs_that_for_everyone() {
+        let mut config = MarketConfig::default();
+        config
+            .crafted
+            .item_value
+            .insert("IngotT5".to_owned(), 63.35);
+        assert!(config.has_own_price("IngotT5"));
+        assert!(!config.has_own_price("IngotT4"));
+    }
+
+    /// The settings file of the repository against the game's recipes: every name is an item of
+    /// the trading post, nothing is both sold and bought, and no recipe turns what the merchant
+    /// sells into more than its price, both taxes and the 10 % profit.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_price_list_knows_its_items_and_pays_ten_percent() {
+        /// 10 % profit after the buyer's and the seller's trading tax.
+        const FACTOR: f64 = 1.10 * 1.05 / 0.95;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let recipes = nw_content::crafting::Recipes::from_tables(&bundle.tables);
+        let trading = crate::trading_post::TradingCatalog::from_tables(&bundle.tables);
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/market.toml");
+        let config: MarketConfig = load_config(&file, MARKET_ENV_PREFIX).expect("market.toml");
+        config.check().expect("good settings");
+        let own = &config.crafted.item_value;
+        let unknown: Vec<&String> = config
+            .materials
+            .keys()
+            .chain(own.keys())
+            .filter(|id| trading.by_id(id).is_none())
+            .collect();
+        assert!(unknown.is_empty(), "not on the trading post: {unknown:?}");
+        assert!(own.keys().all(|id| !config.materials.contains_key(id)));
+        let mut worth: HashMap<String, f64> = own
+            .iter()
+            .map(|(id, value)| (id.to_lowercase(), value / FACTOR))
+            .collect();
+        worth.extend(
+            config
+                .materials
+                .iter()
+                .map(|(id, line)| (id.to_lowercase(), line.price)),
+        );
+        let prices: HashMap<String, f64> = own
+            .iter()
+            .map(|(id, value)| (id.to_lowercase(), *value))
+            .collect();
+        let (mut checked, mut dear) = (0, Vec::new());
+        for recipe in recipes.iter() {
+            let details = recipes.details(lowercase_crc32(&recipe.id));
+            let Some(price) = prices.get(&recipe.item.to_lowercase()) else {
+                continue;
+            };
+            if details.tradeskill.is_none() {
+                continue;
+            }
+            let costs: Option<Vec<f64>> = recipe
+                .ingredients
+                .iter()
+                .map(|ingredient| {
+                    recipes
+                        .items_for(ingredient)
+                        .iter()
+                        .filter_map(|item| worth.get(&item.to_lowercase()))
+                        .copied()
+                        .reduce(f64::min)
+                        .map(|cost| cost * f64::from(ingredient.quantity))
+                })
+                .collect();
+            let Some(costs) = costs else { continue };
+            checked += 1;
+            let most = costs.iter().sum::<f64>() * FACTOR / f64::from(recipe.quantity.max(1));
+            // Every price is rounded down to a hundredth.
+            if *price > most * 1.02 + 0.02 {
+                dear.push(format!("{}: {price} for {most:.2}", recipe.id));
+            }
+        }
+        println!("recipes checked: {checked}");
+        assert!(checked > own.len() / 2, "only {checked} recipes checked");
+        assert!(dear.is_empty(), "pays too much: {dear:?}");
     }
 
     #[test]

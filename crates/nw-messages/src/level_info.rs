@@ -139,6 +139,11 @@ pub struct PhasingEntry {
 }
 
 impl PhasingEntry {
+    /// Whether the entry is for the whole private instance the player is in.
+    pub const fn is_instance(&self) -> bool {
+        self.key_type == INSTANCE_KEY_TYPE
+    }
+
     /// The start beach's area entry in `phase_id`.
     pub const fn start_beach(phase_id: u64) -> Self {
         Self::area(START_BEACH_AREA, phase_id)
@@ -152,6 +157,25 @@ impl PhasingEntry {
             phase_id,
             extra: 0,
         }
+    }
+
+    /// Whether the entry is for the phasing area `area` (its `TerritoryID`).
+    pub const fn is_of_area(&self, area: u32) -> bool {
+        self.key_type == AREA_KEY_TYPE && self.key_id == area
+    }
+
+    /// Whether the entry is for the grid cell of `level` that holds the ground point (`x`, `y`).
+    pub fn is_of_cell_at(&self, level: &LevelSpec, x: f32, y: f32) -> bool {
+        let [origin_x, origin_y] = level.phasing_origin;
+        let cell = |at: f32, origin: f32| ((at - origin) / PHASING_CELL_M).floor();
+        // A cell number is at most a few dozen, exact in `f32`.
+        let holds = |number: u32, cell: f32| number as f32 == cell;
+        self.key_type == GRID_KEY_TYPE
+            && holds(self.key_id >> GRID_KEY_Y_SHIFT, cell(y, origin_y))
+            && holds(
+                self.key_id & ((1 << GRID_KEY_Y_SHIFT) - 1),
+                cell(x, origin_x),
+            )
     }
 
     /// The open-world entries of a player at (`x`, `y`) in `phase_id`: the level's phasing
@@ -282,12 +306,6 @@ impl LevelInfoChangedMsg {
         }
     }
 
-    /// The tutorial message: the private instance `phase_id` (also in `reserved`, as in the
-    /// captures).
-    pub fn tutorial(client_context: u8, instance: u64, phase_id: u64) -> Self {
-        Self::private_instance(TUTORIAL_LEVEL, client_context, instance, phase_id)
-    }
-
     /// The message of a private instance of `level` (the tutorial, an expedition, raid or trial):
     /// the instance `phase_id` in `reserved` and in its one phasing entry (Observed in the
     /// tutorial and every captured instance).
@@ -399,6 +417,13 @@ impl BodyCodec for LevelInfoChangedMsg {
 }
 
 /// Reads a prefix-coded string.
+/// The level name (`map <name>`) a `LevelInfoChangedMsg` body names first, without the rest
+/// of the body; `None` when it does not read.
+pub fn level_name_of(body: &[u8]) -> Option<&str> {
+    let mut reader = Reader::new(body);
+    std::str::from_utf8(read_string(&mut reader).ok()?).ok()
+}
+
 fn read_string<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MessageError> {
     let len = reader.prefixed()?;
     reader.bytes(usize::try_from(len).unwrap_or(usize::MAX))
@@ -417,6 +442,19 @@ mod tests {
         let body = message.encode().expect("encode");
         assert_eq!(body.len(), OPEN_WORLD_BODY_LEN);
         assert_eq!(LevelInfoChangedMsg::decode(&body), Ok(message));
+    }
+
+    #[test]
+    fn an_entry_is_of_its_area_or_of_the_cell_of_a_place() {
+        let entries = PhasingEntry::open_world(&OPEN_WORLD_LEVEL, 7305.0, 3093.0, 1, &[30_155]);
+        let of_cell: Vec<u32> = entries
+            .iter()
+            .filter(|entry| entry.is_of_cell_at(&OPEN_WORLD_LEVEL, 7305.0, 3093.0))
+            .map(|entry| entry.key_id)
+            .collect();
+        assert_eq!(of_cell, [(12 << GRID_KEY_Y_SHIFT) | 20]);
+        let of_area = entries.iter().filter(|entry| entry.is_of_area(30_155));
+        assert_eq!(of_area.count(), 1);
     }
 
     #[test]
@@ -490,6 +528,8 @@ mod tests {
         let message = LevelInfoChangedMsg::decode(&body).expect("decode");
         assert_eq!(message.level.folder, "nw_arena01");
         assert_eq!(message.level.map_name, b"NW_Arena01");
+        assert_eq!(level_name_of(&body), Some("NW_Arena01"));
+        assert_eq!(level_name_of(&body[..3]), None);
         assert_eq!(message.level.phasing_origin, [864.0, 832.0]);
         assert_eq!(message.level.phasing_bounds, [992.0, 960.0]);
         assert!(message.level.private);
@@ -508,7 +548,8 @@ mod tests {
     #[test]
     fn the_tutorial_body_is_the_captured_shape_and_round_trips() {
         const PHASE: u64 = 0x8b2c_bbb8_6aa9_9537;
-        let message = LevelInfoChangedMsg::tutorial(LOGIN_CLIENT_CONTEXT, 7, PHASE);
+        let message =
+            LevelInfoChangedMsg::private_instance(TUTORIAL_LEVEL, LOGIN_CLIENT_CONTEXT, 7, PHASE);
         let body = message.encode().expect("encode");
         assert_eq!(body.len(), TUTORIAL_BODY_LEN);
         assert_eq!(&body[1..8], b"FTUE_V2");

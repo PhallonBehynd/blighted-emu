@@ -590,6 +590,10 @@ impl SlopeMotion {
     }
 }
 
+/// The Slayer layer of the full body: the `UseLayer` of an `AnimationDrivenMotion` entry that
+/// names none (constructor 0).
+pub const FULL_BODY_LAYER: i32 = 0;
+
 /// One `AnimationDrivenMotion` entry (reader `FUN_142a896a0`, constructor inline in
 /// `FUN_142a81eb0`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -631,7 +635,7 @@ impl AnimationMotion {
             inherit_max_mps: entry.number("InheritVelocityMaxSpeed", NO_INHERIT_CAP)?,
             reduce_initial_inherited_xy_mps: entry
                 .number("ReduceInitialInheritedXYVelocity", 0.0)?,
-            layer: entry.whole("UseLayer", 0)?,
+            layer: entry.whole("UseLayer", FULL_BODY_LAYER)?,
             decel_mps2: entry.vector("Decel", [DRIVEN_DECEL_DEFAULT_MPS2; VECTOR_PARTS])?,
         })
     }
@@ -703,6 +707,18 @@ impl Traversal {
             "mantle" => Some(Self::Mantle),
             "invalid" => Some(Self::Invalid),
             _ => None,
+        }
+    }
+
+    /// The type of the number `kind` (`FUN_14416fc40`); a number that names no climb is
+    /// `invalid`.
+    #[must_use]
+    pub const fn from_kind(kind: u8) -> Self {
+        match kind {
+            0 => Self::StepUp,
+            1 => Self::Vault,
+            2 => Self::Mantle,
+            _ => Self::Invalid,
         }
     }
 }
@@ -1075,13 +1091,6 @@ impl KeyMotion {
         self.speed_mps
             .is_some_and(|speed| speed.iter().all(|part| *part == 0.0))
     }
-
-    /// How fast the entry brakes the body, m/s²: the largest part of its `Decel`. Every landing
-    /// entry has three equal parts; which part the client takes is Unknown.
-    #[must_use]
-    pub fn brake_mps2(&self) -> f32 {
-        self.decel_mps2.iter().copied().fold(0.0, f32::max)
-    }
 }
 
 /// The [`BodyMotion`] of one `<Default>` or `<Conditional>` `entry` of an activity `kind` (one
@@ -1112,7 +1121,7 @@ mod tests {
     }
 
     /// The key motion activities are body motion: an action with one moves the body by its keys,
-    /// so its clip's root is not the body's only motion (`DrivenStep::root_only` of the sim).
+    /// so its clip's root is not the body's only motion.
     #[test]
     fn the_key_motion_activities_read_as_key_body_motion() {
         const NAV_SPEED_MPS: Vec3 = [4.0; 3];
@@ -1134,7 +1143,7 @@ mod tests {
                 panic!("{kind}: key motion");
             };
             assert!(land.holds(), "{kind}: no speed holds the body");
-            assert!((land.brake_mps2() - LAND_DECEL_MPS2[0]).abs() < f32::EPSILON);
+            assert_eq!(land.decel_mps2, LAND_DECEL_MPS2, "{kind}");
             let Some(BodyMotion::Keys(mount)) = body_motion(kind, &mount) else {
                 panic!("{kind}: key motion");
             };

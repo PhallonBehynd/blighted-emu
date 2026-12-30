@@ -7,9 +7,10 @@
 use nw_content::item_repair::death_loss;
 use nw_content::item_rolls::ItemRolls;
 use nw_content::perk_effects::PerkEffects;
+use nw_messages::item_calls::LOCATION_PAPERDOLL_SLOT;
 use nw_messages::wire::RAW_ID_LEN;
 
-use super::{Gear, Stack};
+use super::{Gear, ItemRefusal, Stack};
 
 /// The items a repair call names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +64,11 @@ impl Stack {
         perks.is_lasting(self.perks.iter().map(|perk| perk.as_str()))
     }
 
+    /// Whether it has durability and none is left.
+    const fn is_broken(&self) -> bool {
+        self.max_durability_known() && self.item.durability == 0
+    }
+
     /// Takes `amount` of its durability, down to 0 (a broken item stays usable: the client
     /// switch `javelin.disable-broken-equipment` is 0); whether it changed.
     fn wear(&mut self, amount: u32) -> bool {
@@ -74,6 +80,13 @@ impl Stack {
 }
 
 impl Gear {
+    /// Whether the item that `slot_id` shows ([`Self::shown_items`]) is broken: it has durability
+    /// and none is left.
+    pub(in crate::world) fn shown_broken(&self, slot_id: u32) -> bool {
+        self.shown_stacks()
+            .any(|(shown, stack)| shown == slot_id && stack.is_some_and(Stack::is_broken))
+    }
+
     /// Marks a change of an item's own values: the client and the next save get it.
     fn item_changed(&mut self) {
         self.changed = true;
@@ -135,6 +148,36 @@ impl Gear {
         changed
     }
 
+    /// The stack a repair or an upgrade of one item names. Location 2 is a paperdoll slot, as in
+    /// the 6983 target of a worn item ([`LOCATION_PAPERDOLL_SLOT`]). Observed live 2026-12-28:
+    /// after a login the worn armor and jewelry of slots 0 to 7 could be upgraded and the weapon
+    /// of slot 24 could not, while the slot was read as an owned-items key (after a login the
+    /// keys follow the slots). A key still names its item when the instance id proves it.
+    fn repair_target_mut(
+        &mut self,
+        location: u32,
+        slot: u32,
+        instance: [u8; RAW_ID_LEN],
+    ) -> Result<&mut Stack, ItemRefusal> {
+        const NO_INSTANCE: [u8; RAW_ID_LEN] = [0; RAW_ID_LEN];
+        if location != LOCATION_PAPERDOLL_SLOT {
+            return self.referenced_mut(location, slot, instance);
+        }
+        let worn = self.worn.iter().position(|(slot_id, stack)| {
+            *slot_id == slot
+                && stack
+                    .as_ref()
+                    .is_some_and(|stack| instance == NO_INSTANCE || stack.item.instance == instance)
+        });
+        if let Some(index) = worn {
+            return self.worn[index].1.as_mut().ok_or(ItemRefusal::NoSuchItem);
+        }
+        if instance == NO_INSTANCE {
+            return Err(ItemRefusal::NoSuchItem);
+        }
+        self.referenced_mut(location, slot, instance)
+    }
+
     /// The stacks `pick` names whose item `in_class` takes (only [`RepairPick::ItemClass`] asks
     /// it); a reference to no item names none.
     fn picked_mut(
@@ -148,7 +191,7 @@ impl Gear {
                 slot,
                 instance,
             } => self
-                .referenced_mut(location, slot, instance)
+                .repair_target_mut(location, slot, instance)
                 .map_or_else(|_| Vec::new(), |stack| vec![stack]),
             RepairPick::Worn => self
                 .worn
@@ -202,8 +245,8 @@ impl Gear {
         repaired
     }
 
-    /// The item id of the item an upgrade from gear score `from` names (3008): a bag slot or an
-    /// owned-items key, whose gear score must be `from`.
+    /// The item id of the item an upgrade from gear score `from` names (3008): a bag slot or a
+    /// paperdoll slot, whose gear score must be `from`.
     pub(in crate::world) fn upgrade_target(
         &mut self,
         location: u32,
@@ -212,7 +255,7 @@ impl Gear {
         from: u32,
     ) -> Result<String, UpgradeRefusal> {
         let stack = self
-            .referenced_mut(location, slot, instance)
+            .repair_target_mut(location, slot, instance)
             .map_err(|_| UpgradeRefusal::NoSuchItem)?;
         if stack.item.gear_score != from {
             return Err(UpgradeRefusal::WrongGearScore);
@@ -230,7 +273,7 @@ impl Gear {
         to: u32,
     ) -> Result<(), UpgradeRefusal> {
         let stack = self
-            .referenced_mut(location, slot, instance)
+            .repair_target_mut(location, slot, instance)
             .map_err(|_| UpgradeRefusal::NoSuchItem)?;
         stack.item.gear_score = to;
         self.item_changed();

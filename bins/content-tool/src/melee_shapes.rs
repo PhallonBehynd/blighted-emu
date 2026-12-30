@@ -32,7 +32,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::f32::consts::{PI, TAU};
 
-use nw_content::player_attacks::{MeleeShape, ShapeKind};
+use nw_content::player_attacks::{MeleeShape, ShapeKind, ShapePath};
 use nw_formats::blend_space::BlendSpace;
 use nw_formats::caf::Caf;
 use nw_formats::character::CharacterDefinition;
@@ -41,7 +41,7 @@ use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_formats::rigid::{Quat, Rigid, quat_from_euler_deg, rotate};
 use nw_formats::skeleton::Skeleton;
 /// Seconds as whole milliseconds: the runner's one rule for the times of the lists.
-pub use nw_sim_core::cage_runner::list_ms as ms;
+pub use nw_sim_core::tick::nearest_ms as ms;
 
 /// The player's skeleton.
 pub const PLAYER_SKELETON: &str = "objects/characters/player/male/player_male.chr";
@@ -90,7 +90,7 @@ const BOX_DIMENSIONS: [&str; 3] = [
 ];
 const OFFSETS: [&str; 3] = ["OffsetX", "OffsetY", "OffsetZ"];
 const ROTATIONS: [&str; 3] = ["xRotationOffset", "yRotationOffset", "zRotationOffset"];
-const JOINT_NAME: &str = "JointName";
+pub(crate) const JOINT_NAME: &str = "JointName";
 const END_AS_CENTER: &str = "UseEndAsCenter";
 /// The clip's hit key: a target takes one hit per key of an attack (`MeleeShape::damage_key`).
 const DAMAGE_KEY: &str = "DamageKey";
@@ -98,7 +98,7 @@ const TRUE_TEXT: &str = "true";
 /// Half, for half extents and half lengths.
 const HALF: f32 = 0.5;
 /// The character's forward in its own space (x right, y forward, z up).
-const FORWARD: [f32; 3] = [0.0, 1.0, 0.0];
+pub(crate) const FORWARD: [f32; 3] = [0.0, 1.0, 0.0];
 /// Milliseconds per second.
 pub const MS_PER_SECOND: f64 = 1_000.0;
 
@@ -240,17 +240,18 @@ impl Bodies {
         })
     }
 
-    /// The fragment's length: its longest animation layer, the last clip of each played to its
-    /// animation's end (a loop to its next clip only; an empty clip, which ends its layer, at
+    /// The fragment's length: its first animation layer, the last clip played to its
+    /// animation's end (a loop to its next clip only; an empty clip, which ends the layer, at
     /// its start); `None` when an animation's length is not known
     /// ([`Bodies::animation_length_s`]) or a chained clip has no start
-    /// ([`Fragment::awaits_clip_lengths`]).
+    /// ([`Fragment::awaits_clip_lengths`]). A later layer does not count: the client reads layer 0
+    /// alone (`FUN_146d86ce0`), and so does [`crate::ai_data::fragment_length`] for the creatures.
     pub fn fragment_length_s(&self, fragment: &Fragment) -> Option<f64> {
         if fragment.awaits_clip_lengths {
             return None;
         }
         let mut length: f64 = 0.0;
-        for clip in fragment.anim_layers.iter().flatten() {
+        for clip in fragment.anim_layers.first().into_iter().flatten() {
             let end = match clip.end_s {
                 Some(end) => end,
                 None if clip.looped || clip.name.is_empty() => clip.start_s,
@@ -344,6 +345,36 @@ fn numbers(clip: &ProcClip, keys: [&str; 3]) -> Result<[f32; 3], String> {
     ])
 }
 
+/// A clip of a sphere of `radius_m` that hangs on `joint` of the character from the start of its
+/// entry to the end, moved by `offset_m` and turned by `turn_deg` in the joint's space.
+pub(crate) fn joint_clip(
+    joint: &str,
+    offset_m: [f32; 3],
+    turn_deg: [f32; 3],
+    radius_m: f32,
+) -> ProcClip {
+    let numbers = |keys: [&'static str; 3], values: [f32; 3]| {
+        keys.into_iter()
+            .zip(values)
+            .map(|(key, value)| (key.to_owned(), value.to_string()))
+    };
+    ProcClip {
+        kind: String::new(),
+        start_s: 0.0,
+        end_s: None,
+        params: [
+            (JOINT_NAME.to_owned(), joint.to_owned()),
+            (SHAPE_TYPE.to_owned(), SHAPE_SPHERE.to_owned()),
+            (RADIUS.to_owned(), radius_m.to_string()),
+        ]
+        .into_iter()
+        .chain(numbers(OFFSETS, offset_m))
+        .chain(numbers(ROTATIONS, turn_deg))
+        .collect(),
+        layer: 0,
+    }
+}
+
 /// The shape of damage clip `clip`; `None` for `MeleeAttackShapeCastTypeNone`.
 ///
 /// # Errors
@@ -385,7 +416,7 @@ fn half_length(shape: ShapeKind) -> f32 {
 /// The frame of `clip` (an animation clip of a fragment) `fragment_s` after the fragment starts.
 fn frame_of(clip: &AnimClip, caf: &Caf, fragment_s: f64) -> f32 {
     let duration = f64::from(caf.duration_s());
-    let mut at = clip.anim_start_s + (fragment_s - clip.start_s).max(0.0) * clip.speed;
+    let mut at = clip.anim_start_s() + (fragment_s - clip.start_s).max(0.0) * clip.speed;
     if clip.looped && duration > 0.0 {
         at = at.rem_euclid(duration);
     }
@@ -474,7 +505,7 @@ pub fn root_path_on(
         step_s,
         steps
             .into_iter()
-            .map(|step| (step.time_s, step.offset))
+            .map(|step| (step.time_s, [step.offset[0], step.offset[1]]))
             .collect(),
     ))
 }
@@ -488,25 +519,38 @@ pub fn root_path_on(
 ///
 /// Returns why when the clip file is missing or has no frame time.
 pub fn root_yaws(bodies: &Bodies, body_clip: &AnimClip, length_s: f64) -> Result<Vec<f32>, String> {
-    let (_, steps) = root_steps_on(
+    let (_, steps) = root_steps(bodies, body_clip, length_s)?;
+    Ok(steps.into_iter().map(|step| step.yaw_rad).collect())
+}
+
+/// The seconds between two steps of the root of `body_clip` over a fragment of `length_s`, and
+/// the steps ([`root_path`], [`root_yaws`]), with how the clip lifts the body.
+///
+/// # Errors
+///
+/// Returns why when the clip file is missing or has no frame time.
+pub fn root_steps(
+    bodies: &Bodies,
+    body_clip: &AnimClip,
+    length_s: f64,
+) -> Result<(f64, Vec<RootStep>), String> {
+    root_steps_on(
         &bodies.player,
         bodies.root_clip(&body_clip.name)?,
         body_clip,
         length_s,
-    )?;
-    Ok(steps.into_iter().map(|step| step.yaw_rad).collect())
+    )
 }
 
-/// One step of a clip's root ([`root_steps_on`]).
-struct RootStep {
+/// One step of a clip's root ([`root_steps`]).
+pub struct RootStep {
     /// The fragment time, s.
     time_s: f64,
-    /// The ground-plane offset from the root's place at the fragment's start, m (x right, y
-    /// forward).
-    offset: [f32; 2],
+    /// The offset from the root's place at the fragment's start, m (x right, y forward, z up).
+    pub offset: [f32; 3],
     /// The yaw turned from the root's facing at the fragment's start, rad, counter-clockwise
     /// seen from above; steps go on without a jump at a half turn.
-    yaw_rad: f32,
+    pub yaw_rad: f32,
 }
 
 /// The steps of the root of `body_clip`, whose clip file is `body`, on `skeleton`, over a
@@ -534,10 +578,7 @@ fn root_steps_on(
             .first()
             .copied()
             .unwrap_or_default();
-        (
-            [root.translation[0], root.translation[1]],
-            yaw_of(root.rotation),
-        )
+        (root.translation, yaw_of(root.rotation))
     };
     let duration_s = f64::from(body.duration_s());
     // The root's move and yaw over one whole turn of a looping clip.
@@ -547,20 +588,20 @@ fn root_steps_on(
             root_of_frame(body.frame_at(body.duration_s())),
         );
         (
-            [last.0[0] - first.0[0], last.0[1] - first.0[1]],
+            std::array::from_fn(|axis| last.0[axis] - first.0[axis]),
             half_turn_wrapped(last.1 - first.1),
         )
     });
     let root_at = |time_s: f64| {
         let (at, yaw) = root_of_frame(frame_of(body_clip, body, time_s));
-        lap.map_or((at, yaw), |(moved, turned)| {
+        lap.map_or((at, yaw), |(moved, turned): ([f32; 3], f32)| {
             let clip_s =
-                body_clip.anim_start_s + (time_s - body_clip.start_s).max(0.0) * body_clip.speed;
+                body_clip.anim_start_s() + (time_s - body_clip.start_s).max(0.0) * body_clip.speed;
             // A few turns of a clip of a second or two.
             #[allow(clippy::cast_possible_truncation)]
             let laps = (clip_s / duration_s).floor() as f32;
             (
-                [at[0] + moved[0] * laps, at[1] + moved[1] * laps],
+                std::array::from_fn(|axis| at[axis] + moved[axis] * laps),
                 yaw + turned * laps,
             )
         })
@@ -575,7 +616,7 @@ fn root_steps_on(
         });
         steps.push(RootStep {
             time_s,
-            offset: [at[0] - start[0], at[1] - start[1]],
+            offset: std::array::from_fn(|axis| at[axis] - start[axis]),
             yaw_rad,
         });
         if time_s >= length_s {
@@ -598,9 +639,32 @@ fn half_turn_wrapped(angle_rad: f32) -> f32 {
     (angle_rad + PI).rem_euclid(TAU) - PI
 }
 
-/// The shape path of damage clip `clip` playing in `context` of an attack whose body plays
-/// `body_clip` and whose weapon plays `weapon_clip`, on `weapon`; `None` for a clip without a
-/// shape.
+/// The character an attack's shapes are cast on.
+#[derive(Debug, Clone, Copy)]
+pub struct Caster<'a> {
+    /// Its skeleton.
+    pub skeleton: &'a Skeleton,
+    /// Its character definition, with the attachments its weapons sit on.
+    pub definition: &'a CharacterDefinition,
+}
+
+/// An animation clip of a fragment with its clip file.
+pub type PlayedClip<'a> = (&'a AnimClip, &'a Caf);
+
+/// The clip of `clips` (in time order) that plays `fragment_s` after the fragment starts: the
+/// last that started by then, else the first.
+fn playing<'a>(clips: &[PlayedClip<'a>], fragment_s: f64) -> Option<PlayedClip<'a>> {
+    clips
+        .iter()
+        .rev()
+        .find(|(clip, _)| clip.start_s <= fragment_s)
+        .or(clips.first())
+        .copied()
+}
+
+/// The shape path of damage clip `clip` playing in `context` of a player's attack whose body
+/// plays `body_clip` and whose weapon plays `weapon_clip`, on `weapon`; `None` for a clip
+/// without a shape ([`shape_path`]).
 ///
 /// # Errors
 ///
@@ -613,13 +677,50 @@ pub fn melee_shape(
     clip: &ProcClip,
     context: ClipContext,
 ) -> Result<Option<MeleeShape>, String> {
-    let Some(shape) = shape_of(clip)? else {
+    if shape_of(clip)?.is_none() {
         return Ok(None);
-    };
+    }
     let end_s = clip
         .end_s
         .ok_or_else(|| "damage clip lasts to the fragment's end".to_owned())?;
-    let body = bodies.clip(&body_clip.name)?;
+    let caster = Caster {
+        skeleton: &bodies.player,
+        definition: &bodies.player_definition,
+    };
+    let body = [(body_clip, bodies.clip(&body_clip.name)?)];
+    let weapon_clip = match (context, weapon_clip) {
+        (ClipContext::Weapon, Some(clip)) => Some((clip, bodies.clip(&clip.name)?)),
+        _ => None,
+    };
+    let path = shape_path(caster, weapon, &body, weapon_clip, (clip, end_s), context)?;
+    Ok(path.map(|path| MeleeShape {
+        window_ms: [ms(clip.start_s), ms(end_s)],
+        shape: path.shape,
+        step_ms: path.step_ms,
+        poses: path.poses,
+        damage_row: None,
+        damage_key: clip.param(DAMAGE_KEY).unwrap_or_default().to_owned(),
+    }))
+}
+
+/// The path, from its start to `end_s`, of the shape of damage clip `clip` playing in `context`
+/// of an attack of `caster` whose body plays `body` (in time order; in the bind pose without a
+/// clip) and whose weapon plays `weapon_clip`, on `weapon`; `None` for a clip without a shape.
+///
+/// # Errors
+///
+/// Returns why when the weapon, a joint or a parameter is missing.
+pub fn shape_path(
+    caster: Caster<'_>,
+    weapon: Option<&WeaponBody<'_>>,
+    body: &[PlayedClip<'_>],
+    weapon_clip: Option<PlayedClip<'_>>,
+    (clip, end_s): (&ProcClip, f64),
+    context: ClipContext,
+) -> Result<Option<ShapePath>, String> {
+    let Some(shape) = shape_of(clip)? else {
+        return Ok(None);
+    };
     let joint_name = clip.param(JOINT_NAME).unwrap_or_default();
     let local = Rigid::translation(numbers(clip, OFFSETS)?)
         .then_local(&Rigid::rotation(quat_from_euler_deg(numbers(
@@ -632,13 +733,12 @@ pub fn melee_shape(
                 [0.0; 3]
             },
         ));
-    // A joint of the weapon's skeleton, and the weapon's animation when it plays one.
+    // A joint of the weapon's skeleton.
     struct WeaponJoint<'a> {
         skeleton: &'a Skeleton,
         joint: usize,
-        animation: Option<(&'a AnimClip, &'a Caf)>,
     }
-    // What the shape hangs on, relative to the player's root, at fragment time `t`.
+    // What the shape hangs on, relative to the character's root, at fragment time `t`.
     enum Hang<'a> {
         Weapon {
             bone: usize,
@@ -647,19 +747,30 @@ pub fn melee_shape(
         },
         Character(Option<usize>),
     }
-    let hang = match context {
+    let weapon_on = match context {
         ClipContext::Weapon => {
             let weapon =
                 weapon.ok_or_else(|| "weapon clip of a stance without a weapon".to_owned())?;
-            let attachment = bodies
-                .player_definition
+            // A character without the attachment holds no weapon there, and the cast starts from
+            // the character itself. Observed (client, `FUN_144837220`): it starts at the
+            // character's own place and moves to the attachment only when it finds one. 1,122
+            // clips are so, of the models with no attachment at all (`upyr_meatbag.cdf`,
+            // `isabella_t2.cdf`, `apophis.cdf`); the thrall meatbag's name joints of its own body
+            // (`MidArm_left`), and its swings hit retail players 0.8 to 1.5 m in front of it.
+            caster
+                .definition
                 .bone_attachment(weapon.attachment)
-                .ok_or_else(|| format!("attachment {}: not in the player", weapon.attachment))?;
+                .map(|attachment| (weapon, attachment))
+        }
+        ClipContext::Character => None,
+    };
+    let hang = match weapon_on {
+        Some((weapon, attachment)) => {
             let bone_name = attachment.bone.as_deref().unwrap_or_default();
-            let bone = bodies
-                .player
+            let bone = caster
+                .skeleton
                 .joint(bone_name)
-                .ok_or_else(|| format!("attachment bone {bone_name}: not in the player"))?;
+                .ok_or_else(|| format!("attachment bone {bone_name}: not in the character"))?;
             let joint = match weapon_joint(&weapon.skeletons, joint_name)? {
                 Some(joint) => Some(WeaponJoint {
                     skeleton: weapon
@@ -668,9 +779,6 @@ pub fn melee_shape(
                         .copied()
                         .ok_or_else(|| "no weapon skeleton".to_owned())?,
                     joint,
-                    animation: weapon_clip
-                        .map(|clip| Ok::<_, String>((clip, bodies.clip(&clip.name)?)))
-                        .transpose()?,
                 }),
                 None => None,
             };
@@ -680,21 +788,33 @@ pub fn melee_shape(
                 joint,
             }
         }
-        ClipContext::Character => Hang::Character(
-            bodies
-                .player
+        None => Hang::Character(
+            caster
+                .skeleton
                 .joint(joint_name)
                 .filter(|_| !joint_name.is_empty()),
         ),
     };
-    let step_s = f64::from(body.frame_seconds()) / body_clip.speed;
-    if step_s <= 0.0 {
-        return Err(format!("animation {}: no frame time", body_clip.name));
-    }
+    let step_s = playing(body, clip.start_s).map_or(Ok(None), |(played, caf)| {
+        let step_s = f64::from(caf.frame_seconds()) / played.speed;
+        if step_s > 0.0 {
+            Ok(Some(step_s))
+        } else {
+            Err(format!("animation {}: no frame time", played.name))
+        }
+    })?;
     let mut poses = Vec::new();
     let mut time_s = clip.start_s;
     loop {
-        let pose = bodies.player.pose(body, frame_of(body_clip, body, time_s));
+        let pose: Vec<Rigid> = match playing(body, time_s) {
+            Some((played, caf)) => caster.skeleton.pose(caf, frame_of(played, caf, time_s)),
+            None => caster
+                .skeleton
+                .joints
+                .iter()
+                .map(|joint| joint.bind_model)
+                .collect(),
+        };
         let root = pose.first().copied().unwrap_or_default().inverse();
         let hung = match &hang {
             Hang::Weapon {
@@ -703,40 +823,31 @@ pub fn melee_shape(
                 joint,
             } => {
                 let on = pose[*bone].then_local(attachment);
-                match joint {
-                    Some(WeaponJoint {
-                        skeleton,
-                        joint,
-                        animation: Some((clip, caf)),
-                    }) => on.then_local(&skeleton.pose(caf, frame_of(clip, caf, time_s))[*joint]),
-                    Some(WeaponJoint {
-                        skeleton,
-                        joint,
-                        animation: None,
-                    }) => on.then_local(&skeleton.joints[*joint].bind_model),
-                    None => on,
+                match (joint, weapon_clip) {
+                    (Some(WeaponJoint { skeleton, joint }), Some((clip, caf))) => {
+                        on.then_local(&skeleton.pose(caf, frame_of(clip, caf, time_s))[*joint])
+                    }
+                    (Some(WeaponJoint { skeleton, joint }), None) => {
+                        on.then_local(&skeleton.joints[*joint].bind_model)
+                    }
+                    (None, _) => on,
                 }
             }
             Hang::Character(Some(joint)) => pose[*joint],
             Hang::Character(None) => pose.first().copied().unwrap_or_default(),
         };
         poses.push(root.then_local(&hung).then_local(&local));
-        if time_s >= end_s {
-            break;
+        match step_s {
+            Some(step_s) if time_s < end_s => time_s += step_s,
+            _ => break,
         }
-        time_s += step_s;
     }
-    // A frame time of a clip at its speed is a few tens of milliseconds.
-    #[allow(clippy::cast_possible_truncation)]
-    let step_ms = (step_s * MS_PER_SECOND) as f32;
-    Ok(Some(MeleeShape {
-        window_ms: [ms(clip.start_s), ms(end_s)],
+    Ok(Some(ShapePath {
         shape,
-        step_ms,
+        // A frame time of a clip at its speed is a few tens of milliseconds.
+        #[allow(clippy::cast_possible_truncation)]
+        step_ms: (step_s.unwrap_or_default() * MS_PER_SECOND) as f32,
         poses,
-        damage_row: None,
-        condition: None,
-        damage_key: clip.param(DAMAGE_KEY).unwrap_or_default().to_owned(),
     }))
 }
 
@@ -781,6 +892,7 @@ pub(crate) mod test_support {
             ],
         };
         let mut clip = Caf {
+            asset_flags: 0,
             ticks_per_frame: 1,
             seconds_per_tick: 1.0 / 30.0,
             start_frame: 0,
@@ -851,8 +963,7 @@ mod tests {
         AnimClip {
             name: "swing".to_owned(),
             start_s: 0.0,
-            anim_start_s: 0.0,
-            blend_s: 0.0,
+            start_time_s: 0.0,
             speed: 1.0,
             looped: false,
             weight: 1.0,
@@ -916,6 +1027,43 @@ mod tests {
         );
     }
 
+    /// the thrall meatbag: a weapon item, and a model with nothing to hold it
+    #[test]
+    fn a_weapon_shape_of_a_body_without_the_attachment_hangs_on_the_body() {
+        const FOREARM: &str = "right_hand_attach";
+        let mut bodies = bodies();
+        bodies.player_definition.attachments.clear();
+        let skeletons = vec![&bodies.skeletons[SWORD_SKELETON]];
+        let weapon = WeaponBody {
+            attachment: "righthandattach",
+            skeletons,
+        };
+        let start_of = |joint: &str| {
+            let mut params = CAPSULE;
+            params[9].1 = joint;
+            let clip = damage(&params, 0.0, 0.1);
+            melee_shape(
+                &bodies,
+                Some(&weapon),
+                &swing(),
+                None,
+                &clip,
+                ClipContext::Weapon,
+            )
+            .expect("a path")
+            .expect("a shape")
+            .poses[0]
+                .translation
+        };
+        // the offset is 0.5 m up its joint
+        let near = |a: [f32; 3], b: [f32; 3]| length(sub(a, b)) < 1e-3;
+        assert!(near(start_of(FOREARM), [0.5, 0.0, 1.5]), "its own joint");
+        assert!(
+            near(start_of("master_root"), [0.0, 0.0, 0.5]),
+            "else its root"
+        );
+    }
+
     #[test]
     fn the_end_as_centre_moves_the_shape_half_its_length_and_none_has_no_shape() {
         let bodies = bodies();
@@ -968,15 +1116,19 @@ mod tests {
         let bodies = bodies();
         let fragment = Fragment {
             anim_layers: vec![vec![AnimClip {
-                anim_start_s: 0.25,
+                start_time_s: 0.25,
                 speed: 1.25,
                 ..swing()
             }]],
             ..Fragment::default()
         };
-        // (1 s - 0.25 s) / 1.25.
+        // 1 s / 1.25 - 0.25 s
         let length = bodies.fragment_length_s(&fragment).expect("length");
-        assert!((length - 0.6).abs() < 1e-6);
+        assert!((length - 0.55).abs() < 1e-6);
+        // the hurt poses `r_R1_*` hold a hand on a later layer for longer
+        let mut two_layers = fragment.clone();
+        two_layers.anim_layers.push(vec![swing()]);
+        assert_eq!(bodies.fragment_length_s(&two_layers), Some(length));
         let untimed = Fragment {
             awaits_clip_lengths: true,
             ..fragment
@@ -1128,7 +1280,10 @@ mod tests {
     fn the_clip_folders_follow_the_animation_list_and_its_includes_in_order() {
         const MALE: &str = "objects/characters/player/male/player_male.chrparams";
         const SHARED: &str = "objects/characters/player/player_shared.chrparams";
-        let list = |sources: Vec<AnimationSource>| AnimationList { sources };
+        let list = |sources: Vec<AnimationSource>| AnimationList {
+            sources,
+            pose_tokens: Vec::new(),
+        };
         let lists = HashMap::from([
             (
                 MALE.to_owned(),
@@ -1169,5 +1324,34 @@ mod tests {
             [PROP_CLIP_FOLDER],
             "a list the paks do not hold names no folder"
         );
+    }
+
+    /// The axe's walk stop, cut (`player_axe.adb`, build 25810808): its body clip plays once on
+    /// the first layer and its pose loops on the second, and retail ends it as a stop with no
+    /// loop ([`ends_in_loop`]); a loop on the first layer still loops whatever the later
+    /// layers play.
+    #[test]
+    fn only_a_loop_on_the_first_animation_layer_makes_a_fragment_loop() {
+        use nw_formats::mannequin::AnimDatabase;
+
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Nav_Stop><Fragment BlendOutDuration="0.2" Tags="1H_Melee+Axe+Stand+Run">
+  <AnimLayer><Blend ExitTime="0" StartTime="0" Duration="0.2"/><Animation name="cmbt_walk_stop_1h_f"/></AnimLayer>
+  <AnimLayer><Blend ExitTime="0" StartTime="0" Duration="0.2"/><Animation name="raxe_pose_add" flags="Loop"/></AnimLayer>
+ </Fragment></Nav_Stop>
+ <Speed_Loop><Fragment Tags="MagicStaff+Fire">
+  <AnimLayer><Blend ExitTime="0"/><Animation name="elm_fire_stf_dash_loop" flags="Loop"/></AnimLayer>
+  <AnimLayer><Blend ExitTime="0"/><Animation name="elm_fire_stf_dash_end"/></AnimLayer>
+ </Fragment></Speed_Loop>
+</FragmentList></AnimDB>"#;
+        let adb = AnimDatabase::parse(ADB).expect("adb");
+        let stop = adb
+            .best("Nav_Stop", &["1H_Melee", "Axe", "Stand", "Run"])
+            .expect("stop");
+        assert!(!ends_in_loop(stop), "a looping pose on a later layer");
+        let looped = adb
+            .best("Speed_Loop", &["MagicStaff", "Fire"])
+            .expect("loop");
+        assert!(ends_in_loop(looped), "a loop on the first layer");
     }
 }

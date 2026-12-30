@@ -42,6 +42,7 @@ use std::collections::HashMap;
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
+use crate::fishing_hotspot_slices::HOTSPOT_SLICES;
 
 /// The categorical progression of fishing.
 pub const FISHING_TRADESKILL: &str = "Fishing";
@@ -60,10 +61,12 @@ const EFFECT_LIST_SEPARATOR: char = '+';
 pub const FRESH_TAG: &str = "Fresh";
 /// See [`FRESH_TAG`].
 pub const SALT_TAG: &str = "Salt";
-/// The file stem start of a hotspot slice; the rest after `fishing_` is the hotspot row id.
+/// The file stem start of a hotspot slice; the rest names its row ([`HOTSPOT_SLICES`]).
 const HOTSPOT_SLICE_START: &str = "fishing_hotspot_";
-/// What a hotspot slice's stem has before its hotspot row id.
+/// What a hotspot slice's stem has before its hotspot row id, when it is named by one.
 const HOTSPOT_SLICE_PREFIX: &str = "fishing_";
+/// The start of the gatherable of a hotspot named by its kind (`FishingHotspot_Rare`).
+const HOTSPOT_GATHERABLE: &str = "FishingHotspot_";
 /// The extension of a slice file.
 const SLICE_EXTENSION: &str = ".dynamicslice";
 /// The radius of a hotspot's physics shape (`m_radius` of the hotspot slices).
@@ -521,11 +524,15 @@ pub struct Hotspot {
 
 /// A hotspot placed in the level.
 #[derive(Debug, Clone, PartialEq)]
-struct HotspotPlace {
+pub struct HotspotPlace {
+    /// The level id of its slice.
+    pub id: u64,
     /// The lowercase hotspot id.
-    hotspot: String,
+    pub hotspot: String,
+    /// The gatherable whose states it shows (`FishingHotspot_Rare`).
+    pub gatherable: String,
     /// Where it is, m.
-    position: [f32; 3],
+    pub position: [f32; 3],
 }
 
 /// The fishing rules.
@@ -862,25 +869,39 @@ impl FishingRules {
         }
     }
 
-    /// These rules with the hotspots among the level's spawned `slices` (slice path, place):
+    /// These rules with the hotspots among the level's spawned `slices` (level id, slice path,
+    /// place):
     /// those whose slice is a hotspot slice of a known hotspot.
     #[must_use]
     pub fn with_hotspots<'a>(
         mut self,
-        slices: impl IntoIterator<Item = (&'a str, [f32; 3])>,
+        slices: impl IntoIterator<Item = (u64, &'a str, [f32; 3])>,
     ) -> Self {
         self.places = slices
             .into_iter()
-            .filter_map(|(path, position)| {
+            .filter_map(|(id, path, position)| {
                 let file = path.rsplit(['/', '\\']).next()?.to_lowercase();
                 let stem = file.strip_suffix(SLICE_EXTENSION).unwrap_or(&file);
-                if !stem.starts_with(HOTSPOT_SLICE_START) {
-                    return None;
-                }
-                let hotspot = stem.strip_prefix(HOTSPOT_SLICE_PREFIX)?.to_owned();
+                let name = stem.strip_prefix(HOTSPOT_SLICE_START)?;
+                let (hotspot, gatherable) = HOTSPOT_SLICES
+                    .iter()
+                    .find(|(file, _, _)| *file == name)
+                    .map(|(_, hotspot, gatherable)| {
+                        (hotspot.to_lowercase(), (*gatherable).to_owned())
+                    })
+                    .or_else(|| {
+                        let kind = name.split('_').next()?;
+                        let hotspot = stem.strip_prefix(HOTSPOT_SLICE_PREFIX)?;
+                        Some((hotspot.to_owned(), format!("{HOTSPOT_GATHERABLE}{kind}")))
+                    })?;
                 self.hotspots
                     .contains_key(&hotspot)
-                    .then_some(HotspotPlace { hotspot, position })
+                    .then_some(HotspotPlace {
+                        id,
+                        hotspot,
+                        gatherable,
+                        position,
+                    })
             })
             .collect();
         self
@@ -921,22 +942,34 @@ impl FishingRules {
         self.hotspots.get(&id.to_lowercase())
     }
 
-    /// The nearest placed hotspot whose shape holds (`x`, `y`) and that a `Fishing` rank of
-    /// `rank` fishes.
-    pub fn hotspot_at(&self, x: f32, y: f32, rank: u16) -> Option<&Hotspot> {
+    /// The hotspots placed in the level.
+    pub fn hotspot_places(&self) -> &[HotspotPlace] {
+        &self.places
+    }
+
+    /// The nearest placed hotspot whose shape holds (`x`, `y`), that a `Fishing` rank of `rank`
+    /// fishes and that is `open` (by its number in [`Self::hotspot_places`]), with that number.
+    pub fn hotspot_at(
+        &self,
+        x: f32,
+        y: f32,
+        rank: u16,
+        open: impl Fn(usize) -> bool,
+    ) -> Option<(usize, &Hotspot)> {
         self.places
             .iter()
-            .map(|place| {
+            .enumerate()
+            .map(|(number, place)| {
                 let [px, py, _] = place.position;
-                ((px - x).hypot(py - y), place)
+                ((px - x).hypot(py - y), number, place)
             })
-            .filter(|(distance, _)| *distance <= HOTSPOT_RADIUS_M)
-            .filter_map(|(distance, place)| {
+            .filter(|(distance, number, _)| *distance <= HOTSPOT_RADIUS_M && open(*number))
+            .filter_map(|(distance, number, place)| {
                 let hotspot = self.hotspots.get(&place.hotspot)?;
-                (rank >= hotspot.required_rank).then_some((distance, hotspot))
+                (rank >= hotspot.required_rank).then_some((distance, (number, hotspot)))
             })
             .min_by(|(near, _), (far, _)| near.total_cmp(far))
-            .map(|(_, hotspot)| hotspot)
+            .map(|(_, found)| found)
     }
 
     /// The `FishingMaxCastDistanceBonus` of `Fishing` rank `rank` (zero-based), m; the top
@@ -1312,23 +1345,49 @@ mod tests {
     fn hotspots_come_from_their_slices_and_need_their_rank() {
         let rules = FishingRules::from_tables(&tables()).with_hotspots([
             (
+                11,
                 "slices/coatgen/fishing/fishing_hotspot_broad_4.dynamicslice",
                 [100.0, 200.0, 40.0],
             ),
+            // Its own number is the file's (build 25810808): the slice names `Hotspot_Broad_4`.
             (
+                12,
+                "coatgen/4043e4d4/fishing_hotspot_broad_1960682147.dynamicslice",
+                [500.0, 200.0, 40.0],
+            ),
+            (
+                13,
                 "slices/coatgen/fishing/fishing_hotspot_broad_99.dynamicslice",
                 [0.0, 0.0, 0.0],
             ),
-            ("slices/pois/other.dynamicslice", [100.0, 200.0, 40.0]),
+            (14, "slices/pois/other.dynamicslice", [100.0, 200.0, 40.0]),
         ]);
-        let hotspot = rules.hotspot_at(101.0, 201.0, 2).expect("inside its 2 m");
+        let open = |_: usize| true;
+        let (number, hotspot) = rules
+            .hotspot_at(101.0, 201.0, 2, open)
+            .expect("inside its 2 m");
+        assert_eq!(rules.hotspot_places()[number].id, 11);
+        let (number, numbered) = rules.hotspot_at(501.0, 201.0, 2, open).expect("numbered");
+        assert_eq!(numbered.id, "Hotspot_Broad_4");
+        let place = &rules.hotspot_places()[number];
+        assert_eq!(
+            (place.id, place.gatherable.as_str()),
+            (12, "FishingHotspot_Rare")
+        );
+        assert!(
+            rules.hotspot_at(101.0, 201.0, 2, |_| false).is_none(),
+            "none is open"
+        );
         assert_eq!(hotspot.id, "Hotspot_Broad_4");
         assert_eq!(hotspot.loot_table, "FishingHotspotLoot");
         assert_eq!(hotspot.loot_tag, "Broad");
-        assert!(rules.hotspot_at(101.0, 201.0, 1).is_none(), "rank too low");
-        assert!(rules.hotspot_at(103.0, 200.0, 2).is_none(), "outside");
         assert!(
-            rules.hotspot_at(0.0, 0.0, 9).is_none(),
+            rules.hotspot_at(101.0, 201.0, 1, open).is_none(),
+            "rank too low"
+        );
+        assert!(rules.hotspot_at(103.0, 200.0, 2, open).is_none(), "outside");
+        assert!(
+            rules.hotspot_at(0.0, 0.0, 9, open).is_none(),
             "an unknown hotspot is not placed"
         );
     }
@@ -1445,8 +1504,10 @@ mod tests {
                             content: None,
                             player: Some(0),
                             poi: None,
+                            pvp_rank: None,
                             tags: &tags,
                             reached_limits: &[],
+                            bias: None,
                         };
                         let mut below = |n: u32| (u64::from(n) * step / STEPS) as u32;
                         let rolled =

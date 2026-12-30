@@ -71,6 +71,7 @@ test('an economy row shows its coins in whole coins and its item change', () => 
   assert.equal(coinsText(-12345), '-123.45');
   assert.equal(coinsText(5), '0.05');
   assert.equal(economyChange({ coins: -1000, item: 'OreT1', quantity: 5 }), '-10.00 coins, +5 OreT1');
+  assert.equal(economyChange({ coins: 0, item: 'OreT1', quantity: -2 }, 'Iron Ore'), '-2 Iron Ore');
   assert.equal(economyChange({ coins: 0, item: null, quantity: 0 }), 'nothing');
 });
 
@@ -78,6 +79,7 @@ test('the character list takes a part of a name, and an offline move needs a pla
   assert.equal(charactersUrl(''), '/api/staff/characters');
   assert.equal(charactersUrl(' ma '), '/api/staff/characters?search=ma');
   assert.equal(charactersUrl('ma', 500), '/api/staff/characters?search=ma&limit=500');
+  assert.equal(charactersUrl('', 25, 50), '/api/staff/characters?limit=25&offset=50');
   assert.match(moveOfflineRequest('', ['1', '2', '3'], 'stuck').error, /character id/);
   assert.match(moveOfflineRequest(CHARACTER, ['1', '2', '3'], ' ').error, /reason/);
   assert.match(moveOfflineRequest(CHARACTER, ['1', '', '3'], 'stuck').error, /numbers/);

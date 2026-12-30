@@ -32,6 +32,7 @@
 //! [`EffectTokens`]: nw_content::store::EffectTokens
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use bevy_ecs::prelude::Entity;
 use nw_bus::{AccountBalances, AdminReply};
@@ -61,6 +62,12 @@ use uuid::Uuid;
 use super::economy::count_call;
 use super::{Player, SimWorld, send_now};
 
+/// The least time from a store call of the client to its answer. Observed (client script
+/// `transactionstatuspopup`): the "Transaction in progress" window fades in for 0.3 s after a wait
+/// of 0.2 s, and an answer closes it with a fade of 0.1 s; retail's answers came 0.24 s after the
+/// call and later. Seen on our server (2026-12-28, an answer within milliseconds): the look was
+/// saved and the window stayed. Inferred: the end of the fade in showed the window again.
+const ANSWER_AFTER: Duration = Duration::from_millis(600);
 /// Nanoseconds in a millisecond: a transaction number is the time in nanoseconds (retail's are
 /// 19 digits).
 const NANOS_PER_MILLI: u64 = 1_000_000;
@@ -127,6 +134,9 @@ pub enum GrantKind {
         /// The header of the 6420 call.
         call: FacetHeader,
     },
+    /// Gives the account the entitlement of a reward track reward, for nothing: no store call of
+    /// the client, so it gets only its new entitlement state.
+    Reward,
     /// Spends one status effect token (5818); the player then holds `effect`.
     StatusEffectToken {
         /// The `StatusID` the token starts.
@@ -180,6 +190,8 @@ pub enum GrantAnswer {
     Mount(Result<Purchase, DbError>),
     /// The token pack purchase.
     Token(Result<Purchase<AccountConsumable>, DbError>),
+    /// The entitlement of a reward track reward.
+    Reward(Result<Purchase, DbError>),
     /// The token use of a barber change: the tokens left, or `None` when the account held none.
     Barber(Result<Option<AccountConsumable>, DbError>),
     /// The use of a status effect token: the tokens left, or `None` when the account held none.
@@ -190,6 +202,22 @@ pub enum GrantAnswer {
     Spend(Result<Option<AccountConsumable>, DbError>),
     /// The gift of Marks of Fortune: the account's wallet after it.
     Gift(Result<Wallet, DbError>),
+}
+
+impl GrantKind {
+    /// The least time until the answer: [`ANSWER_AFTER`] for a call that the client waits for in
+    /// its transaction window, none for the rest.
+    const fn answer_after(&self) -> Duration {
+        match self {
+            Self::Mount | Self::Token { .. } | Self::Barber { .. } | Self::Rename { .. } => {
+                ANSWER_AFTER
+            }
+            Self::Reward
+            | Self::StatusEffectToken { .. }
+            | Self::Spend { .. }
+            | Self::Gift { .. } => Duration::ZERO,
+        }
+    }
 }
 
 impl StoreGrant {
@@ -233,8 +261,12 @@ impl StoreGrant {
     /// spent logs: the player keeps the look until it leaves.
     pub async fn run(self, global: &PgPool, world: &PgPool) -> (Self, GrantAnswer) {
         let price = i64::from(self.price);
+        let ready = tokio::time::Instant::now() + self.kind.answer_after();
         let answer = match &self.kind {
             GrantKind::Mount => GrantAnswer::Mount(
+                buy_entitlement(global, self.account, &self.entitlement, price).await,
+            ),
+            GrantKind::Reward => GrantAnswer::Reward(
                 buy_entitlement(global, self.account, &self.entitlement, price).await,
             ),
             GrantKind::Token { amount } => GrantAnswer::Token(
@@ -271,6 +303,7 @@ impl StoreGrant {
                 GrantAnswer::Gift(give_marks(global, self.account, *amount).await)
             }
         };
+        tokio::time::sleep_until(ready).await;
         (self, answer)
     }
 
@@ -409,7 +442,6 @@ pub(super) fn entitlement_state(
     indexes: &EntitlementIndexes,
     owned: &BTreeSet<String>,
     balances: &AccountBalances,
-    stored_dyes: &[(u32, u32)],
 ) -> EntitlementState {
     let bits = store
         .held_by_all
@@ -432,12 +464,6 @@ pub(super) fn entitlement_state(
         tag: lowercase_crc32(entitlement),
         amount: record_amount(amount),
     })
-    // This server's own: the dyes in the player's storages, under the tag of the dye item. The
-    // color list of our client files adds them to the count of a color (`charms/lua_dyes.py`).
-    .chain(stored_dyes.iter().map(|(tag, amount)| EntitlementBalance {
-        tag: *tag,
-        amount: *amount,
-    }))
     .collect();
     EntitlementState::of_account(version, bits, amounts)
 }
@@ -638,6 +664,10 @@ impl SimWorld {
                 self.store_granted(grant, answer);
                 false
             }
+            GrantAnswer::Reward(answer) => {
+                self.reward_entitlement_given(grant, answer);
+                false
+            }
             GrantAnswer::Token(answer) => {
                 self.token_granted(grant, answer);
                 false
@@ -708,6 +738,54 @@ impl SimWorld {
             Err(error) => {
                 tracing::error!(%error, account = %grant.account, entitlement = grant.entitlement, "account goods not taken");
             }
+        }
+    }
+
+    /// The account of player `number` gets `entitlement` of a reward track reward: the loop
+    /// writes it in the global database ([`Self::reward_entitlement_given`]).
+    pub(super) fn grant_reward_entitlement(&mut self, number: u64, entitlement: String) {
+        let Some(account) = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get::<Player>(entity))
+            .map(|player| player.account)
+        else {
+            return;
+        };
+        let grant = StoreGrant {
+            number,
+            account,
+            entitlement,
+            price: NO_PRICE,
+            kind: GrantKind::Reward,
+            header: FacetHeader::of(component::ENTITLEMENT, number),
+            request: [0; RAW_ID_LEN],
+            transaction: self.next_transaction(),
+        };
+        self.economy.grants.push(grant);
+    }
+
+    /// The loop saved the reward entitlement of `grant` (`answer`): the player, if it is still on
+    /// this sim, holds it and its client gets the entitlement state again.
+    fn reward_entitlement_given(&mut self, grant: &StoreGrant, answer: Result<Purchase, DbError>) {
+        let bought = matches!(answer, Ok(Purchase::Bought { .. }));
+        self.settle_track_take(grant.number, &grant.entitlement, bought);
+        let wallet = match answer {
+            Ok(
+                Purchase::Bought { wallet, .. }
+                | Purchase::AlreadyHeld { wallet, .. }
+                | Purchase::TooPoor { wallet },
+            ) => wallet,
+            Err(error) => {
+                tracing::error!(%error, account = %grant.account, entitlement = grant.entitlement, "reward entitlement not given");
+                return;
+            }
+        };
+        if let Some(mut player) = self
+            .player_by_number(grant.number)
+            .and_then(|entity| self.world.get_mut::<Player>(entity))
+        {
+            player.entitlements.insert(grant.entitlement.clone());
+            player.wallet_changed(wallet);
         }
     }
 
@@ -1026,6 +1104,27 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The barbershop's window stayed open after an answer that came at once (2026-12-28).
+    #[test]
+    fn a_call_with_a_transaction_window_is_answered_after_the_window_shows() {
+        let shown = Duration::from_millis(500);
+        let barber = GrantKind::Barber {
+            character: Uuid::nil(),
+            look: PlayerLook::default(),
+            call: FacetHeader {
+                target: 1,
+                entity: 2,
+            },
+        };
+        for kind in [barber, GrantKind::Mount, GrantKind::Token { amount: 1 }] {
+            assert!(kind.answer_after() > shown, "{kind:?}");
+        }
+        assert_eq!(
+            GrantKind::Spend { amount: 1 }.answer_after(),
+            Duration::ZERO
+        );
+    }
 
     /// The 1285 of the first retail barber change (`buy_barbertoken_and_change_style`
     /// 1781370830595) with made-up ids: status 4, the debit, the token at 14, not done.

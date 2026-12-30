@@ -31,9 +31,12 @@
 //! in every record whose prefix holds them. The slots and the tag after the position are
 //! written in every record.
 
+use std::time::Duration;
+
+use crate::client_keys::ClientControls;
 pub use crate::client_keys::GAMEPAD_FLAG_BIT;
-use crate::client_keys::{ClientControls, ClientKey};
-use crate::position::{height_from_raw, height_to_raw};
+use crate::entity_ids::facet_of_raw_id;
+use crate::position::height_to_raw;
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer, entity_of_raw_id};
 
 /// File slot of `ReceiveInputFromClient`.
@@ -70,7 +73,11 @@ pub const ELEMENT_LENS: [usize; 3] = [104, 192, 96];
 /// Binary16 values of row 11.
 const ROW_11_VALUES: usize = 3;
 /// The emote id of row 15 that names no emote (a full record carries it).
-const NO_EMOTE: u32 = 0;
+pub const NO_EMOTE: u32 = 0;
+/// Row 4 of a record whose homing has no target.
+const NO_HOMING_TARGET: u8 = 0;
+/// Row 4 of a record whose homing found nobody and turns to the way of the keys.
+const HOMING_TO_KEYS: u8 = 3;
 /// The cursor of the rows after bit 8.
 const FIRST_CURSOR: u32 = 9;
 /// The cursor after row 2.
@@ -105,9 +112,10 @@ pub const INPUT_RATE_HZ: u32 = 30;
 pub const INPUT_FRAME_S: f32 = 1.0 / INPUT_RATE_HZ as f32;
 /// Most records in one input. Observed: no retail input of the five captures held more.
 pub const MAX_HISTORY_RECORDS: usize = 5;
-/// Row 14 (a `u8`, meaning Unknown) of the newest retail record. Observed: 1 in all 364,426
-/// newest records of the five retail captures that held row 14; 2,093 held no row 14 (as many
-/// as held no frame time).
+/// Row 14 of the newest retail record: the fishing state the client is in, here
+/// [`crate::FishingState::FishingUnequipped`] (the script's `FUN_144897bc0` reads it). Observed:
+/// 1 in all 364,426 newest records of the five retail captures that held row 14; 2,093 held no
+/// row 14 (as many as held no frame time).
 pub const ROW_14_VALUE: u8 = 1;
 
 /// A position in an input record: big-endian `f32` world x and y, and a `u16` height from
@@ -123,6 +131,13 @@ pub struct InputPosition {
 }
 
 impl InputPosition {
+    /// The world's origin, at the lowest height.
+    pub const ORIGIN: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z_raw: 0,
+    };
+
     /// A position from metres; the height is clamped to the encoded range. `None` when a value
     /// is not finite.
     pub fn from_metres(x: f32, y: f32, z: f32) -> Option<Self> {
@@ -138,7 +153,9 @@ impl InputPosition {
 
     /// The height in metres.
     pub fn z(&self) -> f32 {
-        height_from_raw(self.z_raw, INPUT_Z_MIN, INPUT_Z_MAX)
+        // pos10 decode in 25810808 multiplies by the rounded reciprocal.
+        f32::from(self.z_raw) * (1.0 / f32::from(u16::MAX)) * (INPUT_Z_MAX - INPUT_Z_MIN)
+            + INPUT_Z_MIN
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
@@ -157,7 +174,7 @@ impl InputPosition {
 /// Head step 9 (`FUN_1461ac530`): a flag, a prefix-coded integer when the flag is 1, a `u64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HeadStep9 {
-    /// The integer after a flag of 1.
+    /// The integer after a flag of 1 ([`InputHead::newest_bundle`]).
     pub prefixed: Option<u64>,
     /// The big-endian `u64` at the end.
     pub u64_at_end: u64,
@@ -168,7 +185,7 @@ pub struct HeadStep9 {
 pub struct InputHead {
     /// Steps 1 to 4.
     pub bytes_1_to_4: [u8; 4],
-    /// Step 5, a wide prefix-coded integer.
+    /// Step 5, a wide prefix-coded integer: the round trip ([`InputHead::round_trip`]).
     pub step_5: u64,
     /// Steps 6 and 7.
     pub steps_6_7: [u64; 2],
@@ -188,6 +205,24 @@ pub struct InputHead {
     pub step_15_tail: [u64; 2],
     /// Steps 16 and 17.
     pub steps_16_17: [u64; 2],
+}
+
+impl InputHead {
+    /// The round trip of the player's network, as the client measures it (step 5, ms; its own
+    /// debug line is "RTT: %.3f ms", `FUN_14487c430`). Observed (45 retail ledgers): 35 to 87 ms
+    /// at the median, and the retail server's own swings last one record more for each 33 of it.
+    #[must_use]
+    pub const fn round_trip(&self) -> Duration {
+        Duration::from_millis(self.step_5)
+    }
+
+    /// The number of the newest replication bundle the client had when it made the input's
+    /// newest record (step 9). Observed (3 retail ledgers, 385,940 inputs): it follows the
+    /// `leading` number of [`crate::ReplicatedStateBundle`], mostly 0 to 3 behind the newest one sent.
+    #[must_use]
+    pub const fn newest_bundle(&self) -> Option<u64> {
+        self.step_9.prefixed
+    }
 }
 
 /// The slots after mask bit 4 (`FUN_142a2ea20`): a count, the packed values, four scaled bytes.
@@ -258,6 +293,15 @@ pub enum Bit8 {
     Body(Vec<u8>),
 }
 
+/// The interaction kind of a tip for the performers of a performance (`InteractionUIActions` value
+/// 83, `TipPerformers`). No capture holds a request of it.
+pub const TIP_PERFORMERS_KIND: u8 = 83;
+/// The interaction kind that takes down a structure its player placed (`InteractionUIActions` value
+/// 2, `PickupBuildable`; Observed: `RS_offensive_war` 881.487 s, a placed platform cannon).
+pub const PICKUP_BUILDABLE_KIND: u8 = 2;
+/// The interaction kind of a repair of a siege structure with its resources
+/// (`InteractionUIActions` value 3, `RepairBuildable`).
+pub const REPAIR_BUILDABLE_KIND: u8 = 3;
 /// The interaction kind of a gather.
 pub const GATHER_KIND: u8 = 14;
 /// The interaction kind of a camp build (`InteractionUIActions` `ApplyAllResources`).
@@ -278,6 +322,9 @@ pub const TOWN_BOARD_KIND: u8 = 51;
 /// The interaction name of a town project board (the same retail capture). A faction
 /// representative's board has the same kind and the representative's NPC name.
 pub const TOWN_BOARD_NAME: &[u8] = b"@ui_territory_board_town_project";
+/// The interaction kind of a door that puts the player who uses it on its other side
+/// (`TeleportToOtherSideOfDoor`).
+pub const DOOR_PASS_KIND: u8 = 67;
 /// The interaction kind of a revive of a downed player (the client's `InteractionUIActions`
 /// value 30, `RevivePlayer`, registered by `FUN_1435eaa20`).
 pub const REVIVE_PLAYER_KIND: u8 = 30;
@@ -301,6 +348,24 @@ pub const PLAY_CINEMATIC_VIDEO_KIND: u8 = 81;
 /// 15.14 s, answered with 3743 kind 64 status 1 at 15.73 s; `20261008-195114-465`: a pig's at
 /// 2801.36 s).
 pub const PLAY_INTERACTION_ANIMATION_KIND: u8 = 64;
+/// The interaction kind of a fast travel point's map option (`InteractionUIActions` value 77,
+/// `OpenMap`). The client's `unifiedinteractcard` opens the map itself (`OnInteractExecute`), and
+/// no message of the client carries a map to open, so the server only takes the request. No retail
+/// capture has one (Inferred: the same 3743 as the other kinds the client carries out itself).
+pub const OPEN_MAP_KIND: u8 = 77;
+/// The interaction kind of a key arena's menu (`InteractionUIActions` value 66,
+/// `OpenArenaMenu`). The client opens its `arenaentermenu` once the request is taken.
+pub const OPEN_ARENA_MENU_KIND: u8 = 66;
+/// The interaction kind of the key a player puts in a key arena (`InteractionUIActions` value 68,
+/// `UseArenaItem`): the button of the `arenaentermenu`.
+pub const USE_ARENA_ITEM_KIND: u8 = 68;
+/// The interaction kind of an object that takes an item (`InteractionUIActions` value 53,
+/// `InteractWithItemCost`).
+pub const INTERACT_WITH_ITEM_COST_KIND: u8 = 53;
+/// The interaction kind of a rest at a camp (`InteractionUIActions` value 48,
+/// `ModifyStatusEffect`; its one option in the client's list is `RestAtCamp`). Observed:
+/// `everfall_war` 80.766 s and 209.711 s, `@TentT2_MasterName`.
+pub const MODIFY_STATUS_EFFECT_KIND: u8 = 48;
 /// The interaction kind of a lore note the player reads (retail 2026-09-18: Kubikiri's
 /// Occupation and La Rousette's Manifest on the start beach).
 pub const LORE_KIND: u8 = 47;
@@ -491,6 +556,34 @@ impl Bit8 {
     /// Returns [`MessageError::CountTooLarge`] when `name` is longer than the decoder's longest
     /// string (`MAX_STRING`).
     pub fn of_interaction(request: InteractionRequest, name: &[u8]) -> Result<Self, MessageError> {
+        let shape = KindShape::of(request.kind);
+        let shape = InteractionShape {
+            second_kind: if shape.names_kind {
+                request.kind
+            } else {
+                NO_SECOND_KIND
+            },
+            step_15: shape.step_15,
+            action: InteractionAction {
+                item: 0,
+                count: 0,
+                action: shape.action_crc,
+            },
+        };
+        Self::of_shape(request, name, shape)
+    }
+
+    /// The long body of interaction `request` with the object named `name`, as
+    /// [`Bit8::of_interaction`] lays it out, for a kind whose fields the object sets: `shape`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Bit8::of_interaction`].
+    pub fn of_shape(
+        request: InteractionRequest,
+        name: &[u8],
+        shape: InteractionShape,
+    ) -> Result<Self, MessageError> {
         const EMPTY: u64 = 0;
         let name_len = u64::try_from(name.len()).unwrap_or(u64::MAX);
         if name_len > MAX_STRING {
@@ -499,25 +592,19 @@ impl Bit8 {
                 limit: MAX_STRING,
             });
         }
-        let shape = KindShape::of(request.kind);
         let gatherable = request.gatherable.unwrap_or_default();
-        let second_kind = if shape.names_kind {
-            request.kind
-        } else {
-            NO_SECOND_KIND
-        };
         let mut writer = Writer::new();
         writer
             .bytes(&request.target)
             .u64(request.target_entity)
             .u64(request.interaction)
             .u8(request.kind)
-            .u8(second_kind)
+            .u8(shape.second_kind)
             .u64(request.target_entity)
             .u32(gatherable)
             .prefixed(EMPTY)?
             .bytes(&[0; LONG_AFTER_NAME_LEN])
-            .boolean(shape.names_kind)
+            .boolean(shape.second_kind == request.kind)
             .prefixed(name_len)?
             .bytes(name);
         for _ in 1..LONG_STRINGS_11_TO_14 {
@@ -527,8 +614,9 @@ impl Bit8 {
             .f32(shape.step_15)
             .boolean(false)
             .boolean(false)
-            .bytes(&[0; LONG_COUNTERS_BEFORE_ACTION])
-            .u32(shape.action_crc)
+            .u32(shape.action.item)
+            .u8(shape.action.count)
+            .u32(shape.action.action)
             .bytes(&[0; LONG_COUNTERS_AFTER_ACTION])
             .prefixed(EMPTY)?
             .u32(0)
@@ -563,6 +651,21 @@ impl Bit8 {
             },
             &[],
         )
+    }
+
+    /// The two kind bytes of a body (steps 4 and 5): the kind and the second kind
+    /// ([`NO_SECOND_KIND`] when the body does not name its kind twice). The client writes them
+    /// from bytes `+0x30` and `+0x31` of its interaction object (`FUN_1435e7850`, build
+    /// 25810808), which the record holds at `+0x140`. `None` for an empty body or one too short.
+    pub fn kinds(&self) -> Option<[u8; 2]> {
+        let Self::Body(body) = self else {
+            return None;
+        };
+        let mut reader = Reader::new(body);
+        reader.raw_id().ok()?;
+        reader.u64().ok()?;
+        reader.u64().ok()?;
+        Some([reader.u8().ok()?, reader.u8().ok()?])
     }
 
     /// The interaction of a body; `None` for an empty one or a body too short.
@@ -611,20 +714,45 @@ impl Bit8 {
         let Self::Body(body) = self else {
             return None;
         };
-        let mut reader = Reader::new(body.get(NAME_LENGTH_AT..)?);
-        for _ in 0..LONG_STRINGS_11_TO_14 {
-            let length = usize::try_from(reader.wide_prefixed().ok()?).ok()?;
-            reader.bytes(length).ok()?;
-        }
-        reader.f32().ok()?;
-        reader.u8().ok()?;
-        reader.u8().ok()?;
+        let mut reader = Self::at_counters(body)?;
         Some(InteractionAction {
             item: reader.u32().ok()?,
             count: reader.u8().ok()?,
             action: reader.u32().ok()?,
         })
     }
+
+    /// The gear set a body names (step 31, its `u8`); `None` for an empty body or one too short.
+    ///
+    /// Observed (interaction kind 84 `EquipGearSet`): 9 in `CTF04` 61.022 s, 7 in `CTF03`
+    /// 34.350 s, 4 in `FFA_BallLightningDeath` 63.135 s, each the loadout of the 5497 that
+    /// answers it.
+    pub fn interaction_gear_set(&self) -> Option<u8> {
+        let Self::Body(body) = self else {
+            return None;
+        };
+        let mut reader = Self::at_counters(body)?;
+        reader.bytes(LONG_COUNTERS_LEN).ok()?;
+        skip_long_strings_26_to_29(&mut reader).ok()?;
+        reader.u32().ok()?;
+        reader.u8().ok()
+    }
+
+    /// The long body `body` from its step 19 on.
+    fn at_counters(body: &[u8]) -> Option<Reader<'_>> {
+        let mut reader = Reader::new(body.get(NAME_LENGTH_AT..)?);
+        skip_long_name_to_flags(&mut reader).ok()?;
+        Some(reader)
+    }
+}
+
+/// Where the homing of the attack goes in a record ([`InputRecord::homing_target`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomingTarget {
+    /// The place.
+    pub at: InputPosition,
+    /// Nobody was in reach: the place is ahead along the keys, and the body only turns to it.
+    pub along_keys: bool,
 }
 
 /// The item and the action a bit-8 body names ([`Bit8::interaction_action`]).
@@ -636,6 +764,19 @@ pub struct InteractionAction {
     pub count: u8,
     /// The CRC-32 of the lowercase action name.
     pub action: u32,
+}
+
+/// The fields of a bit-8 body that the object sets for the kinds with no one retail shape
+/// ([`Bit8::of_shape`]): the nine retail uses of [`INTERACT_WITH_ITEM_COST_KIND`] have three.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InteractionShape {
+    /// The second kind (step 5). The flag of step 10 is set when it is the kind itself (Observed:
+    /// every retail body of the kinds 53 and 76).
+    pub second_kind: u8,
+    /// The `f32` of step 15. Its meaning is Unknown.
+    pub step_15: f32,
+    /// Steps 19 to 25.
+    pub action: InteractionAction,
 }
 
 /// One record (`FUN_142a25d90`). `None` means the field is not in the record.
@@ -663,8 +804,10 @@ pub struct InputRecord {
     pub bit_6: Option<[f32; 2]>,
     /// Bit 7: the position.
     pub bit_7: Option<InputPosition>,
-    /// The group after the position (`FUN_14416eb00`): `None` for the end tag 3, else the tag and
-    /// its 17 bytes.
+    /// The climb that starts in the record (`FUN_14416eb00`, reader `FUN_14416fc40`): `None` for
+    /// the end tag 3, else its kind (0 step up, 1 vault, 2 mantle) and 17 bytes: its move, the
+    /// place the client found (x and y as `f32`, the height as `u16`), and as `u16` the length of
+    /// the top, the turn to the face and the height of the landing.
     pub after_position: Option<(u8, [u8; AFTER_POSITION_LEN])>,
     /// Bit 8.
     pub bit_8: Option<Bit8>,
@@ -676,11 +819,13 @@ pub struct InputRecord {
     pub row_3_position: Option<InputPosition>,
     /// Row 3: 16 raw bytes and a `u64` (prefix bit 8, next cursor bit).
     pub row_3_id: Option<([u8; ROW_3_RAW_LEN], u64)>,
-    /// Row 4: the gate byte (cursor bit).
+    /// Row 4: the gate byte (cursor bit), the kind of the homing's target
+    /// ([`InputRecord::homing_target`]).
     pub row_4: Option<u8>,
-    /// Row 5: a position (gate byte not 0, cursor bit).
+    /// Row 5: the place of the homing's target (gate byte not 0, cursor bit).
     pub row_5_position: Option<InputPosition>,
-    /// Row 5: the 32-byte block (gate byte not 0, next cursor bit).
+    /// Row 5: the 32-byte block, the reference of the homing's target (gate byte not 0, next
+    /// cursor bit).
     pub row_5_block: Option<[u8; ROW_5_BLOCK_LEN]>,
     /// Row 6: 8 raw bytes (prefix bit 14, cursor bit).
     pub row_6: Option<[u8; ROW_6_LEN]>,
@@ -893,6 +1038,8 @@ const ATTACK_HELD_KEY: (usize, u32) = (2, 63);
 /// `open-world/Fishing` each of its 4 presses took the pole out or put it away, 63 to 68 ms
 /// later, with no other key).
 const FISHING_TOGGLE_KEY: (usize, u32) = (4, 49);
+/// The number of the input `musicalactions_activate` (the game's input list, build 25810808).
+const MUSIC_KEY_INPUT: u32 = 227;
 /// The slot value and bit of a press of the bait window key (fishing study, run 15: each of the
 /// 4 presses with the pole out opened or closed the bait window, the state `ApplyingBait` and
 /// back).
@@ -925,6 +1072,7 @@ const SHEATHE_KEY: (usize, u32) = (6, 44);
 /// The slot value and bit of the summon mount key (the packet catalog input 26, `summon mount`).
 /// Retail, 20 mount ledgers: each press got its 5747, 5937 or 5752 within 40 ms (Mount-quest
 /// capture: 13 summons, 13 dismounts, 1 refusal); one record per press.
+#[cfg(test)]
 const SUMMON_MOUNT_KEY: (usize, u32) = (0, 26);
 /// The slot values and bits of the movement keys (`playeractions_nav.actionlist` /
 /// `playeractions_sprint.actionlist`: `ForwardNav`, `moveback`, `moveleft`, `moveright`;
@@ -1059,16 +1207,6 @@ impl InputRecord {
             .position(|number| self.input_on(*number))
     }
 
-    /// The ability key (0, 1 or 2) down in this record: pressed in it, or held from a press
-    /// before it ([`crate::ABILITY_HOLD_KEYS`]).
-    pub fn ability_key_down(&self) -> Option<usize> {
-        self.ability_key().or_else(|| {
-            crate::ABILITY_HOLD_KEYS
-                .iter()
-                .position(|number| self.input_on(*number))
-        })
-    }
-
     /// Whether the player pressed the attack key in this record: its `attack_primary`, which
     /// the press of each device sets in one record ([`crate::client_keys::ATTACK_PRESS_INPUT`]).
     pub fn attack_pressed(&self) -> bool {
@@ -1099,6 +1237,12 @@ impl InputRecord {
         self.slot_bit(FISHING_TOGGLE_KEY.0, FISHING_TOGGLE_KEY.1)
     }
 
+    /// Whether the player pressed the music key in this record: the input
+    /// `musicalactions_activate`, which starts the game's `MusicalPerformance` action.
+    pub fn music_key_pressed(&self) -> bool {
+        self.input_on(MUSIC_KEY_INPUT)
+    }
+
     /// Whether the player pressed the bait window key in this record.
     pub fn bait_window_pressed(&self) -> bool {
         self.slot_bit(BAIT_WINDOW_KEY.0, BAIT_WINDOW_KEY.1)
@@ -1108,6 +1252,18 @@ impl InputRecord {
     /// sent it only while locked on a target).
     pub fn lock_target(&self) -> Option<u64> {
         entity_of_raw_id(&self.row_3_id?.0)
+    }
+
+    /// Where the attack's homing goes in this record (rows 4 and 5), as the client found it.
+    /// Observed: `FUN_144604070` writes the kind (1 the lock's target, 2 the one it found, 3 the
+    /// way of the keys), the place and the target's reference; 5,770 inputs of five retail
+    /// recordings hold one, all of kind 2, and the place follows the creature in each record.
+    pub fn homing_target(&self) -> Option<HomingTarget> {
+        let kind = self.row_4.filter(|kind| *kind != NO_HOMING_TARGET)?;
+        Some(HomingTarget {
+            at: self.row_5_position?,
+            along_keys: kind == HOMING_TO_KEYS,
+        })
     }
 
     /// The slayer action the client starts in this record (row 1), when it starts one.
@@ -1156,18 +1312,6 @@ impl InputRecord {
         }
     }
 
-    /// Whether the autorun is on in this record: the forward navigation input is set with no
-    /// forward key. The client's `ForwardNav` is `moveforward` or the tag `AutoRun` (the virtual
-    /// input of `playeractions_nav.actionlist`), so its bit without the key is the client's
-    /// `AutoRun` tag (retail autorun capture `brim_runtoggle_spam`: from record 188 on the
-    /// records carry the forward navigation bit alone). A record with the left stick moved is
-    /// no autorun: no retail pad record shows the bit, so the stick's move stays as it was.
-    pub fn autorun_on(&self) -> bool {
-        self.slot_bit(FORWARD_NAV_KEY.0, FORWARD_NAV_KEY.1)
-            && !self.slot_bit(FORWARD_KEY.0, FORWARD_KEY.1)
-            && self.left_stick().is_none()
-    }
-
     /// Whether the player presses the walk toggle in this record.
     pub fn walk_toggle_pressed(&self) -> bool {
         self.slot_bit(WALK_TOGGLE_KEY.0, WALK_TOGGLE_KEY.1)
@@ -1195,7 +1339,8 @@ impl InputRecord {
 
     /// Whether the player presses the summon mount key in this record: a summon, or a
     /// dismount while riding.
-    pub fn summon_mount_pressed(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn summon_mount_pressed(&self) -> bool {
         self.slot_bit(SUMMON_MOUNT_KEY.0, SUMMON_MOUNT_KEY.1)
     }
 }
@@ -1209,34 +1354,6 @@ pub struct AttackKeyBits {
     pub held: bool,
     /// The key's release.
     pub released: bool,
-}
-
-impl AttackKeyBits {
-    /// Whether the key goes down in this record, `down` before it: its press, or the first
-    /// record that holds it since its last release (a press record the server did not read).
-    /// Live 2026-11-17: the press reader then read `musicnote_chord_1` (168), which a
-    /// controller's trigger press does not set (94 releases and 5 presses of one controller
-    /// player, no attack started); this hold rule read such a press one record late. The press
-    /// reader now reads the input both devices set ([`InputRecord::attack_pressed`]).
-    pub const fn goes_down(self, down: bool) -> bool {
-        self.pressed || (self.held && !down)
-    }
-
-    /// Whether the key is down after this record, `down` before it: up after its release, down
-    /// after its press or hold.
-    pub const fn down_after(self, down: bool) -> bool {
-        !self.released && (self.pressed || self.held || down)
-    }
-
-    /// Whether this record holds the key as the client's action lists test it: its
-    /// `attack_primary` (the press) or its `attack_primary_hold` input is on
-    /// (`Attack_Heavy_NotHeld` and `CanAttack_Light_LifeStaff` are both off). The hold input
-    /// can go off while the button stays down (Observed, live 2026-12-03 00:23:47 UTC, a life
-    /// staff: `fishing_primary_hold` was on in every record of a 39-record hold,
-    /// `attack_primary_hold` in one of them).
-    pub const fn held_now(self) -> bool {
-        self.pressed || self.held
-    }
 }
 
 /// The movement keys of one input record.
@@ -1295,6 +1412,17 @@ impl InputRecord {
         };
         record.mask = record.mask_of_fields(Carried::default());
         record
+    }
+
+    /// This record locked on the target with the raw id `target`, at the point `point` of its
+    /// body: the flag bit that gates row 3, and the row (Observed: `own/target-lock-test`, in
+    /// each frame while the lock is on; the row's number is the target's facet entity).
+    #[must_use]
+    pub fn locked_on(mut self, target: [u8; RAW_ID_LEN], point: InputPosition) -> Self {
+        self.bit_0 = Some(self.bit_0.unwrap_or_default() | 1 << PREFIX_ROW_3);
+        self.row_3_position = Some(point);
+        self.row_3_id = Some((target, facet_of_raw_id(&target)));
+        self
     }
 
     /// Record `counter` of a client whose controls are `controls` after its record `before`,
@@ -1369,6 +1497,25 @@ impl InputRecord {
         rule.apply(&mut self.row_16, &before.row_16);
     }
 
+    /// Leaves out every row that `layout` does not hold.
+    fn keep_rows(&mut self, layout: RowLayout) {
+        self.row_1 = self.row_1.filter(|_| layout.row_1);
+        self.row_2 = self.row_2.filter(|_| layout.row_2);
+        self.row_3_position = self.row_3_position.filter(|_| layout.row_3_position);
+        self.row_3_id = self.row_3_id.filter(|_| layout.row_3_id);
+        self.row_4 = self.row_4.filter(|_| layout.row_4);
+        self.row_5_position = self.row_5_position.filter(|_| layout.row_5_position);
+        self.row_5_block = self.row_5_block.filter(|_| layout.row_5_block);
+        self.row_6 = self.row_6.filter(|_| layout.row_6);
+        self.row_10 = self.row_10.filter(|_| layout.row_10);
+        self.row_11 = self.row_11.filter(|_| layout.row_11);
+        self.row_12 = self.row_12.filter(|_| layout.row_12);
+        self.row_13 = self.row_13.filter(|_| layout.row_13);
+        self.row_14 = self.row_14.filter(|_| layout.row_14);
+        self.row_15 = self.row_15.filter(|_| layout.row_15);
+        self.row_16 = self.row_16.filter(|_| layout.row_16);
+    }
+
     /// Which fixed fields (mask bits 0 to 8) the record holds.
     fn fixed_present(&self) -> [bool; FIXED_BITS as usize] {
         [
@@ -1440,28 +1587,6 @@ impl ClientInputMsg {
         }
     }
 
-    /// A light attack of a keyboard player at `position`: the attack key's press in the record
-    /// of counter `counter`, its release in the next, newest first, as the client sends them
-    /// ([`ClientControls::slots_after`]).
-    pub fn attack(position: InputPosition, counter: u16) -> Self {
-        let rest = ClientControls::default();
-        let attacking = rest.clone().with_keys(&[ClientKey::Attack]);
-        let record = |counter, slots| InputRecord {
-            mask: 1 << BIT_7,
-            u16_after_mask: counter,
-            bit_7: Some(position),
-            slots,
-            ..InputRecord::default()
-        };
-        Self {
-            records: vec![
-                record(counter.wrapping_add(1), rest.slots_after(&attacking)),
-                record(counter, attacking.slots_after(&rest)),
-            ],
-            ..Self::default()
-        }
-    }
-
     /// The same input with the interaction `interaction` (bit 8) in its first record: the
     /// client sends its interaction in every input until the interaction ends.
     #[must_use]
@@ -1473,22 +1598,13 @@ impl ClientInputMsg {
         self
     }
 
-    /// The same input with the view `view` (yaw and pitch, bit 6) in every record: the client
-    /// looks that way.
-    #[must_use]
-    pub fn looking(mut self, view: [f32; 2]) -> Self {
-        for record in &mut self.records {
-            record.mask |= 1 << BIT_6;
-            record.bit_6 = Some(view);
-        }
-        self
-    }
-
     /// An input of the full records `records` (newest first, the counters falling by one), as
     /// the client writes it (the copy rule, module text): each record leaves out the fields
     /// equal to those of the record before it, the first record those equal to the cleared
     /// record's, and each mask names the fields left in. It holds at most
-    /// [`MAX_HISTORY_RECORDS`] records: older ones are not sent.
+    /// [`MAX_HISTORY_RECORDS`] records: older ones are not sent. A full record can hold rows
+    /// copied from an older one that its prefix or gate turns off; they are not written, as the
+    /// client's reader `FUN_142a26d30` reads a row only when they turn it on.
     pub fn history(records: Vec<InputRecord>) -> Self {
         let mut written = Vec::with_capacity(records.len().min(MAX_HISTORY_RECORDS));
         let mut carried = Carried::default();
@@ -1503,6 +1619,7 @@ impl ClientInputMsg {
             if let Some(gate) = record.row_4 {
                 carried.gate = gate;
             }
+            record.keep_rows(RowLayout::new(record.mask, carried.prefix, carried.gate));
             written.push(record);
             before = full;
         }
@@ -1529,24 +1646,23 @@ impl ClientInputMsg {
         filled
     }
 
+    /// The records as the client sends them, newest first, each after the one before it on the
+    /// wire (the part of the body after the record count): what the client's record reader
+    /// `FUN_142a26d30` reads, one record after another.
+    pub fn records_bytes(&self) -> Result<Vec<u8>, MessageError> {
+        let mut writer = Writer::new();
+        let mut carried = Carried::default();
+        for record in &self.records {
+            record.write(&mut writer, &mut carried)?;
+        }
+        Ok(writer.finish())
+    }
+
     /// The newest position: that of the first record that has one. The client sends the newest
     /// record first (the counter after the mask falls by one per record in the live capture);
     /// the later records repeat older inputs.
     pub fn newest_position(&self) -> Option<InputPosition> {
         self.records.iter().find_map(|record| record.bit_7)
-    }
-
-    /// The newest position, the two view values (bit 6) and the counter (`u16` after the mask,
-    /// the client's own clock: one record per frame step, input note: 34 ms apart, median) of the
-    /// same record: the client's camera point, its yaw and pitch, and when it was. The counter is
-    /// that record's, not the newest record's: 3% of retail inputs (762 of 23,932, newchar
-    /// capture) have a newest record without a position, and timing their older position by the
-    /// newer counter made the camera look still, then too fast (live 2026-09-18: the body
-    /// estimate flipped by 1.87 m between two inputs and moves were refused).
-    pub fn newest_view(&self) -> Option<(InputPosition, Option<[f32; 2]>, u16)> {
-        self.records
-            .iter()
-            .find_map(|record| Some((record.bit_7?, record.bit_6, record.u16_after_mask)))
     }
 
     /// The interaction of the first record that carries one.
@@ -1578,6 +1694,16 @@ impl ClientInputMsg {
             bit_8.interaction_action()
         })
     }
+
+    /// The gear set of the interaction of [`ClientInputMsg::interaction`]
+    /// ([`Bit8::interaction_gear_set`]).
+    pub fn interaction_gear_set(&self) -> Option<u8> {
+        self.records.iter().find_map(|record| {
+            let bit_8 = record.bit_8.as_ref()?;
+            bit_8.interaction()?;
+            bit_8.interaction_gear_set()
+        })
+    }
 }
 
 impl BodyCodec for ClientInputMsg {
@@ -1591,11 +1717,7 @@ impl BodyCodec for ClientInputMsg {
             count: u64::try_from(self.records.len()).unwrap_or(u64::MAX),
             limit: u64::from(u8::MAX),
         })?;
-        writer.u8(count);
-        let mut carried = Carried::default();
-        for record in &self.records {
-            record.write(&mut writer, &mut carried)?;
-        }
+        writer.u8(count).bytes(&self.records_bytes()?);
         Ok(writer.finish())
     }
 
@@ -2049,19 +2171,9 @@ fn read_long_body<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MessageError>
     skip_string(reader)?;
     reader.bytes(LONG_AFTER_NAME_LEN)?;
     reader.boolean()?;
-    for _ in 0..LONG_STRINGS_11_TO_14 {
-        skip_string(reader)?;
-    }
-    reader.f32()?;
-    if reader.boolean()? {
-        reader.bytes(LONG_VECTORS_LEN)?;
-    }
-    reader.boolean()?;
+    skip_long_name_to_flags(reader)?;
     reader.bytes(LONG_COUNTERS_LEN)?;
-    reader.prefixed()?;
-    reader.u32()?;
-    reader.prefixed()?;
-    skip_string(reader)?;
+    skip_long_strings_26_to_29(reader)?;
     reader.bytes(LONG_STEPS_30_31_LEN)?;
     reader.boolean()?;
     reader.u32()?;
@@ -2070,6 +2182,27 @@ fn read_long_body<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MessageError>
     reader.boolean()?;
     let used = before - reader.remaining();
     Ok(&start[..used])
+}
+
+/// Steps 11 to 18 of a long body: four strings, an `f32`, the flagged vectors and a flag.
+fn skip_long_name_to_flags(reader: &mut Reader<'_>) -> Result<(), MessageError> {
+    for _ in 0..LONG_STRINGS_11_TO_14 {
+        skip_string(reader)?;
+    }
+    reader.f32()?;
+    if reader.boolean()? {
+        reader.bytes(LONG_VECTORS_LEN)?;
+    }
+    reader.boolean()?;
+    Ok(())
+}
+
+/// Steps 26 to 29 of a long body: an integer, a `u32`, an integer and a string.
+fn skip_long_strings_26_to_29(reader: &mut Reader<'_>) -> Result<(), MessageError> {
+    reader.prefixed()?;
+    reader.u32()?;
+    reader.prefixed()?;
+    skip_string(reader)
 }
 
 /// A retail input of three records, for tests: one input of a shared retail capture of an
@@ -2255,24 +2388,10 @@ mod tests {
         let mut values = [0_u64; 10];
         values[6] = 1 << 18;
         assert_eq!(with_slots(values).ability_key(), Some(0));
-        assert_eq!(with_slots(values).ability_key_down(), Some(0));
         let mut values = [0_u64; 10];
         values[2] = 1 << 11;
         assert_eq!(with_slots(values).ability_key(), Some(2));
         assert_eq!(with_slots([0; 10]).ability_key(), None);
-        assert_eq!(with_slots([0; 10]).ability_key_down(), None);
-    }
-
-    #[test]
-    fn a_held_ability_key_is_down_and_not_pressed() {
-        // Input 332 (key 2 held) is value 5 bit 12; 39 (key 1 held) is value 0 bit 39.
-        let mut values = [0_u64; 10];
-        values[5] = 1 << 12;
-        assert_eq!(with_slots(values).ability_key(), None);
-        assert_eq!(with_slots(values).ability_key_down(), Some(1));
-        let mut values = [0_u64; 10];
-        values[0] = 1 << 39;
-        assert_eq!(with_slots(values).ability_key_down(), Some(0));
     }
 
     /// A record with the retail slot values `values`.
@@ -2428,26 +2547,6 @@ mod tests {
                 ..MoveKeys::default()
             }
         );
-        assert!(running.autorun_on());
-        assert!(!standing_with(PRESS).autorun_on());
-    }
-
-    #[test]
-    fn the_forward_key_is_no_autorun() {
-        // Newchar capture: every record with the forward key carries the forward navigation bit.
-        const FORWARD_HELD: [u64; 10] = [0x4000, 0, 0, 0, 0, 0, 0x1_0000_0000, 0, 0, 0];
-        let held = standing_with(FORWARD_HELD);
-        assert!(held.move_keys().forward);
-        assert!(!held.autorun_on());
-    }
-
-    #[test]
-    fn a_moved_left_stick_is_no_autorun() {
-        const FULL_FORWARD: u8 = 255;
-        let mut stick = standing_with(AUTORUN);
-        stick.slots.bytes[LEFT_STICK_BYTES[1]] = FULL_FORWARD;
-        assert!(stick.left_stick().is_some());
-        assert!(!stick.autorun_on());
     }
 
     #[test]
@@ -2732,31 +2831,6 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_view_carries_the_counter_of_its_own_record() {
-        const NEWEST: u16 = 41;
-        const WITH_POSITION: u16 = 40;
-        let input = ClientInputMsg {
-            records: vec![
-                InputRecord {
-                    u16_after_mask: NEWEST,
-                    ..InputRecord::default()
-                },
-                InputRecord {
-                    u16_after_mask: WITH_POSITION,
-                    bit_7: Some(position()),
-                    bit_6: Some([1.0, 0.5]),
-                    ..InputRecord::default()
-                },
-            ],
-            ..ClientInputMsg::default()
-        };
-        assert_eq!(
-            input.newest_view(),
-            Some((position(), Some([1.0, 0.5]), WITH_POSITION))
-        );
-    }
-
-    #[test]
     fn the_newest_position_is_that_of_the_first_record() {
         let older = InputPosition::from_metres(1.0, 2.0, 3.0).expect("finite");
         let input = ClientInputMsg {
@@ -2835,17 +2909,55 @@ mod tests {
     }
 
     #[test]
-    fn an_attack_input_presses_then_releases_newest_first() {
-        const COUNTER: u16 = 40;
-        let input = ClientInputMsg::attack(position(), COUNTER);
-        let decoded = ClientInputMsg::decode(&input.encode().expect("encode")).expect("decode");
-        assert_eq!(decoded, input);
-        assert_eq!(decoded.newest_position(), Some(position()));
-        let [release, press] = decoded.records.as_slice() else {
-            panic!("two records");
+    fn the_homing_rows_name_the_place_the_attack_goes_to() {
+        const FOUND: u8 = 2;
+        let at = InputPosition::from_metres(11_368.0, 5_187.3, 52.2).expect("a finite place");
+        let homes = |kind: u8| InputRecord {
+            row_4: Some(kind),
+            row_5_position: Some(at),
+            ..InputRecord::default()
         };
-        assert!(press.attack_pressed() && press.u16_after_mask == COUNTER);
-        assert!(release.attack_released() && release.u16_after_mask == COUNTER + 1);
+        for (kind, along_keys) in [(FOUND, false), (HOMING_TO_KEYS, true)] {
+            let target = HomingTarget { at, along_keys };
+            assert_eq!(homes(kind).homing_target(), Some(target));
+        }
+        assert_eq!(homes(NO_HOMING_TARGET).homing_target(), None);
+        let no_place = InputRecord {
+            row_5_position: None,
+            ..homes(FOUND)
+        };
+        assert_eq!(no_place.homing_target(), None);
+    }
+
+    #[test]
+    fn a_locked_record_reads_back_in_a_history_with_records_that_are_not_locked() {
+        const TARGET: [u8; RAW_ID_LEN] = [0x32; RAW_ID_LEN];
+        let point = InputPosition::from_metres(7_362.9, 5_324.4, 73.2).expect("a finite place");
+        let rest = ClientControls::new(InputDevice::Keys);
+        let free = |counter| InputRecord::of_controls(counter, &rest, &rest);
+        let locked = |counter| free(counter).locked_on(TARGET, point);
+        // The flag bit says whether a record is locked: without it the row is not on the wire,
+        // and the copied one means nothing.
+        let row_of = |record: &InputRecord| {
+            let flags = record.bit_0.expect("each record has its flags");
+            (flags & 1 << PREFIX_ROW_3 != 0).then_some((record.row_3_position, record.row_3_id))
+        };
+        for records in [
+            vec![locked(3), locked(2), free(1)],
+            vec![free(3), locked(2)],
+        ] {
+            let rows: Vec<_> = records.iter().map(row_of).collect();
+            let input = ClientInputMsg::history(records);
+            let read = ClientInputMsg::decode(&input.encode().expect("encodes")).expect("reads");
+            let filled = read.filled_records();
+            let read_rows: Vec<_> = filled.iter().map(row_of).collect();
+            assert_eq!(read_rows, rows);
+        }
+        assert_eq!(
+            locked(1).row_3_id,
+            Some((TARGET, 0x3232_3232_3232_3232)),
+            "the number is the facet entity"
+        );
     }
 
     #[test]
@@ -2918,27 +3030,14 @@ mod tests {
     }
 
     #[test]
-    fn a_looking_input_carries_its_view_in_every_record() {
-        const VIEW: [f32; 2] = [1.5, -0.25];
-        let input = ClientInputMsg::attack(position(), 1).looking(VIEW);
-        let decoded = ClientInputMsg::decode(&input.encode().expect("encode")).expect("decode");
-        assert!(
-            decoded
-                .records
-                .iter()
-                .all(|record| record.bit_6 == Some(VIEW))
-        );
-        assert_eq!(
-            decoded.newest_view().and_then(|(_, view, _)| view),
-            Some(VIEW)
-        );
-    }
-
-    #[test]
     fn the_height_maps_from_minus_100_to_1000() {
         let low = InputPosition::from_metres(0.0, 0.0, INPUT_Z_MIN).expect("finite");
         let high = InputPosition::from_metres(0.0, 0.0, INPUT_Z_MAX).expect("finite");
         assert_eq!((low.z_raw, high.z_raw), (0, u16::MAX));
+        assert_eq!((low.z(), high.z()), (INPUT_Z_MIN, INPUT_Z_MAX));
+        // Dividing by 65535 instead of multiplying by its f32 reciprocal gives 0x4231_f044.
+        let pos10 = InputPosition { z_raw: 8608, ..low };
+        assert_eq!(pos10.z().to_bits(), 0x4231_f040);
         assert!((position().z() - Z).abs() < HEIGHT_STEP_M);
         assert_eq!(InputPosition::from_metres(f32::NAN, 0.0, 0.0), None);
     }
@@ -3035,10 +3134,13 @@ mod tests {
         );
         const STONE_BEAR: u32 = 0xe861_084d;
         const ADD_STONE_BEAR: u32 = 0x2b33_9e09;
-        const USE_KIND: u8 = 53;
         const ONE: u8 = 1;
+        const CIRCLE_KIND: u8 = 76;
         let bit_8 = Bit8::Body(hex::decode(RETAIL).expect("hex"));
-        assert_eq!(bit_8.interaction().expect("a request").kind, USE_KIND);
+        assert_eq!(
+            bit_8.interaction().expect("a request").kind,
+            INTERACT_WITH_ITEM_COST_KIND
+        );
         assert_eq!(
             bit_8.interaction_name().as_deref(),
             Some(&b"@ui_outpost_rush_summoning_circle"[..])
@@ -3054,8 +3156,47 @@ mod tests {
         let Bit8::Body(body) = &bit_8 else {
             unreachable!("a body")
         };
+        let built = Bit8::of_shape(
+            bit_8.interaction().expect("a request"),
+            &bit_8.interaction_name().expect("a name"),
+            InteractionShape {
+                second_kind: CIRCLE_KIND,
+                step_15: 1.0,
+                action: bit_8.interaction_action().expect("an action"),
+            },
+        );
+        assert_eq!(built, Ok(Bit8::Body(with_facet_entity_again(body))));
         let cut = Bit8::Body(body[..NAME_LENGTH_AT].to_vec());
         assert_eq!(cut.interaction_action(), None, "too short for the action");
+        assert_eq!(
+            cut.interaction_gear_set(),
+            None,
+            "too short for the gear set"
+        );
+    }
+
+    #[test]
+    fn a_gear_set_interaction_names_its_loadout() {
+        // Retail kind 84: `CTF04` 61.022 s (answered with 5497 loadout 9) and
+        // `FFA_BallLightningDeath` 63.135 s (loadout 4), all 130 bytes of each.
+        const HEAD: &str = concat!(
+            "32f1c7bf51d631e161795362a28827bfe131d651bfc7f13277094d741332f9d35400d2a12281bce481bf",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000000000000000000000",
+        );
+        const TAIL: &str = "0000000000000000000000000000000000000000000000";
+        const EQUIP_GEAR_SET: u8 = 84;
+        for (steps_30_31, gear_set) in [("0000000009", 9), ("790f02d504", 4)] {
+            let bytes = hex::decode(format!("{HEAD}{steps_30_31}{TAIL}")).expect("hex");
+            let bit_8 = Bit8::Body(bytes.clone());
+            assert_eq!(
+                bit_8.interaction().map(|request| request.kind),
+                Some(EQUIP_GEAR_SET)
+            );
+            assert_eq!(bit_8.interaction_gear_set(), Some(gear_set));
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(read_long_body(&mut reader).expect("a body"), bytes);
+        }
     }
 
     #[test]
@@ -3073,6 +3214,12 @@ mod tests {
         assert_eq!(request.kind, GATHER_KIND);
         assert_eq!(request.target_entity, 0x5489_ec38_c63e_125b);
         assert_eq!(request.gatherable, Some(SINGLE_STONE), "SingleStone");
+        assert_eq!(
+            Bit8::Body(RETAIL_START.to_vec()).kinds(),
+            Some([GATHER_KIND, GATHER_KIND]),
+            "a gather names its kind twice"
+        );
+        assert_eq!(Bit8::Empty.kinds(), None);
         let cut = Bit8::Body(RETAIL_START[..40].to_vec())
             .interaction()
             .expect("a request");
@@ -3406,38 +3553,6 @@ mod tests {
     /// Live 2026-11-17: a pad player's body did not walk on the server; the client sends a
     /// pad's move as the left stick's scaled bytes, which the keys' default leaves at rest.
     #[test]
-    fn the_attack_key_goes_down_at_its_press_or_its_first_hold() {
-        const PRESS: AttackKeyBits = AttackKeyBits {
-            pressed: true,
-            held: false,
-            released: false,
-        };
-        const HOLD: AttackKeyBits = AttackKeyBits {
-            pressed: false,
-            held: true,
-            released: false,
-        };
-        const RELEASE: AttackKeyBits = AttackKeyBits {
-            pressed: false,
-            held: false,
-            released: true,
-        };
-        assert!(PRESS.goes_down(false) && PRESS.goes_down(true));
-        assert!(HOLD.goes_down(false), "a controller's trigger");
-        assert!(!HOLD.goes_down(true), "a key held since its press");
-        assert!(PRESS.down_after(false) && HOLD.down_after(false));
-        assert!(!RELEASE.down_after(true));
-        assert!(AttackKeyBits::default().down_after(true));
-        assert!(!AttackKeyBits::default().down_after(false));
-        assert!(PRESS.held_now() && HOLD.held_now());
-        assert!(
-            !AttackKeyBits::default().held_now(),
-            "a record of a held key without its hold input"
-        );
-        assert!(!RELEASE.held_now());
-    }
-
-    #[test]
     fn the_left_stick_reads_its_scaled_bytes_and_rest_is_none() {
         const FULL_FORWARD: u8 = 255;
         const HALF_LEFT: u8 = 64;
@@ -3626,6 +3741,51 @@ mod tests {
         assert_eq!(
             (filled.row_4, filled.row_5_block),
             (newer.row_4, newer.row_5_block)
+        );
+    }
+
+    /// Live 2026-12-27 record 1973: gate 0, but row 5 copied from a record with a homing
+    /// target. Writing that one record stopped the player's script.
+    #[test]
+    fn a_record_that_holds_the_rows_of_an_older_gate_is_written_without_them() {
+        let newer = InputRecord {
+            row_4: Some(GATE),
+            row_5_position: Some(position()),
+            row_5_block: Some([9; ROW_5_BLOCK_LEN]),
+            ..InputRecord::frame(
+                2,
+                INPUT_FRAME_S,
+                [0.5, 0.25],
+                position(),
+                &ClientControls::default(),
+                &ClientControls::default(),
+            )
+        };
+        let older = InputRecord {
+            u16_after_mask: 1,
+            row_4: Some(0),
+            row_5_position: None,
+            row_5_block: None,
+            ..newer.clone()
+        };
+        let read = ClientInputMsg::decode(
+            &ClientInputMsg::history(vec![newer.clone(), older])
+                .encode()
+                .expect("encode"),
+        )
+        .expect("decode");
+        let filled = read.filled_records()[1].clone();
+        assert_eq!(
+            (filled.row_4, filled.row_5_position, filled.row_5_block),
+            (Some(0), newer.row_5_position, newer.row_5_block)
+        );
+        let alone = ClientInputMsg::history(vec![filled]);
+        let written = &ClientInputMsg::decode(&alone.encode().expect("encode"))
+            .expect("decode")
+            .records[0];
+        assert_eq!(
+            (written.row_4, written.row_5_position, written.row_5_block),
+            (None, None, None)
         );
     }
 

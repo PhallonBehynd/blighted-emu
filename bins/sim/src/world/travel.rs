@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Travel (run 15 travel study, scripts in `local-data/scratch-work/run15/travel`): fast travel to
-//! a landmark or a home, unstuck, the map marker, the respawn points a player binds (an inn, a
-//! respawn camp), territory discovery, door passes, and the house plot and furniture calls.
+//! Travel (run 15 travel study,
+//! `blighted-emu-research/notes/scratch-work/run15/travel/REPORT.md`): fast travel to a landmark
+//! or a home, unstuck, the map marker, the respawn points a player binds (an inn, a respawn camp),
+//! territory discovery, door passes, and the house plot and furniture calls.
 //!
 //! Retail order and timing, from the captures:
 //! - A fast travel (3713 to a landmark, 3712 to a home) channels [`TravelRules::channel_ms`]; the
@@ -20,8 +21,7 @@
 //!   ([`on_floor`]), not one in the air over it. It is denied (2774) while dead, while one runs, on
 //!   cooldown, or without breadcrumbs, with the cooldown left. A failed move ends the cooldown
 //!   (retail asked again 54 s after one and was accepted). The player kneels while it waits and
-//!   may not interact, and stands up at the move (the lists' `Unstuck_Teleport` reads the wait,
-//!   [`super::cage`]).
+//!   may not interact, and stands up at the move (the script reads the wait).
 //! - A map marker (2728) comes back as the waypoints state (4321) in the next bundle.
 //! - Binding a respawn camp (interaction 73) demolishes the player's own camp (6760, every one of
 //!   8 retail binds; its entity goes and the save forgets it) and is accepted (3743), and its
@@ -33,7 +33,8 @@
 //!   ([`nw_world::door_frames`]); a war gate's door the same way in the gate's frame, only for the
 //!   gate's own side while it stands ([`super::siege_structures`]).
 //!
-//! The run 15 travel2 study (`local-data/scratch-work/run15/travel2`) adds:
+//! The run 15 travel2 study (`blighted-emu-research/notes/scratch-work/run15/travel2/REPORT.md`)
+//! adds:
 //! - The player's travel states after its card, and again after each change: the player time
 //!   (3290), the housing state (2768) with its owned houses, the home points (3652) its respawn
 //!   screen lists (the bound inn, the houses, the placed camp) and the camping state (1292).
@@ -69,8 +70,9 @@ use nw_bus::{
     Point, StoredPoint,
 };
 use nw_content::camps::default_camp;
+use nw_content::character_points::PROPERTY_TAX_BONUS;
 use nw_content::progression::{AZOTH_PROGRESSION, CAMPING_PROGRESSION};
-use nw_content::respawn_points::nearest_respawn_point;
+use nw_content::town_props::PlotDoors;
 use nw_messages::facet::component as player_component;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::travel::{
@@ -95,9 +97,11 @@ use crate::charting::CHART_EVENT;
 use crate::objectives::Event;
 use crate::travel_rules::{HousingRules, ShrinePoint, TravelRules};
 
+use super::bag_gather::{interaction_enabled, interactor_target};
 use super::camp_raids::CAMP_LOST_COOLDOWN_MS;
 use super::camps::{
-    APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, placed_deployables,
+    APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, NO_DEPLOYABLES,
+    placed_deployables,
 };
 use super::dungeon_respawns::{DungeonPoint, ReachedPoint, dungeon_home_state};
 use super::fort_gates::FortGatePass;
@@ -105,7 +109,6 @@ use super::gear::ItemReason;
 use super::housing_states::{HouseViews, decoration_points, house_decoration};
 use super::quest_objects::gain_experience;
 use super::siege_structures::GateDoor;
-use super::statics::{interaction_enabled, interactor_target};
 use super::wallet::CoinReason;
 use super::{Body, Placement, Player, SimWorld, Vitals, gather_answer, send_now, unix_ns};
 use nw_world::door_frames::DoorFrame;
@@ -198,8 +201,22 @@ const PLACEMENT_PLACED: u8 = 0;
 const PLACEMENT_REFUSED: u8 = 1;
 /// The second number of 441 (0 in all 5 retail answers).
 const PLACEMENT_VALUE: u32 = 0;
+
+/// The 441 to player `number`: its structure was `placed` or refused.
+fn placement_answer(number: u64, placed: bool) -> ServerMessage {
+    ServerMessage::Travel(TravelServerMsg::PlacementResults {
+        header: header(BUILDER_COMPONENT, number),
+        result: if placed {
+            PLACEMENT_PLACED
+        } else {
+            PLACEMENT_REFUSED
+        },
+        value: PLACEMENT_VALUE,
+    })
+}
+
 /// The status of a refused interaction (the crafting station's refusal).
-const INTERACTION_REFUSED: u8 = 2;
+pub(super) const INTERACTION_REFUSED: u8 = 2;
 /// How far above its breadcrumb's floor an unstuck puts the player, which then falls onto it.
 /// Observed (13 retail landings on the open world, `local-data/scratch-work/overnight-2026-11-29/
 /// unstuck/`): each landed on the player's own earlier place, 0.00 to 0.17 m above the level's
@@ -304,6 +321,11 @@ struct Channel {
     facing: Option<f32>,
     /// When the channel ends (sim milliseconds).
     due_ms: u64,
+    /// Until when its client's movement does not end it ([`CONFIRM_PRESS_MS`]).
+    held_until_ms: u64,
+    /// It plays the game's own travel animation, not an unstuck's kneel
+    /// ([`crate::config::CombatConfig::travel_animation`]).
+    own_animation: bool,
     /// What it is for.
     purpose: Purpose,
 }
@@ -345,6 +367,8 @@ pub(super) struct TravelState {
     plot: Option<[u8; RAW_ID_LEN]>,
     /// The plot of the house the player is in.
     inside: Option<[u8; RAW_ID_LEN]>,
+    /// The house it logged in inside: its client loads into it after the own card.
+    login_inside_due: bool,
     /// The states its client does not have yet.
     due: StatesDue,
     /// Its placed camp's entity in this sim.
@@ -372,16 +396,22 @@ pub(super) struct TravelState {
 }
 
 impl TravelState {
-    /// The state of a player with the saved state `saved`: its marker goes out after its card.
     /// The inn the player is bound to (its capital's entity id).
     pub(super) const fn bound_inn(&self) -> Option<u64> {
         self.saved.inn
     }
 
-    /// The client's house and home point lists go on above `versions` (0 for none).
+    /// The state of a player with the saved state `saved`: its marker goes out after its card,
+    /// and it is inside the own house it was inside. The client's house and home point lists go
+    /// on above `versions` (0 for none).
     pub(super) fn of(saved: PlayerTravel, versions: ListVersions) -> Self {
+        let inside = saved
+            .inside_home
+            .filter(|plot| saved.homes.iter().any(|home| &home.plot == plot));
         Self {
             waypoint_due: saved.waypoint.is_some(),
+            plot: inside,
+            inside,
             saved,
             due: StatesDue::ALL,
             houses_version: versions.houses.max(FIRST_VERSION),
@@ -441,9 +471,10 @@ impl TravelState {
     }
 
     /// What a save or a handoff carries: a camp that is not built yet stays out
-    /// ([`CampBuild`]).
+    /// ([`CampBuild`]), and the house it is in only when it is its own.
     pub(super) fn carried(&self) -> PlayerTravel {
         let mut carried = self.saved.clone();
+        carried.inside_home = self.inside.filter(|plot| self.home(plot).is_some());
         if self.camp_build.is_some() {
             carried.placed_camp = None;
         }
@@ -455,9 +486,9 @@ impl TravelState {
         self.due.camping = true;
     }
 
-    /// Its camp fell to a raid: the save and the home points forget it, and the camping state
-    /// goes out ([`super::camp_raids`]).
-    pub(super) fn camp_fell(&mut self) {
+    /// Its camp fell to a raid ([`super::camp_raids`]) or went before it was built: the save and
+    /// the home points forget it, and the camping state goes out.
+    pub(super) fn forget_placed_camp(&mut self) {
         self.saved.placed_camp = None;
         self.due.camping = true;
         self.due.homes = true;
@@ -469,7 +500,7 @@ impl TravelState {
     pub(super) fn camp_lost(&mut self, unix_ms: u64) {
         self.camp_lost_ms = Some(unix_ms);
         self.due.camping = true;
-        self.builder_changed(placed_deployables(false));
+        self.builder_changed(placed_deployables(NO_DEPLOYABLES));
     }
 
     /// The builder state changes by `change`: its set slots go out with the next travel states.
@@ -513,8 +544,24 @@ impl TravelState {
     pub(super) const fn fast_travel_channels(&self) -> bool {
         matches!(
             self.channel,
+            Some(
+                Channel {
+                    purpose: Purpose::Teleporter,
+                    ..
+                } | Channel {
+                    own_animation: true,
+                    ..
+                }
+            )
+        )
+    }
+
+    /// The channel plays the game's own travel animation on foot too.
+    pub(super) const fn own_animation(&self) -> bool {
+        matches!(
+            self.channel,
             Some(Channel {
-                purpose: Purpose::Teleporter,
+                own_animation: true,
                 ..
             })
         )
@@ -531,6 +578,12 @@ impl TravelState {
         self.inside
     }
 
+    /// A login: a player inside its house loads into it after its card (retail
+    /// `login_into_an_expired_upkeep_house`: 3951 and 3696, 0.4 to 0.7 s after the login).
+    pub(super) const fn logged_in(&mut self) {
+        self.login_inside_due = self.inside.is_some();
+    }
+
     /// The plot of its last housing interaction.
     pub(super) const fn plot(&self) -> Option<[u8; RAW_ID_LEN]> {
         self.plot
@@ -541,7 +594,7 @@ impl TravelState {
         self.due.housing = true;
     }
 
-    fn home(&self, plot: &[u8; RAW_ID_LEN]) -> Option<&OwnedHome> {
+    pub(super) fn home(&self, plot: &[u8; RAW_ID_LEN]) -> Option<&OwnedHome> {
         self.saved.homes.iter().find(|home| &home.plot == plot)
     }
 
@@ -626,6 +679,39 @@ fn home_ref(home: &OwnedHome) -> PlotRef {
     }
 }
 
+/// How near a house plot's card stands to the kept place of a house for it to be its plot,
+/// metres (the places are the same up to rounding).
+const HOME_CARD_REACH_M: f32 = 1.0;
+
+/// Local add-on: gives each house of `saved` the id that the card at its place has now. A card's
+/// id comes from its row in the table of the town props, so a rebuilt table gives the same house
+/// another id (player report 2026-12-29: the own house offered the purchase again). A house
+/// without a card at its place keeps its id. How many changed.
+fn rebind_homes(saved: &mut PlayerTravel, cards: &[([u8; RAW_ID_LEN], Position)]) -> usize {
+    let mut changed = 0;
+    let inside = saved.inside_home;
+    for home in &mut saved.homes {
+        let at = position_of(home.position);
+        let Some((id, _)) = cards
+            .iter()
+            .find(|(_, place)| place.horizontal_distance(at) <= HOME_CARD_REACH_M)
+        else {
+            continue;
+        };
+        if home.plot == *id {
+            continue;
+        }
+        if inside == Some(home.plot) {
+            saved.inside_home = Some(*id);
+        }
+        home.plot = *id;
+        home.record.plot_facet = id_of_raw(id);
+        home.record.plot_extra = 0;
+        changed += 1;
+    }
+    changed
+}
+
 /// The facet entity of the plot of `home`.
 fn home_facet(home: &OwnedHome) -> u64 {
     if home.record.plot_facet == 0 {
@@ -670,6 +756,12 @@ const HOUSES_AGAIN_MS: [u64; 3] = [5_000, 20_000, 60_000];
 /// Local add-on: how far the left stick is pushed (0 to 1) before it counts as walking for a
 /// fast travel's channel.
 const STICK_WALKS_FROM: f32 = 0.3;
+/// Local add-on: how long after its start a fast travel's channel is not ended by movement. A
+/// pad confirms the travel on the map with its jump button and points with its left stick, and
+/// that press comes in with the first records of the channel: 9 of the 17 channels that movement
+/// ended live (2026-12-26 to 12-28) ended 26 to 52 ms after their start (the user, 2026-12-28:
+/// a travel fails with a controller and works with mouse and keyboard).
+const CONFIRM_PRESS_MS: u64 = 600;
 
 /// Whether the left stick at `stick` (right, forward) is pushed far enough to walk.
 fn stick_walks([right, forward]: [f32; 2]) -> bool {
@@ -717,13 +809,14 @@ impl SimWorld {
                     .content
                     .travel
                     .discovered_achievement(u32::from(landmark.territory))
-                    .is_none_or(|achievement| {
-                        self.world.get::<Player>(entity).is_some_and(|player| {
-                            player
-                                .flow
-                                .has_achievement(&self.achievement_rules, achievement)
-                        })
-                    });
+                    .is_none_or(|achievement| self.holds_achievement(entity, achievement))
+                    // A charted place is known, too: `!shrines` charts without a discovery (user
+                    // report 2026-12-28).
+                    || self
+                        .content
+                        .charting
+                        .charted_achievement(u32::from(landmark.territory))
+                        .is_some_and(|achievement| self.holds_achievement(entity, achievement));
                 match found.filter(|_| discovered) {
                     Some(([x, y, z], territory)) => {
                         let to = Position { x, y, z };
@@ -753,7 +846,8 @@ impl SimWorld {
                 // player that enters the house stands.
                 let home = home.map(|(at, ready)| {
                     (
-                        self.house_spot(&plot.id, true).map_or(at, |(spot, _)| spot),
+                        self.house_spot(&plot.id, at, true)
+                            .map_or(at, |(spot, _)| spot),
                         ready,
                     )
                 });
@@ -803,7 +897,7 @@ impl SimWorld {
                 if !plot.is_none() {
                     self.move_through_house_door(entity, false, now_ms);
                 }
-                self.exit_plot(entity, number, &plot);
+                self.exit_plot(entity, &plot);
             }
             TravelClientMsg::BuyHome { .. } => self.buy_home(entity, number),
             TravelClientMsg::AbandonHome { .. } => self.abandon_home(entity, number),
@@ -827,7 +921,13 @@ impl SimWorld {
                 self.remove_all_furniture(entity, number, now_ms);
             }
             TravelClientMsg::PlaceStructure { placement, .. } => {
-                self.place_camp(entity, number, &placement, now_ms);
+                match self.place_siege_weapon(entity, &placement, now_ms) {
+                    Some(placed) => {
+                        let answer = placement_answer(number, placed);
+                        self.send_travel(entity, &[answer]);
+                    }
+                    None => self.place_camp(entity, number, &placement, now_ms),
+                }
             }
             TravelClientMsg::InteractHousingItem { index, .. } => {
                 self.use_housing_item(entity, Some(index));
@@ -843,14 +943,6 @@ impl SimWorld {
                     type_index = call.type_index(),
                     "travel call"
                 );
-                // Player report 2026-12-25: a camp's ghost shows and goes at once.
-                if let Some(player) = self.world.get::<Player>(entity) {
-                    tracing::info!(
-                        player = number,
-                        keys = ?player.slayer.recent_keys().collect::<Vec<_>>(),
-                        "the client left the placing of a camp"
-                    );
-                }
             }
         }
     }
@@ -935,8 +1027,8 @@ impl SimWorld {
     }
 
     /// [`Self::start_channel`] facing `facing` at the end, from `now_ms` to `due_ms`. A fast
-    /// travel (not a teleporter) gets a rider off its mount and starts the kneel (the lists'
-    /// `FastTravel` reads the channel, [`super::cage`]) with an unstuck's accept
+    /// travel (not a teleporter) gets a rider off its mount and starts the kneel (the script
+    /// reads the channel) with an unstuck's accept
     /// (3980, the channel's wait): the client plays its kneel for that accept (live 2026-11-08,
     /// before the sim sent any unstuck pose), and not for the channel flag of the housing state,
     /// though the flag reached it (client trace: `FUN_14359ed60` set the fast travel teleporting
@@ -960,6 +1052,8 @@ impl SimWorld {
             to,
             facing,
             due_ms,
+            held_until_ms: now_ms.saturating_add(CONFIRM_PRESS_MS),
+            own_animation: self.combat.travel_animation,
             purpose,
         };
         let started = self
@@ -985,13 +1079,15 @@ impl SimWorld {
             if purpose != Purpose::Teleporter {
                 self.mount_fast_travel(entity, now_ms);
                 self.kneel_down(entity);
-                self.send_travel(
-                    entity,
-                    &[ServerMessage::Travel(TravelServerMsg::UnstuckAccepted {
-                        header: header(component::UNSTUCK, number),
-                        delay_ns: due_ms.saturating_sub(now_ms).saturating_mul(NS_PER_MS),
-                    })],
-                );
+                if !self.combat.travel_animation {
+                    self.send_travel(
+                        entity,
+                        &[ServerMessage::Travel(TravelServerMsg::UnstuckAccepted {
+                            header: header(component::UNSTUCK, number),
+                            delay_ns: due_ms.saturating_sub(now_ms).saturating_mul(NS_PER_MS),
+                        })],
+                    );
+                }
             }
         } else {
             tracing::info!(player = number, dead, encumbered, "fast travel refused");
@@ -1029,11 +1125,14 @@ impl SimWorld {
 
     /// The channel of a fast travel (not a teleporter's) of player `number` (`entity`) ended,
     /// arrived or cancelled: it may interact again and stands still ([`interaction_enabled`]; the
-    /// lists end the kneel with the channel, [`super::cage`]), and its client's unstuck kneel
+    /// script ends the kneel with the channel), and its client's unstuck kneel
     /// ends (2190). Inferred for a cancel: no retail capture cancels a channel.
     fn end_kneel(&mut self, entity: Entity, number: u64, purpose: Purpose) {
         if purpose != Purpose::Teleporter {
             self.stand_up(entity);
+            if self.combat.travel_animation {
+                return;
+            }
             self.send_travel(
                 entity,
                 &[ServerMessage::Travel(TravelServerMsg::UnstuckCompleted {
@@ -1044,7 +1143,7 @@ impl SimWorld {
     }
 
     /// Player `entity` kneels and may not interact until it stands up ([`interaction_enabled`];
-    /// the lists play the kneel, [`super::cage`]).
+    /// the script plays the kneel).
     fn kneel_down(&mut self, entity: Entity) {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.extra_members.push(interaction_enabled(false));
@@ -1112,15 +1211,18 @@ impl SimWorld {
         effects + self.attribute_effect_sum(entity, |rule| rule.encumbrance) + f64::from(worn)
     }
 
-    /// Sets the carry bonus of every player's gear, which its own bag state shows, and opens the
-    /// free gear sets of a player who has their level.
+    /// Sets the carry bonus of every player's gear, which its own bag state shows, and the share
+    /// of its limit its bag weighs, which slows it above 1, and opens the free gear sets of a
+    /// player who has their level.
     pub(super) fn refresh_carry_bonuses(&mut self) {
         let players: Vec<Entity> = self.by_connection.values().copied().collect();
         for entity in players {
             // Weights of a few thousand, never below 0 (no effect takes encumbrance away).
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let bonus = self.carry_bonus(entity).max(0.0).floor() as u32;
+            let bag_share = self.encumbrance_share(entity);
             if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                player.status_effects.bag_share = bag_share;
                 let shown_level = self.content.progression.shown_level_of(player.experience);
                 let Some(gear) = player.gear.as_mut() else {
                     continue;
@@ -1140,7 +1242,7 @@ impl SimWorld {
 
     /// Whether the bag of `entity` weighs more than the player's encumbrance limit
     /// (`eCanFastTravelToSettlementResults_IsEncumbered`).
-    fn encumbered(&self, entity: Entity) -> bool {
+    pub(super) fn encumbered(&self, entity: Entity) -> bool {
         self.encumbrance_share(entity) > FULL_ENCUMBRANCE
     }
 
@@ -1161,18 +1263,25 @@ impl SimWorld {
     /// player: a movement key or a clear push of the left stick (a pad's stick seldom rests at
     /// its exact middle, live 2026-12-23: two channels of a player that stood still ended one
     /// tick after their start) cancels a fast travel's channel.
-    pub fn travel_input(&mut self, connection: &ConnectionRef, records: &[InputRecord]) {
+    pub fn travel_input(
+        &mut self,
+        connection: &ConnectionRef,
+        records: &[InputRecord],
+        now_ms: u64,
+    ) {
         let Some(&entity) = self.by_connection.get(connection) else {
             return;
         };
-        let Some((number, channeling)) = self
-            .world
-            .get::<Player>(entity)
-            .map(|player| (player.number, player.travel.channel.is_some()))
-        else {
+        let Some((number, channeling)) = self.world.get::<Player>(entity).map(|player| {
+            let channel = player.travel.channel.as_ref();
+            (
+                player.number,
+                channel.is_some_and(|channel| now_ms >= channel.held_until_ms),
+            )
+        }) else {
             return;
         };
-        let moving = records.iter().any(|record| {
+        let moved = records.iter().find(|record| {
             let keys = record.move_keys();
             keys.forward
                 || keys.back
@@ -1181,8 +1290,8 @@ impl SimWorld {
                 || keys.jump
                 || record.left_stick().is_some_and(stick_walks)
         });
-        if channeling && moving {
-            let record = records.last();
+        if channeling && moved.is_some() {
+            let record = moved;
             tracing::info!(
                 player = number,
                 keys = ?record.map(InputRecord::move_keys),
@@ -1264,9 +1373,14 @@ impl SimWorld {
         let ground = &*self.ground;
         let mut channels = Vec::new();
         let mut unstucks = Vec::new();
+        let mut homecomings = Vec::new();
         let mut query = self.world.query::<(Entity, &mut Player, &Vitals)>();
         for (entity, mut player, vitals) in query.iter_mut(&mut self.world) {
             let number = player.number;
+            if player.travel.login_inside_due && player.own_card_sent {
+                player.travel.login_inside_due = false;
+                homecomings.push((entity, number));
+            }
             if !vitals.health.is_dead()
                 && let Some(at) = player.last_grounded
                 && on_floor(ground, at)
@@ -1317,6 +1431,9 @@ impl SimWorld {
         }
         for (entity, number, target) in unstucks {
             self.complete_unstuck(entity, number, target, now_ms);
+        }
+        for (entity, number) in homecomings {
+            self.send_loading_screen(entity, number);
         }
     }
 
@@ -1465,11 +1582,7 @@ impl SimWorld {
             self.send_travel(entity, &[housing(number, fast_travel_failed)]);
             return;
         }
-        let loading = ServerMessage::TeleportWithLoadingScreen(TeleportWithLoadingScreenMsg {
-            header: header(player_component::PLAYER, number),
-            flag: LOADING_SCREEN,
-        });
-        self.send_travel(entity, &[loading, housing(number, fast_travel_completed)]);
+        self.send_loading_screen(entity, number);
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             // The places behind the player are far away now.
             player.travel.breadcrumbs.clear();
@@ -1489,6 +1602,20 @@ impl SimWorld {
             .map_or(0, |(currency, player)| {
                 player.masteries.experience(currency)
             })
+    }
+
+    /// Adds `azoth` to the azoth balance of player `entity`, up to its cap.
+    pub(super) fn give_azoth(&mut self, entity: Entity, azoth: u32) {
+        let progression = &self.content.progression;
+        let Some(currency) = progression.categorical(AZOTH_PROGRESSION).cloned() else {
+            return;
+        };
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            let balance = player.masteries.experience(&currency);
+            player
+                .masteries
+                .set(&currency, balance.saturating_add(azoth));
+        }
     }
 
     /// Takes `azoth` from the azoth balance of `entity`: `false` (nothing taken) when it has
@@ -1586,6 +1713,15 @@ impl SimWorld {
         );
     }
 
+    /// Whether player `entity` holds `achievement`.
+    fn holds_achievement(&self, entity: Entity, achievement: &str) -> bool {
+        self.world.get::<Player>(entity).is_some_and(|player| {
+            player
+                .flow
+                .has_achievement(&self.achievement_rules, achievement)
+        })
+    }
+
     /// Player `entity` entered territory `territory`: a discoverable one is discovered (its
     /// `DiscoveredAchievement`); `true` when this entry discovered it.
     pub(super) fn discover_territory(&mut self, entity: Entity, territory: u16) -> bool {
@@ -1611,8 +1747,7 @@ impl SimWorld {
     }
 
     /// Player `entity` came into territory `territory`: a town or outpost it was not in before
-    /// gives it the town's fast travel point, and the home points go out again
-    /// ([`crate::retail_home_points`]).
+    /// gives it the town's fast travel point, and the home points go out again.
     pub(super) fn visit_town(&mut self, entity: Entity, territory: u16) {
         if !self.content.travel.is_town(territory) {
             return;
@@ -1793,7 +1928,9 @@ impl SimWorld {
                     player.travel.due.camping = true;
                     player.travel.due.homes = true;
                     if had_camp {
-                        player.travel.builder_changed(placed_deployables(false));
+                        player
+                            .travel
+                            .builder_changed(placed_deployables(NO_DEPLOYABLES));
                     }
                 }
                 let demolish = ServerMessage::Travel(TravelServerMsg::DemolishCamp {
@@ -1858,17 +1995,15 @@ impl SimWorld {
                     }
                 }
             }
-            // The purchase screen gets the plot's house info at once: Observed, retail sent 3692
-            // 5 to 10 ms after accepting each of 4 purchase screens (`house_purchase`,
-            // `buy_house_in_corinth` twice, `Hive house plot`) and before the client's 3700.
-            kind::HOUSING_PURCHASE => {
+            // The purchase screen and the enter screen get the plot's house info at once: Observed,
+            // retail sent 3692 5 to 10 ms after accepting each of 4 purchase screens
+            // (`house_purchase`, `buy_house_in_corinth` twice, `Hive house plot`) and before the
+            // client's 3700, and 4 to 7 ms after each of 7 enter screens. The enter screen shows
+            // its list and its enter button only when they come (BlightedEmu 1ad5d62d).
+            kind::HOUSING_PURCHASE | kind::HOUSING_ENTER => {
                 self.note_plot(entity, request.target);
                 self.send_travel(entity, &[accepted]);
                 self.plot_info(entity, number);
-            }
-            kind::HOUSING_ENTER => {
-                self.note_plot(entity, request.target);
-                self.send_travel(entity, &[accepted]);
             }
             kind::HOUSING_QUICK_ENTER => {
                 self.note_plot(entity, request.target);
@@ -1886,10 +2021,31 @@ impl SimWorld {
         true
     }
 
+    /// The places inside and in front of the house on `plot` of a player at `near`: the plot's own
+    /// enter and exit points ([`PlotDoors`]), else those of the house the server places there.
+    /// Every plot has the first ones, also those that the client spawns itself (Brimstone Sands).
+    fn house_places(
+        &self,
+        plot: &[u8; RAW_ID_LEN],
+        near: Position,
+    ) -> Option<([f32; 3], [f32; 3])> {
+        self.content
+            .travel
+            .plot(id_of_raw(plot), [near.x, near.y, near.z])
+            .and_then(|plot| self.content.town_props.plot_doors(plot.position))
+            .map(|doors: &PlotDoors| (doors.enter, doors.exit))
+            .or_else(|| super::town_props::house_spots(&self.content.town_props, plot))
+    }
+
     /// Where a player that enters (`enter`) or leaves the house on `plot` stands, and the yaw it
     /// faces: into the house, or away from it. `None` for a plot without known places.
-    fn house_spot(&self, plot: &[u8; RAW_ID_LEN], enter: bool) -> Option<(Position, f32)> {
-        let (inside, outside) = super::town_props::house_spots(&self.content.town_props, plot)?;
+    fn house_spot(
+        &self,
+        plot: &[u8; RAW_ID_LEN],
+        near: Position,
+        enter: bool,
+    ) -> Option<(Position, f32)> {
+        let (inside, outside) = self.house_places(plot, near)?;
         let (from, to) = if enter {
             (outside, inside)
         } else {
@@ -1911,7 +2067,14 @@ impl SimWorld {
         else {
             return;
         };
-        let Some((to, facing)) = self.house_spot(&plot, enter) else {
+        let Some(near) = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+        else {
+            return;
+        };
+        let Some((to, facing)) = self.house_spot(&plot, near, enter) else {
             tracing::info!(?plot, enter, "a house without a known place at its door");
             return;
         };
@@ -1933,8 +2096,8 @@ impl SimWorld {
         let at = self.world.get::<Body>(entity)?.motion.position();
         let homes = &self.world.get::<Player>(entity)?.travel.saved.homes;
         homes.iter().map(|home| home.plot).find(|plot| {
-            super::town_props::house_spots(&self.content.town_props, plot).is_some_and(
-                |(inside, outside)| {
+            self.house_places(plot, at)
+                .is_some_and(|(inside, outside)| {
                     let into = [inside[0] - outside[0], inside[1] - outside[1]];
                     let from = [
                         at.x - f32::midpoint(inside[0], outside[0]),
@@ -1943,9 +2106,37 @@ impl SimWorld {
                     let near = (at.x - inside[0]).hypot(at.y - inside[1]) <= HOUSE_ROOMS_M;
                     let level = (at.z - inside[2]).abs() <= HOUSE_FLOORS_M;
                     near && level && into[0].mul_add(from[0], into[1] * from[1]) > 0.0
-                },
-            )
+                })
         })
+    }
+
+    /// The houses of player `entity` get the ids their plots have now ([`rebind_homes`]).
+    pub(super) fn rebind_own_homes(&mut self, entity: Entity) {
+        let has_homes = self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| !player.travel.saved.homes.is_empty());
+        if !has_homes {
+            return;
+        }
+        let cards = super::town_props::plot_cards(&self.content.town_props, |id| {
+            self.stations.place_of(id)
+        });
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let changed = rebind_homes(&mut player.travel.saved, &cards);
+        if changed > 0 {
+            player.travel.inside = player.travel.saved.inside_home;
+            player.travel.plot = player.travel.inside;
+            player.travel.due.housing = true;
+            player.travel.due.homes = true;
+            tracing::info!(
+                player = player.number,
+                changed,
+                "own houses found again by their places"
+            );
+        }
     }
 
     /// Player `entity` is in the own house it logged in inside of ([`Self::own_house_around`]).
@@ -2006,23 +2197,28 @@ impl SimWorld {
             player.travel.inside = player.travel.plot;
             player.travel.due.housing = true;
         }
-        self.send_plot_transition(entity, number);
+        self.send_loading_screen(entity, number);
     }
 
-    /// Player `number` leaves the house it is in; an empty plot (outside one) changes nothing.
-    fn exit_plot(&mut self, entity: Entity, number: u64, plot: &PlotRef) {
-        if plot.is_none() {
+    /// The player leaves the house it is in; outside one nothing changes. The client may name no
+    /// plot. Observed: 5 of 11 retail leaves name none (`Hive house plot` 1782815139593,
+    /// `enter_into_a_disabled_house` 1783297553299), the state goes out 0.1 s later, and a
+    /// loading screen comes only with the next entry
+    fn exit_plot(&mut self, entity: Entity, plot: &PlotRef) {
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        if player.travel.inside.is_none() {
             return;
         }
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            player.travel.named_home(plot);
-            player.travel.inside = None;
-            player.travel.due.housing = true;
-        }
-        self.send_plot_transition(entity, number);
+        player.travel.named_home(plot);
+        player.travel.inside = None;
+        player.travel.due.housing = true;
     }
 
-    fn send_plot_transition(&mut self, entity: Entity, number: u64) {
+    /// The client's loading screen and the end of the channel, ahead of a move: the client
+    /// stops its records until the level of the new place is in.
+    pub(super) fn send_loading_screen(&mut self, entity: Entity, number: u64) {
         let loading = ServerMessage::TeleportWithLoadingScreen(TeleportWithLoadingScreenMsg {
             header: header(player_component::PLAYER, number),
             flag: LOADING_SCREEN,
@@ -2190,21 +2386,41 @@ impl SimWorld {
         player.travel.due.camping = true;
     }
 
+    /// The weekly tax of the home of player `entity` on `plot`, less what its property tax
+    /// cards of the home's territory take off; `None` without such a home.
+    fn home_tax(&self, entity: Entity, plot: &PlotRef) -> Option<u32> {
+        let rules = &self.content.travel;
+        let record = &self
+            .world
+            .get::<Player>(entity)?
+            .travel
+            .home(&plot.id)?
+            .record;
+        let tax = rules
+            .housing
+            .tax(rules.house_type_of_crc(record.house_type)?);
+        let area = u32::from(record.territory);
+        let territory = self.content.charting.territory_of(area).unwrap_or(area);
+        let share = self.standing_bonus_in(entity, &territory.to_string(), PROPERTY_TAX_BONUS);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a share of a u32, never below 0"
+        )]
+        let less = (f64::from(tax) * (1.0 - share)).round() as u32;
+        Some(less)
+    }
+
     fn pay_taxes(&mut self, entity: Entity, number: u64, plot: &PlotRef) {
         let unix_ms = self.unix_ms();
-        let rules = &self.content.travel;
+        let tax = self.home_tax(entity, plot).map(u64::from);
         let paid = self
             .world
             .get_mut::<Player>(entity)
             .is_some_and(|mut player| {
-                let Some(house_type) = player
-                    .travel
-                    .home(&plot.id)
-                    .and_then(|home| rules.house_type_of_crc(home.record.house_type))
-                else {
+                let Some(tax) = tax else {
                     return false;
                 };
-                let tax = u64::from(rules.housing.tax(house_type));
                 if player.coins < tax {
                     return false;
                 }
@@ -2229,15 +2445,10 @@ impl SimWorld {
 
     /// Player `number` asks for the taxes due on its home on `plot` (3694; retail 31 ms later).
     fn taxes_due(&mut self, entity: Entity, number: u64, plot: &PlotRef) {
-        let rules = &self.content.travel;
-        let amount = self
-            .world
-            .get_mut::<Player>(entity)
-            .and_then(|mut player| {
-                let house_type = player.travel.named_home(plot)?.record.house_type;
-                rules.house_type_of_crc(house_type)
-            })
-            .map_or(0, |house_type| rules.housing.tax(house_type));
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.travel.named_home(plot);
+        }
+        let amount = self.home_tax(entity, plot).unwrap_or_default();
         self.send_travel(
             entity,
             &[ServerMessage::Travel(TravelServerMsg::TaxesDue {
@@ -2358,7 +2569,7 @@ impl SimWorld {
     }
 
     /// The home of the house `entity` is in, when it owns it.
-    fn owned_home_inside(&self, entity: Entity) -> Option<[u8; RAW_ID_LEN]> {
+    pub(super) fn owned_home_inside(&self, entity: Entity) -> Option<[u8; RAW_ID_LEN]> {
         let player = self.world.get::<Player>(entity)?;
         let plot = player.travel.inside?;
         player.travel.home(&plot).map(|_| plot)
@@ -2632,15 +2843,7 @@ impl SimWorld {
                 self.start_camp_build(entity, &costs, now_ms);
             }
         }
-        answers.push(ServerMessage::Travel(TravelServerMsg::PlacementResults {
-            header: header(BUILDER_COMPONENT, number),
-            result: if placed.is_ok() {
-                PLACEMENT_PLACED
-            } else {
-                PLACEMENT_REFUSED
-            },
-            value: PLACEMENT_VALUE,
-        }));
+        answers.push(placement_answer(number, placed.is_ok()));
         self.send_travel(entity, &answers);
     }
 
@@ -2671,9 +2874,10 @@ impl SimWorld {
             .iter()
             .find(|home| home_ref(home).facet == point)
             .map(|home| {
+                let at = position_of(home.position);
                 let Position { x, y, z } = self
-                    .house_spot(&home.plot, true)
-                    .map_or_else(|| position_of(home.position), |(spot, _)| spot);
+                    .house_spot(&home.plot, at, true)
+                    .map_or(at, |(spot, _)| spot);
                 [x, y, z]
             })
     }
@@ -2689,7 +2893,7 @@ impl SimWorld {
                     .travel
                     .visited_town_points(&saved.visited_towns)
                     .iter()
-                    .any(|town| town.entity == point)
+                    .any(|town| town.point.entity == point)
         })
     }
 
@@ -2706,12 +2910,15 @@ impl SimWorld {
     }
 
     /// The respawn place nearest `died_at` (horizontally) that player `entity` knows: the
-    /// Observed open-world respawn points ([`nearest_respawn_point`]) and its start beach's
+    /// level's own ([`TravelRules::nearest_respawn_point`]) and its start beach's
     /// watchtower while that is one of its home points ([`Self::start_beach_point`]). A discord
     /// report: a new character that died on the Windsward beach came back at the nearest
     /// open-world point, an outpost 970 m away, while its own respawn list held the beach.
     pub(super) fn nearest_known_respawn(&self, entity: Entity, died_at: Position) -> [f32; 3] {
-        let open_world = nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
+        let open_world = self
+            .content
+            .travel
+            .nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
         let distance = |[x, y, _]: [f32; 3]| (x - died_at.x).hypot(y - died_at.y);
         self.start_beach_point(entity)
             .map(StartBeach::home_position)
@@ -2789,7 +2996,9 @@ impl SimWorld {
 /// The housing state of `travel` at `unix_ms` with the furniture of `rules`: retail's channeling
 /// flag alone without a house; with houses, the purchase flag and the owned houses (each with
 /// its trophies and decoration score, [`house_decoration`]); inside a house, the plot and the
-/// house entity, and in another player's house its owner.
+/// house entity, and in another player's house its owner. A preview is a plot with no house entity:
+/// the client's `RequestEnterPlot(-1)` names none (`FUN_14359a0e0`), and retail states a plot so
+/// once its house is given up (Observed: `Hive house plot` 1782815139359)
 fn housing_state(travel: &TravelState, rules: &TravelRules, unix_ms: u64) -> PlayerHousingState {
     let homes = &travel.saved.homes;
     let houses = homes
@@ -2821,13 +3030,16 @@ fn housing_state(travel: &TravelState, rules: &TravelRules, unix_ms: u64) -> Pla
     let visit = travel.inside.and(travel.houses.visit());
     let inside = match visit {
         Some(visit) => Some((visit.plot_facet, visit.house_data_facet)),
-        None => travel
-            .inside
-            .and_then(|plot| travel.home(&plot))
-            .map(|home| (home_ref(home).facet, home.record.house_data_facet)),
+        None => travel.inside.map(|plot| {
+            travel
+                .home(&plot)
+                .map_or((id_of_raw(&plot), NO_PHASED_ENTITY), |home| {
+                    (home_ref(home).facet, home.record.house_data_facet)
+                })
+        }),
     };
-    // A visitor without a house of its own is phased too (Inferred: no capture shows one).
-    let phased = owned || travel.houses.visit().is_some();
+    // A player at a plot without a house of its own is phased too (Inferred: no capture shows one).
+    let phased = owned || travel.plot.is_some();
     PlayerHousingState {
         has_purchased_house: owned.then_some(true),
         owned_houses: owned.then_some(FullList {
@@ -2887,14 +3099,10 @@ fn home_state(
             }
         };
     let inn = saved.inn.and_then(|inn| {
-        // An inn's name (`@NN_InnName`) is retail's for its point; the level data does not carry
-        // it ([`crate::retail_home_points::INN_POINTS`]).
         let position = rules.spawn_point(inn)?;
         Some(point(
             inn,
-            crate::retail_home_points::inn_name(position)
-                .map(|name| name.as_bytes().to_vec())
-                .unwrap_or_default(),
+            rules.respawn_name(inn).as_bytes().to_vec(),
             position,
             rules.inn_cooldown_ms.saturating_mul(NS_PER_MS),
             inn_cooldown_end_ns(saved.inn_recalled_ms, rules.inn_cooldown_ms),
@@ -2982,10 +3190,10 @@ fn home_state(
         .into_iter()
         .map(|town| {
             point(
-                town.entity,
+                town.point.entity,
                 TOWN_POINT_NAME.to_vec(),
-                town.position,
-                town.cooldown_ns,
+                town.point.position,
+                town.point.cooldown_ns(),
                 0,
                 home_point_kind::TOWN,
             )
@@ -3052,11 +3260,19 @@ mod tests {
     use nw_formats::objectstream::lowercase_crc32;
     use nw_messages::travel::LandmarkRef;
     use nw_messages::{InputPosition, InteractionValidatedMsg};
-    use nw_world::travel_slices::{HousingPlot, Teleporter};
+    use nw_world::metadata::OUTPOST_LANDMARK_TYPE;
+    use nw_world::records::Landmark;
+    use nw_world::settlements::settlement_storage;
+    use nw_world::travel_slices::{HousingPlot, RespawnPoint, Teleporter};
 
     use super::*;
     use crate::player_content::PlayerContent;
+    use crate::trading_post::{Settlement, Settlements};
+    use crate::travel_rules::tests::respawn_rules;
     use crate::travel_rules::{Furniture, HouseType, TravelLandmark, TravelRules};
+    use crate::world::gear::Gear;
+    use crate::world::gear::tests::{BACKSTORY, CHARACTER, kits};
+    use crate::world::housing_states;
     use crate::world::level_flow::AchievementRules;
     use crate::world::tests::{NOW, connection, join, messages_to, tick, world_with_spawns};
     use nw_content::progression::{Mastery, Progression, ProgressionSource};
@@ -3105,6 +3321,9 @@ mod tests {
     const BED: &str = "House_HousingItem_Bed_Settler_Bed02_C";
     const BED_INDEX: u32 = 1;
     const BED_POINTS: f64 = 0.12;
+    /// A storage chest (`HousingTags` `OnFloor+IsStorage+LimiterStorage`) and its made-up index.
+    const CHEST: &str = "House_HousingItem_Storage_T1_ChestOldLog";
+    const CHEST_INDEX: u32 = 2;
     /// A teleporter capital (the MB watchtower GUID) and where it goes.
     const TELEPORTER_GUID: &str = "f6593b66-abc3-7460-7a4d-5afaeb8b2620";
     const TELEPORTER_ID: u64 = 0x8c14_619c_4048_5243;
@@ -3151,15 +3370,28 @@ mod tests {
                 position: HERE,
                 house_type: TIER_2.to_owned(),
             }],
-            HashMap::from([(
-                BED_INDEX,
-                Furniture {
-                    item_id: BED.to_owned(),
-                    ranking_points: BED_POINTS,
-                    duplicate_limit: None,
-                    trophy_effect: None,
-                },
-            )]),
+            HashMap::from([
+                (
+                    BED_INDEX,
+                    Furniture {
+                        item_id: BED.to_owned(),
+                        ranking_points: BED_POINTS,
+                        duplicate_limit: None,
+                        trophy_effect: None,
+                        storage: false,
+                    },
+                ),
+                (
+                    CHEST_INDEX,
+                    Furniture {
+                        item_id: CHEST.to_owned(),
+                        ranking_points: BED_POINTS,
+                        duplicate_limit: None,
+                        trophy_effect: None,
+                        storage: true,
+                    },
+                ),
+            ]),
         )
         .with_teleporters(&[Teleporter {
             capital: TELEPORTER_GUID.to_owned(),
@@ -3422,6 +3654,17 @@ mod tests {
         world.travel_input(
             &connection(PLAYER),
             &[InputRecord::of_controls(1, &running(), &standing())],
+            NOW + CONFIRM_PRESS_MS - 1,
+        );
+        assert_eq!(
+            interactions(&mut world),
+            [false],
+            "the press that confirmed the travel on the map does not end it"
+        );
+        world.travel_input(
+            &connection(PLAYER),
+            &[InputRecord::of_controls(1, &running(), &standing())],
+            NOW + CONFIRM_PRESS_MS,
         );
         assert_eq!(
             interactions(&mut world),
@@ -3534,6 +3777,41 @@ mod tests {
         );
         let progression = world.departures()[0].progression.clone().expect("saved");
         assert!(progression.achievements.contains(&DISCOVERED_BIT));
+    }
+
+    /// User report 2026-12-28: `!shrines` had charted the shrine 40295 without discovering it, and
+    /// every fast travel there failed.
+    #[test]
+    fn a_charted_shrine_is_travelled_to_without_its_discovery() {
+        const CHARTED: &str = "Charted_40406";
+        const CHARTED_BIT: u32 = 4;
+        let mut world = world();
+        Arc::make_mut(&mut world.content).charting = crate::charting::ChartRules::build(
+            [(u32::from(HIDDEN_TERRITORY), CHARTED.to_owned())],
+            [],
+            &[],
+        );
+        world.achievement_rules = AchievementRules::of(
+            &AchievementIndexes::build([
+                (DISCOVERED.to_owned(), DISCOVERED_BIT),
+                (CHARTED.to_owned(), CHARTED_BIT),
+            ]),
+            &[],
+        );
+        call(&mut world, landmark(HIDDEN_TERRITORY), NOW);
+        assert!(matches!(
+            travel_answers(&mut world, NOW + 1).as_slice(),
+            [TravelServerMsg::FastTravelFailed { .. }]
+        ));
+        let entity = entity(&mut world);
+        let rules = world.achievement_rules.clone();
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.flow.set_achievement(&rules, CHARTED);
+        call(&mut world, landmark(HIDDEN_TERRITORY), NOW + 2);
+        assert!(matches!(
+            travel_answers(&mut world, NOW + 3).as_slice(),
+            [TravelServerMsg::UnstuckAccepted { .. }]
+        ));
     }
 
     #[test]
@@ -3896,9 +4174,8 @@ mod tests {
         );
     }
 
-    /// The channel is the fact the lists' `FastTravel` reads (`IfFastTravelTeleporting`): its
-    /// fragment plays the unstuck's kneel ([`nw_sim_core::cage_runner`]'s played fragments), as
-    /// the server sent it before the runner (the user's call of 2026-11-08), not the retail
+    /// The channel is a fact the script reads (`IfFastTravelTeleporting`): it plays the
+    /// unstuck's kneel, as the server sent it before the script (the user's call of 2026-11-08), not the retail
     /// `FastTravel` sequence (wire `05`) that did not play live.
     #[test]
     fn a_fast_travel_channel_plays_the_unstuck_s_kneel_in_the_own_state() {
@@ -3907,6 +4184,8 @@ mod tests {
                 to: at,
                 facing: None,
                 due_ms,
+                held_until_ms: 0,
+                own_animation: false,
                 purpose: Purpose::Inn,
             });
         });
@@ -3920,68 +4199,31 @@ mod tests {
         );
     }
 
-    /// With both tests true (as the client had them until 2026-12-25) the two kneels take
-    /// turns; with the unstuck's alone one kneel runs through.
     #[test]
-    fn one_kneel_runs_through_a_fast_travel() {
-        use crate::world::tests::{camera_record, runner_world, standing};
-        let starts = |purpose: Purpose, asked: bool| {
-            let mut world = runner_world();
-            join(&mut world, 1, 0.0);
-            let a = connection(1);
-            let entity = world.by_connection[&a];
-            let at = world
-                .world
-                .get::<Body>(entity)
-                .expect("body")
-                .motion
-                .position();
-            {
-                let mut player = world.world.get_mut::<Player>(entity).expect("player");
-                let due_ms = NOW + 60_000;
-                player.travel.channel = Some(Channel {
-                    to: at,
-                    facing: None,
-                    due_ms,
-                    purpose,
-                });
-                player.travel.unstuck_due_ms = asked.then_some(due_ms);
-            }
-            let view = nw_messages::LookDir {
-                yaw: 0.0,
-                pitch: 0.3,
-            };
-            let (mut now, mut last, mut starts) = (NOW, Vec::new(), 0_u32);
-            for counter in 40..100_u16 {
-                let keys = standing();
-                let _ = world.move_from_input(
-                    &a,
-                    &[camera_record(counter, at, view, [0.0; 2], &keys, &keys)],
-                    now,
-                );
-                now += 33;
-                let _ = tick(&mut world, now);
-                let player = world.world.get::<Player>(entity).expect("player");
-                let kneels: Vec<String> = world
-                    .cage_runner
-                    .running_names(player.slayer.cage_state())
-                    .into_iter()
-                    .filter(|name| matches!(*name, "FastTravel" | "Unstuck_Teleport"))
-                    .map(str::to_owned)
-                    .collect();
-                if kneels != last {
-                    starts += u32::from(!kneels.is_empty());
-                    last = kneels;
-                }
-            }
-            (starts, last)
-        };
-        let both = starts(Purpose::Teleporter, true);
-        println!("kneel starts in 2 s with both tests true: {both:?}");
-        assert_eq!(
-            starts(Purpose::Inn, false),
-            (1, vec!["Unstuck_Teleport".to_owned()])
+    fn a_travel_with_its_own_animation_plays_the_game_s_sequence_and_no_unstuck() {
+        let sequences = own_sequences_while(|travel, at, due_ms| {
+            travel.channel = Some(Channel {
+                to: at,
+                facing: None,
+                due_ms,
+                held_until_ms: 0,
+                own_animation: true,
+                purpose: Purpose::Inn,
+            });
+            assert!(travel.fast_travel_channels() && !travel.unstuck_due());
+        });
+        assert!(
+            sequences.contains(&FAST_TRAVEL_SEQUENCE_BYTES.to_vec()),
+            "{sequences:?}"
         );
+        assert!(
+            !sequences.contains(&KNEEL_SEQUENCE_BYTES.to_vec()),
+            "{sequences:?}"
+        );
+        let mut world = world();
+        world.combat.travel_animation = true;
+        call(&mut world, landmark(SHRINE_TERRITORY), NOW);
+        assert!(travel_answers(&mut world, NOW + CHANNEL_MS - 1).is_empty());
     }
 
     /// Prints what the own states hold in each tick of a kneel (live 2026-12-25: its sound
@@ -4008,6 +4250,8 @@ mod tests {
                     to: at,
                     facing: None,
                     due_ms: NOW + 60_000,
+                    held_until_ms: 0,
+                    own_animation: false,
                     purpose: Purpose::Inn,
                 });
             }
@@ -4060,7 +4304,8 @@ mod tests {
         const FRAME_MS: u64 = 33;
         const WAIT_MS: u64 = 10_000;
         let mut world = runner_world();
-        join(&mut world, 1, 0.0);
+        // inside the level: at x 0 a step west leaves it
+        join(&mut world, 1, crate::world::tests::CELL_M / 2.0);
         let a = connection(1);
         let entity = world.by_connection[&a];
         let at = world
@@ -4319,7 +4564,11 @@ mod tests {
         // The client's repeats of the press are no second pass, and its input records carry the
         // camera's place, which moves nobody (live 2026-11-29: the body went to the camera).
         world.interact(&connection(PLAYER), door, b"@door", NOW + 30);
-        world.travel_input(&connection(PLAYER), &[position_record(west + 5.0)]);
+        world.travel_input(
+            &connection(PLAYER),
+            &[position_record(west + 5.0)],
+            NOW + 30,
+        );
         assert!((body(&mut world).x - west).abs() < 0.01);
         assert!(validated(&answers(&mut world, NOW + 50)).is_empty());
         // The next press of the same door (the same interaction id) goes back through it.
@@ -4340,7 +4589,11 @@ mod tests {
             validated(&answers(&mut world, NOW + 1)),
             [(kind::DOOR, ACCEPTED)]
         );
-        world.travel_input(&connection(PLAYER), &[position_record(START_X + 5.0)]);
+        world.travel_input(
+            &connection(PLAYER),
+            &[position_record(START_X + 5.0)],
+            NOW + 1,
+        );
         assert!((body(&mut world).x - START_X).abs() < f32::EPSILON);
     }
 
@@ -4441,6 +4694,94 @@ mod tests {
         assert_eq!(named.id, home.plot);
     }
 
+    /// Player report 2026-12-29: after a rebuilt table of town props the card of the own house
+    /// had another id, and its door offered the purchase.
+    #[test]
+    fn a_house_whose_card_has_a_new_id_is_found_again_by_its_place() {
+        let home = |id: u8, x: f32| OwnedHome {
+            plot: [id; RAW_ID_LEN],
+            position: stored(Position {
+                x,
+                y: 10.0,
+                z: 50.0,
+            }),
+            purchased_ms: 1,
+            items: Vec::new(),
+            record: HomeRecord {
+                plot_facet: 5,
+                plot_extra: 6,
+                territory: TERRITORY,
+                ..HomeRecord::default()
+            },
+        };
+        let mut saved = PlayerTravel {
+            // The first house's old id is the second one's new id; the third has no card.
+            homes: vec![home(2, 100.0), home(4, 200.0), home(6, 300.0)],
+            inside_home: Some([2; RAW_ID_LEN]),
+            ..PlayerTravel::default()
+        };
+        let card = |id: u8, x: f32| {
+            (
+                [id; RAW_ID_LEN],
+                Position {
+                    x,
+                    y: 10.0,
+                    z: 50.0,
+                },
+            )
+        };
+        let cards = [card(8, 100.0), card(2, 200.0), card(4, 220.0)];
+        assert_eq!(rebind_homes(&mut saved, &cards), 2);
+        let ids: Vec<u8> = saved.homes.iter().map(|home| home.plot[0]).collect();
+        assert_eq!(ids, [8, 2, 6]);
+        assert_eq!(
+            saved.inside_home,
+            Some([8; RAW_ID_LEN]),
+            "still in the first"
+        );
+        let first = home_ref(&saved.homes[0]);
+        assert_eq!(first.facet, id_of_raw(&[8; RAW_ID_LEN]));
+        assert_eq!(first.extra, plot_target(first.facet));
+        assert_eq!(saved.homes[0].record.territory, TERRITORY);
+        assert_eq!(
+            home_ref(&saved.homes[2]).facet,
+            5,
+            "without a card: as it was"
+        );
+        assert_eq!(rebind_homes(&mut saved, &cards), 0, "once is enough");
+    }
+
+    /// The houses players own on the live server (2026-12-29) stand each at one card of the
+    /// installed table.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_installed_house_cards_stand_where_the_bought_houses_are() {
+        let layout = nw_content::layout::repo_layout();
+        let props =
+            nw_content::town_props::TownProps::load(&layout, nw_content::layout::TOWN_PROPS)
+                .expect("town props")
+                .of_level("newworld_vitaeeterna");
+        let stations = super::super::town_props::stations(&props);
+        let cards = super::super::town_props::plot_cards(&props, |id| {
+            stations
+                .iter()
+                .find(|station| station.gde_ref == *id)
+                .map(|station| station.position)
+        });
+        assert_eq!(cards.len(), 179);
+        for (x, y) in [
+            (9380.823, 2737.148),
+            (12948.235, 4407.974),
+            (7288.943, 3785.031),
+        ] {
+            let at = Position { x, y, z: 0.0 };
+            let near = cards
+                .iter()
+                .filter(|(_, place)| place.horizontal_distance(at) <= HOME_CARD_REACH_M);
+            assert_eq!(near.count(), 1, "{x} {y}");
+        }
+    }
+
     /// A plot the server shows by a card has an id of its own: its house is the plot's at the
     /// card's place, not the one the buyer happens to stand nearer to (local finding 2026-12-23).
     #[test]
@@ -4519,6 +4860,10 @@ mod tests {
                 .position();
             [place.x, place.y, place.z]
         };
+        let place = |world: &SimWorld| {
+            let [x, y, z] = at(world);
+            Position { x, y, z }
+        };
         let before = at(&world);
         world.move_through_house_door(entity, true, NOW);
         assert_eq!(at(&world), before, "a player in no house stays");
@@ -4531,12 +4876,12 @@ mod tests {
         world.enter_plot(entity, PLAYER);
         world.move_through_house_door(entity, true, NOW);
         assert_eq!(at(&world), INSIDE);
-        let (_, into) = world.house_spot(&plot, true).expect("spot");
+        let (_, into) = world.house_spot(&plot, place(&world), true).expect("spot");
         assert!(
             (into.abs() - std::f32::consts::PI).abs() < 1e-3,
             "south: {into}"
         );
-        let (_, away) = world.house_spot(&plot, false).expect("spot");
+        let (_, away) = world.house_spot(&plot, place(&world), false).expect("spot");
         assert!(away.abs() < 1e-3, "north: {away}");
         call(
             &mut world,
@@ -4761,6 +5106,463 @@ mod tests {
         assert_eq!(player.travel.saved.homes[0].items.len(), 1);
     }
 
+    /// A plot transition: the loading screen and the end of the channel.
+    const TRANSITION: usize = 2;
+
+    /// The plot transitions (3951 and 3696) among `messages`.
+    fn plot_transitions(messages: &[ServerMessage]) -> usize {
+        messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    ServerMessage::TeleportWithLoadingScreen(_)
+                        | ServerMessage::Travel(TravelServerMsg::FastTravelCompleted { .. })
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_player_that_logs_out_in_its_house_logs_in_inside_it() {
+        use crate::world::tests::{SERVER_TIME, admit_at};
+        const AFTER_LOGIN_MS: u64 = NOW + 3;
+        /// The ticks after the card that may carry the transition.
+        const TICKS: u64 = 3;
+        let (mut world, entity) = home_owner(TIER_2_COST);
+        assert!(world.travel_interaction(
+            entity,
+            PLAYER,
+            request(kind::HOUSING_QUICK_ENTER, 0),
+            b"@ui_housing",
+            NOW + 2
+        ));
+        assert_eq!(
+            plot_transitions(&answers(&mut world, NOW + 2)),
+            TRANSITION,
+            "it went in"
+        );
+        let departure = world.leave(&connection(PLAYER)).expect("departure");
+        let travel = departure.progression.expect("saved").travel;
+        assert_eq!(travel.inside_home, Some(PLOT), "the save keeps the house");
+        let arrive = |world: &mut SimWorld, login: bool| {
+            let mut admit = admit_at(PLAYER, START_X, login);
+            admit.progression.travel = travel.clone();
+            world
+                .admit(&admit, AFTER_LOGIN_MS, SERVER_TIME)
+                .expect("admit");
+            let entity = world.player_by_number(PLAYER).expect("player");
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert_eq!(player.travel.inside(), Some(PLOT));
+            let housing = housing_state(&player.travel, &world.content.travel, NOW);
+            assert_eq!(housing.is_within_a_plot, Some(true));
+            assert_eq!(housing.phased_plot, Some(plot_ref().facet));
+            assert_eq!(
+                plot_transitions(&answers(world, AFTER_LOGIN_MS)),
+                0,
+                "nothing before the card"
+            );
+            let after_card = AFTER_LOGIN_MS + crate::world::OWN_CARD_DELAY_MS;
+            (0..TICKS)
+                .map(|step| plot_transitions(&answers(world, after_card + step)))
+                .sum::<usize>()
+        };
+        assert_eq!(
+            arrive(&mut world, true),
+            TRANSITION,
+            "a login loads into the house once"
+        );
+        world.leave(&connection(PLAYER)).expect("departure");
+        assert_eq!(
+            arrive(&mut world, false),
+            0,
+            "a handoff keeps the client where it is"
+        );
+    }
+
+    /// discord bug: a house preview loads for long and ends outside
+    #[test]
+    fn a_preview_is_inside_the_plot_until_the_player_leaves() {
+        let (mut world, entity) = at_purchase_screen(TIER_2_COST);
+        travel_answers(&mut world, NOW);
+        let states = |world: &SimWorld| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            let state = housing_state(&player.travel, &world.content.travel, NOW);
+            (
+                state.is_within_a_plot,
+                state.phased_plot,
+                state.phased_house_data,
+            )
+        };
+        let outside = (Some(false), Some(NO_PHASED_ENTITY), Some(NO_PHASED_ENTITY));
+        assert_eq!(states(&world), outside);
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::EnterPlot {
+                header,
+                id: [0; RAW_ID_LEN],
+                facet: NO_PHASED_ENTITY,
+            },
+            NOW + 1,
+        );
+        assert_eq!(plot_transitions(&answers(&mut world, NOW + 1)), TRANSITION);
+        assert_eq!(
+            states(&world),
+            (Some(true), Some(id_of_raw(&PLOT)), Some(NO_PHASED_ENTITY))
+        );
+        // the client names no plot as it leaves
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::ExitPlot {
+                header,
+                plot: PlotRef {
+                    id: [0; RAW_ID_LEN],
+                    facet: NO_PHASED_ENTITY,
+                    extra: 0,
+                },
+            },
+            NOW + 2,
+        );
+        assert_eq!(
+            plot_transitions(&answers(&mut world, NOW + 2)),
+            0,
+            "no loading screen on the way out"
+        );
+        assert_eq!(states(&world), outside);
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::BuyHome { header },
+            NOW + 3,
+        );
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.travel.home(&PLOT).is_some(), "it can buy it after");
+    }
+
+    /// Where the test plot's house puts a player that enters it and one that leaves it (the
+    /// retail Hive house plot's places, moved to [`HERE`]: 1.7 m and 2.2 m off the slice).
+    const ENTER_AT: [f32; 3] = [START_X - 1.66, 10.41, 50.32];
+    const EXIT_AT: [f32; 3] = [START_X + 2.19, 11.52, 50.0];
+
+    /// The test world's plot with the doors [`ENTER_AT`] and [`EXIT_AT`].
+    fn with_plot_doors(world: &mut SimWorld) {
+        let [ex, ey, ez] = ENTER_AT;
+        let [ox, oy, oz] = EXIT_AT;
+        let [px, py, pz] = HERE;
+        Arc::make_mut(&mut world.content).town_props =
+            nw_content::town_props::TownProps::parse(&format!(
+                r#"{{"props": [], "plots": [{{"level": "test", "at": [{px}, {py}, {pz}],
+                    "enter": [{ex}, {ey}, {ez}], "exit": [{ox}, {oy}, {oz}]}}]}}"#
+            ))
+            .expect("plot doors");
+    }
+
+    /// The body place of `entity`.
+    fn body_place(world: &SimWorld, entity: Entity) -> [f32; 3] {
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        [at.x, at.y, at.z]
+    }
+
+    /// The client's enter puts the body at the plot's enter place after the loading screen,
+    /// and the leave, which names no plot, at its exit place with no loading screen (retail
+    /// `Hive house plot`: (6370.34, 8400.41) in, (6374.19, 8401.52) out, every time).
+    #[test]
+    fn a_house_puts_the_player_at_its_enter_place_and_its_exit_place() {
+        let (mut world, entity) = at_purchase_screen(TIER_2_COST);
+        with_plot_doors(&mut world);
+        travel_answers(&mut world, NOW);
+        let before = body_place(&world, entity);
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::EnterPlot {
+                header,
+                id: [0; RAW_ID_LEN],
+                facet: NO_PHASED_ENTITY,
+            },
+            NOW + 1,
+        );
+        assert_eq!(plot_transitions(&answers(&mut world, NOW + 1)), TRANSITION);
+        assert_ne!(before, ENTER_AT);
+        assert_eq!(body_place(&world, entity), ENTER_AT, "in the house");
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::ExitPlot {
+                header,
+                plot: PlotRef {
+                    id: [0; RAW_ID_LEN],
+                    facet: NO_PHASED_ENTITY,
+                    extra: 0,
+                },
+            },
+            NOW + 2,
+        );
+        assert_eq!(plot_transitions(&answers(&mut world, NOW + 2)), 0);
+        assert_eq!(body_place(&world, entity), EXIT_AT, "out of the house");
+    }
+
+    /// A plot without doors keeps the body where it stands on the way in and out; a leave
+    /// outside a house does not move it either.
+    #[test]
+    fn a_plot_without_doors_keeps_the_body_where_it_stands() {
+        let (mut world, entity) = at_purchase_screen(TIER_2_COST);
+        travel_answers(&mut world, NOW);
+        let outside_leave = |header| TravelClientMsg::ExitPlot {
+            header,
+            plot: plot_ref(),
+        };
+        let before = body_place(&world, entity);
+        housing_call(&mut world, outside_leave, NOW + 1);
+        assert_eq!(
+            body_place(&world, entity),
+            before,
+            "a leave outside a house"
+        );
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::EnterPlot {
+                header,
+                id: [0; RAW_ID_LEN],
+                facet: NO_PHASED_ENTITY,
+            },
+            NOW + 2,
+        );
+        assert_eq!(plot_transitions(&answers(&mut world, NOW + 2)), TRANSITION);
+        assert_eq!(body_place(&world, entity), before, "in");
+        housing_call(&mut world, outside_leave, NOW + 3);
+        assert_eq!(body_place(&world, entity), before, "out");
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(player.travel.inside, None);
+    }
+
+    /// Owner live test 2026-12-28 (game VM, 20:21:05Z): the house enter screen of a plot the
+    /// player does not own got only the accept, so it never showed its enter button.
+    #[test]
+    fn the_house_enter_screen_gets_the_plot_s_house_info_at_once() {
+        let mut world = world();
+        let entity = entity(&mut world);
+        assert!(world.travel_interaction(
+            entity,
+            PLAYER,
+            request(kind::HOUSING_ENTER, 0),
+            b"@ui_housing",
+            NOW
+        ));
+        let answers = travel_answers(&mut world, NOW);
+        let plot_id = id_of_raw(&PLOT);
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [TravelServerMsg::HouseInfo { house_score: 0, plot, .. }]
+                    if plot.id == PLOT && plot.facet == plot_id
+            ),
+            "{answers:?}"
+        );
+    }
+
+    #[test]
+    fn an_overdue_house_can_be_entered_again_and_its_tax_paid_late() {
+        // Retail `enter_into_a_disabled_house`: in, out, in again, then the tax paid (952 = 1).
+        const OVERDUE_MS: u64 = 86_400_000;
+        let (mut world, entity) = home_owner(TIER_2_COST);
+        travel_answers(&mut world, NOW + 2);
+        let tax = u64::from(
+            world
+                .content
+                .travel
+                .housing
+                .tax(world.content.travel.house_type(0).expect("house type")),
+        );
+        let overdue_ms = world.unix_ms() - OVERDUE_MS;
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.coins = tax;
+            player.travel.saved.homes[0].record.taxes_due_ms = overdue_ms;
+        }
+        let inside = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .travel
+                .inside()
+        };
+        let enter = |world: &mut SimWorld, now_ms: u64| {
+            assert!(world.travel_interaction(
+                entity,
+                PLAYER,
+                request(kind::HOUSING_QUICK_ENTER, 0),
+                b"@ui_housing",
+                now_ms
+            ));
+            plot_transitions(&answers(world, now_ms))
+        };
+        assert_eq!(
+            enter(&mut world, NOW + 3),
+            TRANSITION,
+            "an overdue house lets it in"
+        );
+        assert_eq!(inside(&world), Some(PLOT));
+        call(
+            &mut world,
+            TravelClientMsg::ExitPlot {
+                header: header(component::PLAYER_HOUSING, PLAYER),
+                plot: plot_ref(),
+            },
+            NOW + 4,
+        );
+        answers(&mut world, NOW + 4);
+        assert_eq!(inside(&world), None);
+        assert_eq!(enter(&mut world, NOW + 5), TRANSITION, "and again");
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::PayTaxes {
+                header,
+                plot: plot_ref(),
+            },
+            NOW + 6,
+        );
+        assert!(matches!(
+            travel_answers(&mut world, NOW + 6).as_slice(),
+            [TravelServerMsg::PayTaxFinished { paid: true, .. }]
+        ));
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.travel.saved.homes[0].record.taxes_due_ms > overdue_ms);
+        assert_eq!(player.coins, 0);
+    }
+
+    /// Live 2026-12-29: the property tax card did nothing. The amount asked for and the amount
+    /// taken are the same.
+    #[test]
+    fn property_tax_cards_lower_the_tax_of_a_house_in_their_territory_only() {
+        let (mut world, entity) = home_owner(TIER_2_COST);
+        travel_answers(&mut world, NOW + 2);
+        let full = world
+            .content
+            .travel
+            .housing
+            .tax(world.content.travel.house_type(0).expect("house type"));
+        assert!(full > 0);
+        let mut left_and_asked = |territory: u16, now_ms: u64| {
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.coins = u64::from(full);
+                player.masteries =
+                    std::mem::take(&mut player.masteries).with_territory_points(&[(
+                        nw_content::character_points::territory_pool_crc(&territory.to_string()),
+                        nw_formats::objectstream::lowercase_crc32(PROPERTY_TAX_BONUS),
+                        2,
+                    )]);
+            }
+            housing_call(
+                &mut world,
+                |header| TravelClientMsg::TaxesDue {
+                    header,
+                    plot: plot_ref(),
+                },
+                now_ms,
+            );
+            housing_call(
+                &mut world,
+                |header| TravelClientMsg::PayTaxes {
+                    header,
+                    plot: plot_ref(),
+                },
+                now_ms,
+            );
+            let answers = travel_answers(&mut world, now_ms);
+            let [
+                TravelServerMsg::TaxesDue { amount, .. },
+                TravelServerMsg::PayTaxFinished { paid: true, .. },
+            ] = answers.as_slice()
+            else {
+                panic!("{answers:?}");
+            };
+            let coins = world.world.get::<Player>(entity).expect("player").coins;
+            assert_eq!(u64::from(full - amount), coins, "asked and taken");
+            *amount
+        };
+        let less = left_and_asked(TERRITORY, NOW + 3);
+        assert!((f64::from(less) - f64::from(full) * 0.905).abs() <= 0.5);
+        assert_eq!(
+            left_and_asked(TERRITORY + 1, NOW + 4),
+            full,
+            "another place"
+        );
+    }
+
+    /// Retail `Hive_Container` 198.659 s: the 3730 of item 47, a chest, with an interaction of
+    /// kind 69, showed the town's storage and no 3743 came; the 2473 and the 695 ended it.
+    #[test]
+    fn a_house_chest_shows_the_town_storage_to_its_owner_inside() {
+        const TOWN: u64 = 0x6bbf_90ec_53d9_f35f;
+        const TOWN_OFFSET_M: f32 = 300.0;
+        const CHEST_AT: u16 = 47;
+        const BED_AT: u16 = 46;
+        let (mut world, entity) = home_owner(TIER_2_COST);
+        world.content = Arc::new(PlayerContent {
+            settlements: Settlements::of(vec![Settlement {
+                id: TOWN,
+                x: START_X + TOWN_OFFSET_M,
+                y: HERE[1],
+            }]),
+            ..(*world.content).clone()
+        });
+        let gear = Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.gear = Some(gear);
+        for (index, item) in [(CHEST_AT, CHEST_INDEX), (BED_AT, BED_INDEX)] {
+            player.travel.homes_mut()[0].items.push(HousingItem {
+                index,
+                item,
+                position: StoredPoint::default(),
+                rotation: [0; 4],
+            });
+        }
+        let use_item = |world: &mut SimWorld, index| {
+            let header = header(component::PLAYER_HOUSING, PLAYER);
+            call(
+                world,
+                TravelClientMsg::InteractHousingItem { header, index },
+                NOW + 3,
+            );
+            let gear = world.world.get::<Player>(entity)?.gear.as_ref()?;
+            gear.open_storage_id()
+        };
+        assert_eq!(use_item(&mut world, CHEST_AT), None, "not in the house");
+        assert!(world.travel_interaction(
+            entity,
+            PLAYER,
+            request(kind::HOUSING_QUICK_ENTER, 0),
+            b"@ui_housing",
+            NOW + 2
+        ));
+        answers(&mut world, NOW + 2);
+        assert_eq!(use_item(&mut world, BED_AT), None, "no chest");
+        assert_eq!(use_item(&mut world, CHEST_AT + 1), None, "no such item");
+        world.interact(
+            &connection(PLAYER),
+            request(housing_states::HOUSING_ITEM_KIND, 0),
+            b" ",
+            NOW + 3,
+        );
+        assert_eq!(
+            use_item(&mut world, CHEST_AT),
+            Some(settlement_storage(TOWN))
+        );
+        assert!(validated(&answers(&mut world, NOW + 4)).is_empty());
+        world.close_container(entity);
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(
+            player.gear.as_ref().and_then(Gear::open_storage_id),
+            None,
+            "the 2473"
+        );
+    }
+
     #[test]
     fn furniture_leaves_the_bag_and_comes_back_and_the_home_cooldown_holds() {
         let (mut world, entity) = home_owner(TIER_2_COST);
@@ -4929,10 +5731,19 @@ mod tests {
     /// its first inn check-in takes the point's place in its home points.
     #[test]
     fn the_beach_watchtower_is_a_respawn_place_until_the_first_inn() {
+        const SHRINE: u64 = 0x5e5b_0001;
+        /// Farther from the start than the watchtower is.
+        const SHRINE_AT: [f32; 3] = [9_900.0, 2_600.0, 60.0];
         let mut world = world();
+        let mut content = (*world.content).clone();
+        content.travel = respawn_rules(&[(SHRINE, SHRINE_AT)]);
+        world.content = Arc::new(content);
         let entity = entity(&mut world);
         let died_at = StartBeach::Windsward.start();
-        let open_world = nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
+        let open_world = world
+            .content
+            .travel
+            .nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
         assert_eq!(world.nearest_known_respawn(entity, died_at), open_world);
         world
             .world
@@ -5163,23 +5974,21 @@ mod tests {
         );
     }
 
-    /// Inside an expedition a respawn point near the player becomes its only home point (kind
-    /// 10, as retail's); a death respawns on it and names it as used, with its 30 s cooldown.
-    #[test]
-    fn an_expedition_respawn_point_is_the_home_point_and_the_respawn_lands_on_it() {
-        use super::super::dungeon_respawns::{
-            DUNGEON_POINT_COOLDOWN_MS, DUNGEON_POINT_KIND, DUNGEON_POINT_REACH_M,
-        };
+    /// The test player of the instance runs.
+    const DIVER: u64 = 77;
+
+    /// A sim of `mode`'s map with the respawn landmarks `landmarks` that runs an instance of
+    /// `mode` and holds [`DIVER`], spawned.
+    fn instance_run_with(
+        mode: &nw_content::instances::InstanceMode,
+        landmarks: Vec<[f32; 3]>,
+    ) -> (SimWorld, Entity) {
         use crate::world::tests::{SERVER_TIME, admit_at, settings, slot};
         /// Players the test sim takes.
         const PLAYERS: usize = 4;
         /// The test run's phase.
         const RUN_PHASE: u64 = 3;
-        /// The test player.
-        const DIVER: u64 = 77;
-        const POINT: [f32; 3] = [40.0, 30.0, 5.0];
-        let mode = crate::world::instances::tests::trial();
-        let map = mode.map.clone();
+        let map = &mode.map;
         let mut settings = settings(PLAYERS, PLAYERS as u32);
         settings.instance_role = true;
         settings.level = nw_messages::LevelSpec::instance(
@@ -5190,7 +5999,7 @@ mod tests {
         );
         let content = Arc::new(crate::player_content::PlayerContent {
             instances: nw_content::instances::InstanceCatalog::build([mode.clone()]),
-            dungeon_landmarks: vec![POINT],
+            dungeon_landmarks: landmarks,
             ..crate::player_content::PlayerContent::default()
         });
         let mut world = SimWorld::new(
@@ -5220,6 +6029,30 @@ mod tests {
             .get_mut::<Vitals>(entity)
             .expect("vitals")
             .spawned = true;
+        (world, entity)
+    }
+
+    /// Player `entity` dies at `now_ms`.
+    fn kill(world: &mut SimWorld, entity: Entity, now_ms: u64) {
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        let max = vitals.health.max();
+        vitals.health.take(max);
+        vitals.dead_since_ms = Some(now_ms);
+    }
+
+    /// Inside an expedition a respawn point near the player becomes its only home point (kind
+    /// 10, as retail's); a death respawns on it and names it as used, with its 30 s cooldown.
+    #[test]
+    fn an_expedition_respawn_point_is_the_home_point_and_the_respawn_lands_on_it() {
+        use super::super::dungeon_respawns::{
+            DUNGEON_POINT_COOLDOWN_MS, DUNGEON_POINT_KIND, DUNGEON_POINT_REACH_M,
+        };
+        const POINT: [f32; 3] = [40.0, 30.0, 5.0];
+        /// The map's frame: it holds the point.
+        const FRAME: [f32; 4] = [0.0, 0.0, 64.0, 64.0];
+        let mut mode = crate::world::instances::tests::trial();
+        mode.map.frame = FRAME;
+        let (mut world, entity) = instance_run_with(&mode, vec![POINT]);
         let near = Position {
             x: POINT[0] + DUNGEON_POINT_REACH_M - 1.0,
             y: POINT[1],
@@ -5236,12 +6069,7 @@ mod tests {
             (DUNGEON_POINT_KIND, POINT)
         );
         assert!(homes.home_point_id.is_none(), "not used yet");
-        {
-            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
-            let max = vitals.health.max();
-            vitals.health.take(max);
-            vitals.dead_since_ms = Some(NOW);
-        }
+        kill(&mut world, entity, NOW);
         let later = NOW + world.combat.min_respawn_ms;
         let at = world
             .request_respawn(&connection(DIVER), None, later)
@@ -5254,6 +6082,45 @@ mod tests {
         assert_eq!(
             point.cooldown_end_ns,
             (world.unix_ms() + DUNGEON_POINT_COOLDOWN_MS) * NS_PER_MS
+        );
+    }
+
+    /// Live 2026-12-19 (game VM): a player who died in the `QuestGawain` soul trial named an open
+    /// world camp and came back 270 m away (6685.15 3135.69 47.19), outside the trial's frame,
+    /// under the ground the client had loaded. Retail `QuestSeraphim` (see
+    /// [`super::super::dungeon_respawns`]): a death in a trial on the open world level lands on
+    /// the trial's point, the landmark in its frame.
+    #[test]
+    fn a_death_in_an_open_world_trial_respawns_at_the_trial_s_point() {
+        /// The `QuestGawain` map row (data, build 25810808): `WorldBounds` and its teleport.
+        const GAWAIN_FRAME: [f32; 4] = [6_786.0, 2_882.0, 96.0, 96.0];
+        const GAWAIN_TELEPORT: [f32; 3] = [6_831.0, 2_907.0, 78.0];
+        /// The open world's respawn landmarks of `QuestGawain` and `QuestSeraphim` (data).
+        const GAWAIN_POINT: [f32; 3] = [6_828.627_4, 2_905.132_3, 76.999_99];
+        const SERAPHIM_POINT: [f32; 3] = [4_879.506, 5_202.161, 97.497_19];
+        /// The live death place and the camp the client named.
+        const DIED_AT: Position = Position {
+            x: 6_831.332_5,
+            y: 2_903.434_6,
+            z: 77.121_88,
+        };
+        const NAMED_CAMP: u64 = 1_865_035_563_940_369_187;
+        let mut mode = crate::world::instances::tests::trial();
+        mode.id = "QuestGawain".to_owned();
+        mode.map.folder = nw_messages::level_info::OPEN_WORLD_LEVEL.folder.to_owned();
+        mode.map.frame = GAWAIN_FRAME;
+        mode.map.teleports[0].position = GAWAIN_TELEPORT;
+        let (mut world, entity) = instance_run_with(&mode, vec![SERAPHIM_POINT, GAWAIN_POINT]);
+        world.place_player(entity, DIED_AT, None, Placement::Drop, NOW);
+        kill(&mut world, entity, NOW);
+        let later = NOW + world.combat.min_respawn_ms;
+        let at = world
+            .request_respawn(&connection(DIVER), Some(NAMED_CAMP), later)
+            .expect("respawn");
+        assert_eq!(
+            [at.x, at.y, at.z],
+            GAWAIN_POINT,
+            "the trial's point, not the camp or another trial's point"
         );
     }
 
@@ -5471,18 +6338,26 @@ mod tests {
     const MOUNTAINHOME: u16 = 40_406;
     const MOUNTAINHOME_ENTITY: u64 = 0x3cb2_f251_16d4_ba5b;
     const MOUNTAINHOME_POINT: [f32; 3] = [9_248.369, 9_066.466, 617.107_24];
+    const OUTPOST_COOLDOWN_S: f32 = 30.0;
     const OUTPOST_COOLDOWN_NS: u64 = 30_000_000_000;
 
     /// Travel rules whose level has the Mountainhome outpost.
     fn town_rules() -> TravelRules {
-        TravelRules::build(
-            Vec::new(),
-            HashMap::new(),
-            HashMap::from([(MOUNTAINHOME_ENTITY, MOUNTAINHOME_POINT)]),
-            None,
-            TravelKeys::default(),
+        TravelRules::default().with_respawn_points(
+            &[RespawnPoint {
+                entity: MOUNTAINHOME_ENTITY,
+                kind: home_point_kind::TOWN,
+                position: MOUNTAINHOME_POINT,
+                cooldown_s: OUTPOST_COOLDOWN_S,
+                ..RespawnPoint::default()
+            }],
+            &[Landmark {
+                landmark_type: OUTPOST_LANDMARK_TYPE,
+                position: MOUNTAINHOME_POINT,
+                territory_ids: vec![MOUNTAINHOME],
+                ..Landmark::default()
+            }],
         )
-        .with_towns()
     }
 
     #[test]
@@ -6338,12 +7213,16 @@ mod tests {
 
         #[test]
         fn a_camp_left_unbuilt_is_not_saved() {
-            let (mut world, entity) = camp_world(true, 0);
+            let (mut world, _) = camp_world(true, 0);
             place(&mut world, NOW);
             let departure = world.leave(&connection(CAMPER)).expect("departure");
             let travel = departure.progression.expect("saved").travel;
             assert!(travel.placed_camp.is_none());
-            assert!(world.world.get::<Player>(entity).is_none());
+            assert!(world.is_left(&connection(CAMPER)), "only its body stays");
+            world.apply_hit(CAMPER, crate::mobs::mob_entity(0), u32::MAX, 0, NOW);
+            let death = tick(&mut world, NOW + 1).deaths.pop().expect("it died");
+            let travel = death.progression.expect("saved").travel;
+            assert!(travel.placed_camp.is_none(), "not by its death either");
         }
 
         /// The members of the camp `camp`'s group as a new viewer gets them.
@@ -6825,17 +7704,14 @@ mod tests {
             let mut source = crate::combat::test_support::test_source();
             let (_, level_row) = source.levels[0];
             source.levels.push((FOE_LEVEL, level_row));
-            crate::world::tests::replace_combat_data(
-                &mut world,
-                Arc::new(crate::combat::test_support::with_runner_tables(
-                    nw_content::combat::CombatData::build(
-                        source,
-                        &nw_content::combat::CombatRows::default(),
-                    )
-                    .expect("data")
-                    .with_player_attacks(crate::combat::test_support::test_player_attacks()),
-                )),
-            );
+            world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
+                nw_content::combat::CombatData::build(
+                    source,
+                    &nw_content::combat::CombatRows::default(),
+                )
+                .expect("data")
+                .with_player_attacks(crate::combat::test_support::test_player_attacks()),
+            ));
             world
                 .world
                 .get_mut::<Player>(entity)

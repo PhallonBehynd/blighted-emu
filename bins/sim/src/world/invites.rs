@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generic invites between two players of this sim (economy note
-//! `local-data/scratch-work/run15/economy/REPORT.md`, section 4): the `Trade` activity, which
-//! starts a player trade when the invited player accepts, and the `Duel` activity, which starts
-//! a duel ([`super::duel`]; retail `duel_capture`: 3404 with the activity `9bb4a762`, the
-//! CRC-32 of `duel`, then 3406).
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`, section 4): the `Trade`
+//! activity, which starts a player trade when the invited player accepts, and the `Duel` activity,
+//! which starts a duel ([`super::duel`]; retail `duel_capture`: 3404 with the activity `9bb4a762`,
+//! the CRC-32 of `duel`, then 3406).
 //!
 //! The invite (3404) names the invited character. When both players play here, have no other
 //! invite or trade, and stand within the activity's `MaxDistance`, the invite goes into the
@@ -19,10 +19,9 @@
 //! players: the lowest level, no sanctuary when the row allows none, not in a game mode the row
 //! lists, and not in water of a depth the row lists (Observed: the client's `Duel` row; the
 //! client's own checks name each refusal, `genericinvitecommon.luac`). Inferred: retail refuses
-//! such a call with the same 2454. Inferred: the depth `Deep` (the client's `WaterDepth` 3) is
-//! where the player swims: the client's mount surfaces name the swim `InDeepWater`, and retail's
-//! own states never carried `waterDepth` 3, not even while swimming (it is the server's own
-//! depth); the lesser depths are those of the player's footing ([`nw_sim_core::WaterDepth`]).
+//! such a call with the same 2454. Observed: the client's check of an invite (`FUN_1433c2850`,
+//! refusal 13) takes the depth over the feet (`FUN_146a0eee0`), which is `Deep` from
+//! [`nw_sim_core::footing::DEEP_DEPTH_M`]. A swimmer floats higher than that, so a duel is open to it.
 //!
 //! A duel invite with the group forward type ([`GROUP_FORWARD`]) starts a group duel: each
 //! side is its player and that player's group mates here that pass the entry rules and stand
@@ -45,8 +44,9 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_messages::generic_invite::{
     GENERIC_INVITE_STATE_KEY, GenericInviteState, InviteCall, InviteDetails, InviteExpiry,
-    InviteFailedMsg, InviteParticipant, NO_PLATFORM, end, invite_header,
+    InviteFailedMsg, InviteParticipant, end, invite_header,
 };
+use nw_messages::platform_account::platform_account;
 use nw_messages::social::players::{
     STREAMER_MODE_DUEL, STREAMER_MODE_LEN, STREAMER_MODE_TRADE, streamer_mode_blocks,
 };
@@ -75,6 +75,16 @@ const NO_WATER: &str = "None";
 const VERY_SHALLOW_WATER: &str = "VeryShallow";
 const SHALLOW_WATER: &str = "Shallow";
 const DEEP_WATER: &str = "Deep";
+
+/// the `WaterDepth` name of water `feet_depth_m` over the feet
+fn water_depth_name(feet_depth_m: f32) -> &'static str {
+    match WaterDepth::of(feet_depth_m) {
+        WaterDepth::None => NO_WATER,
+        WaterDepth::VeryShallow => VERY_SHALLOW_WATER,
+        WaterDepth::Shallow => SHALLOW_WATER,
+        WaterDepth::Deep => DEEP_WATER,
+    }
+}
 
 /// One invite that waits for its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,11 +252,12 @@ impl SimWorld {
         if !anywhere && !self.within(entity, invitee, max_distance_m) {
             return Err(end::ELIGIBILITY_FAILED);
         }
-        let inviter_character = self
+        let (inviter_character, inviter_steam_id) = self
             .world
             .get::<Player>(entity)
-            .map(|player| player.character)
+            .map(|player| (player.character, player.steam_id))
             .ok_or(end::ELIGIBILITY_FAILED)?;
+        let (platform, platform_id) = platform_account(inviter_steam_id);
         let id = *Uuid::new_v4().as_bytes();
         let expires_ms = self.server_ms.saturating_add(duration_ms);
         self.economy.invites.pending.insert(
@@ -266,8 +277,8 @@ impl SimWorld {
                 forward,
                 participants: vec![InviteParticipant {
                     character: *inviter_character.as_bytes(),
-                    platform: NO_PLATFORM,
-                    platform_id: Vec::new(),
+                    platform,
+                    platform_id: platform_id.into_bytes(),
                 }],
                 expiry: InviteExpiry {
                     word: 0,
@@ -416,20 +427,18 @@ impl SimWorld {
         level >= rules.min_level
             && (rules.allow_in_sanctuary || !player.pvp_wait.in_sanctuary())
             && game_mode_allowed
-            && !rules.disallows_water_depth(self.water_depth_of(entity, player))
+            && !rules.disallows_water_depth(self.water_depth_of(entity))
     }
 
-    /// The `WaterDepth` name of the water at player `entity`'s feet: deep where it swims
-    /// ([`SimWorld::in_deep_water`]), else its footing's depth.
-    fn water_depth_of(&self, entity: Entity, player: &Player) -> &'static str {
-        if self.in_deep_water(entity) {
-            return DEEP_WATER;
-        }
-        match player.footing.water {
-            WaterDepth::None => NO_WATER,
-            WaterDepth::VeryShallow => VERY_SHALLOW_WATER,
-            WaterDepth::Shallow => SHALLOW_WATER,
-        }
+    /// the `WaterDepth` name of the water at the feet of player `entity`
+    fn water_depth_of(&self, entity: Entity) -> &'static str {
+        self.over_player_ground(entity, |ground, at, sea_level_m| {
+            ground
+                .water_surface(at.x, at.y, sea_level_m)
+                .map(|surface_m| surface_m - at.z)
+        })
+        .flatten()
+        .map_or(NO_WATER, water_depth_name)
     }
 
     /// The side of player `leader` in a group duel of `rules`: the leader, then its group
@@ -535,6 +544,8 @@ mod tests {
     use std::sync::Arc;
 
     use nw_messages::p2p_trade::TradeMessage;
+    use nw_sim_core::character::SWIM_DEPTH_M;
+    use nw_sim_core::footing::DEEP_DEPTH_M;
 
     use super::*;
     use crate::invite_rules::InviteRules;
@@ -703,7 +714,11 @@ mod tests {
             .expect("player")
             .character;
         assert_eq!(details.participants[0].character, *inviter_id.as_bytes());
-        assert_eq!(details.participants[0].platform, NO_PLATFORM);
+        assert_eq!(
+            details.participants[0].platform,
+            nw_messages::platform_account::NO_PLATFORM_TYPE,
+            "a player with no Steam id"
+        );
         assert_eq!(
             details.expiry.since_2000_ns,
             (world.server_ms + TRADE_SECONDS_MS) * NS_PER_MS
@@ -855,29 +870,41 @@ mod tests {
         assert!(!invite_states(&world, invitee).is_empty());
     }
 
-    /// The `Duel` row's `DisallowedWaterDepths` `Deep`: a player whose feet are at the swim
-    /// height of the water refuses the duel; the `Trade` row lists no depth.
+    /// the sea stands `depth_m` over the feet of player `entity`
+    fn put_under_water(world: &mut SimWorld, entity: Entity, depth_m: f32) {
+        let body = world.world.get::<Body>(entity).expect("body");
+        world.settings.ocean_level_m = body.motion.position().z + depth_m;
+    }
+
+    /// the `Duel` row's `DisallowedWaterDepths` is `Deep` and the `Trade` row lists none
     #[test]
     fn a_duel_invite_in_deep_water_is_refused_and_a_trade_is_not() {
-        /// A sea over the test players' feet (50 m up) deeper than a body wades.
-        const DEEP_SEA_M: f32 = 60.0;
         let mut world = players(
             vec![trade_row(), duel_row(NEW_PLAYER_LEVEL)],
             &[(INVITER, 0.0), (INVITEE, NEAR_X)],
         );
         let inviter = world.player_by_number(INVITER).expect("inviter");
         let invitee = world.player_by_number(INVITEE).expect("invitee");
-        assert!(
-            !world.in_deep_water(inviter),
-            "the test sea is under the players"
-        );
-        world.settings.ocean_level_m = DEEP_SEA_M;
-        assert!(world.in_deep_water(inviter));
+        put_under_water(&mut world, inviter, DEEP_DEPTH_M + 0.1);
         invite(&mut world, inviter, invitee, DUEL);
         assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
+        assert!(invite_states(&world, invitee).is_empty());
         invite(&mut world, inviter, invitee, TRADE);
         assert!(failures(&mut world, INVITER).is_empty());
         assert!(!invite_states(&world, invitee).is_empty());
+    }
+
+    /// the client's depth of a wader and of a floating swimmer is `Shallow`
+    #[test]
+    fn a_wader_and_a_swimmer_can_duel() {
+        for depth_m in [1.3, SWIM_DEPTH_M] {
+            let (mut world, inviter, invitee) = two_duelists(NEW_PLAYER_LEVEL);
+            put_under_water(&mut world, inviter, depth_m);
+            invite(&mut world, inviter, invitee, DUEL);
+            assert!(failures(&mut world, INVITER).is_empty(), "{depth_m} m");
+            reply(&mut world, invitee, true);
+            assert!(world.duels.dueling(INVITER) && world.duels.dueling(INVITEE));
+        }
     }
 
     /// A group duel: each side is its player and its group mates near it; a solo invite

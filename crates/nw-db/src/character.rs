@@ -7,7 +7,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{DbError, is_unique_violation};
-use crate::social_graph::{LEVEL_FIELD, narrow};
+use crate::progression::from_column;
+use crate::social_graph::LEVEL_FIELD;
 use crate::{Character, NewCharacter};
 
 const CHARACTER_NAME_PKEY: &str = "character_name_pkey";
@@ -42,7 +43,7 @@ fn character_from_row(
         name,
         appearance,
         created_at_unix,
-        level: narrow(level, LEVEL_FIELD)?,
+        level: from_column(level, LEVEL_FIELD)?,
         published_look: published_look.map(|look| look.into_iter().map(crc_of_column).collect()),
         last_played_unix,
     })
@@ -527,6 +528,13 @@ mod tests {
             let inserted = insert_character(pool, &new_character(Uuid::new_v4()))
                 .await
                 .expect("insert");
+            // Local add-on: the look with the five dyes behind the five items.
+            let dyed = [LOOK, [0, 7, 0, 7, 0]].concat();
+            save_published_look(pool, inserted.id, &dyed)
+                .await
+                .expect("save with dyes");
+            let loaded = character_by_id(pool, inserted.id).await.expect("load");
+            assert_eq!(loaded.and_then(|c| c.published_look), Some(dyed));
             save_published_look(pool, inserted.id, &LOOK)
                 .await
                 .expect("save");

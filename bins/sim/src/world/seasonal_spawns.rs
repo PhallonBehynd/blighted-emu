@@ -83,7 +83,7 @@ use nw_world::seasonal_spawns::{GimmickExplosion, GimmickSpawnGroup, SeasonalSpa
 use crate::combat::AttackOutcome;
 
 use super::SimWorld;
-use super::mob_shot::AreaImpact;
+use super::mob_shot::ImpactSlice;
 
 /// Milliseconds in one second.
 const MS_PER_SECOND: f32 = 1_000.0;
@@ -294,16 +294,14 @@ impl SimWorld {
                 delay_s: event.delay_s,
             })
             .collect();
-        let impact = AreaImpact {
+        let impact = ImpactSlice {
             asset: explosion.asset,
-            table: &explosion.table,
-            row: &explosion.row,
-            radius_m: explosion.radius_m,
             ownership_component: explosion.ownership_component,
             position_component: explosion.position_component,
             delayed_events: &delayed_events,
+            lasts_ms: None,
         };
-        self.spawn_area_impact(&impact, (at, None), now_ms);
+        self.spawn_impact_slice(&impact, (at, None), now_ms);
         let mut hits = Vec::new();
         if let Some((attack, _)) = self.hit_source(object)
             && let Some(row) = self
@@ -713,6 +711,7 @@ mod tests {
         content.seasonal_spawns.gimmicks = vec![GimmickSpawnGroup {
             capital: [CAPITAL_X, 10.0, 50.0],
             asset: BARREL_ASSET,
+            level: nw_world::seasonal_spawns::ROW_LEVEL,
             spawns: SeasonalSpawnGroup {
                 schedule: String::new(),
                 name: "Barrels".to_owned(),
@@ -851,7 +850,11 @@ mod tests {
         );
         let standing = barrels(&world);
         assert_eq!(standing.len(), 2, "the live count");
-        let targets: HashMap<u64, Position> = world.encounter_objects.player_targets().collect();
+        let targets: HashMap<u64, Position> = world
+            .encounter_objects
+            .player_targets()
+            .map(|(number, at, _)| (number, at))
+            .collect();
         for barrel in &standing {
             let at = targets.get(barrel).expect("a barrel that takes hits");
             let east_m = at.x - CAPITAL_X - FIRST_PLACE_M;

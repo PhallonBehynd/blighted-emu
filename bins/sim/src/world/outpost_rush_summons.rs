@@ -70,9 +70,10 @@
 //! goes at the close. The portal's place on the island has no capture: the layout's spawner plus
 //! the capital.
 //!
-//! Not built: the summons' cards keep their prefab's affiliations (team 1's pair) for both
-//! teams (a mob card has no per-mob member; `members.rs`), and a hit of a player on its own
-//! team's summon is not refused (`attack.rs`).
+//! A summon's card has the pair of its team over its prefab's
+//! ([`super::members::summon_affiliations`]).
+//!
+//! Not built: a hit of a player on its own team's summon is not refused (`attack.rs`).
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
@@ -85,6 +86,7 @@ use nw_messages::{BundleMember, InteractionAction, InteractionRequest, MemberSta
 use nw_sim_core::Position;
 use std::collections::HashMap;
 
+use super::bag_gather::{GatherRun, gather_ended, gather_started};
 use super::crafting::{Station, dynamic_ref};
 use super::encounter_roots::{card, place_member};
 use super::gates::merge_members;
@@ -93,7 +95,6 @@ use super::outpost_rush::{TEAMS, TRENCH_FOLDER, VERTICAL_FOLDER, team_scores};
 use super::outpost_rush_doors::ISLAND_FOLDER;
 use super::outpost_rush_events::NO_NUMBER;
 use super::outpost_rush_structures::template_members;
-use super::statics::{GatherRun, gather_ended, gather_started};
 use super::turrets::{ITEM_COST_KIND, USE_ACCEPTED, USE_REFUSED};
 use super::{Body, Player, SimWorld, gather_answer, gather_end};
 use crate::mob_ai::SpawnAi;
@@ -540,7 +541,7 @@ impl SimWorld {
             ..SpawnAi::default()
         };
         let mob = self
-            .spawn_gm(kind.vitals, kind.level, place, ONE, Some(&ai))
+            .spawn_held(kind.vitals, None, kind.level, place, ONE, Some(&ai))
             .ok()
             .and_then(|spawned| spawned.first().copied())
             .ok_or(Refusal::Spawn)?;
@@ -597,8 +598,7 @@ impl SimWorld {
         else {
             return false;
         };
-        let living =
-            |world: &Self, mob: u64| world.mobs.health(mob).is_some_and(|health| health > 0);
+        let living = |world: &Self, mob: u64| world.mobs.lives(mob);
         let mut standing = run.standing;
         for circle in &mut standing {
             if circle.is_some_and(|summon| !living(self, summon.mob)) {
@@ -676,7 +676,7 @@ impl SimWorld {
             .portal_mobs
             .iter()
             .filter_map(|vitals| {
-                match self.spawn_gm(vitals, run.portal_level, map.portal, ONE, None) {
+                match self.spawn_held(vitals, None, run.portal_level, map.portal, ONE, None) {
                     Ok(spawned) => spawned.first().copied(),
                     Err(reason) => {
                         tracing::warn!(%reason, vitals, "a portal mob did not spawn");
@@ -690,7 +690,7 @@ impl SimWorld {
         let template = content
             .outpost_structures
             .slice(&STONE_ASSET)
-            .and_then(|slice| slice.foundation.as_ref());
+            .map(|slice| &slice.foundation);
         let members: Vec<BundleMember> = template.map_or_else(Vec::new, |template| {
             std::iter::once(card(STONE_ASSET, gde_ref))
                 .chain([place_member(

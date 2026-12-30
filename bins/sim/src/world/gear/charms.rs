@@ -7,7 +7,7 @@
 //! (no new sort), one gem left the bag stack, and nothing else changed: no coins, no counter,
 //! gear score or durability.
 
-use nw_content::charms::{GEM_PERK_TYPE, empty_perk, is_gem_socket};
+use nw_content::charms::{GEM_PERK_TYPE, charm_perk_type, empty_perk, is_gem_socket};
 use nw_content::item_rolls::ItemRolls;
 use nw_content::starter::StarterKits;
 use nw_messages::item_calls::{LOCATION_BAG, LOCATION_PAPERDOLL_SLOT};
@@ -27,6 +27,8 @@ pub(in crate::world) struct SlottedCharm {
     pub(in crate::world) item_id: String,
     /// The perk its slot took.
     pub(in crate::world) perk_id: String,
+    /// The perk of the gem or charm that was in the slot and is gone; `None` for an empty slot.
+    pub(in crate::world) replaced: Option<String>,
 }
 
 /// Why a gem or charm was not slotted.
@@ -91,7 +93,9 @@ impl Gear {
     /// Puts one gem or charm of bag slot `charm_slot` (instance `charm_instance`, all zero for
     /// any) into perk slot `perk_index` of the item `target` names (6983): the slot must hold
     /// the empty perk of the charm's socket type, or a gem perk when the charm is a gem and the
-    /// item `CanReplaceGem` (best guess: the old gem is gone, as no capture replaced one). The
+    /// item `CanReplaceGem`, or a charm perk of the charm's own socket type (player report
+    /// 2026-12-28: the client offers it). Best guess: the old gem or charm is gone, as no capture
+    /// replaced one. The
     /// slot takes a perk of the charm's bucket that fits the item and no other perk of it
     /// clashes with ([`nw_content::perks::PerkTable::pick`]); one charm leaves the bag. `below(n)`
     /// is a random number below `n`.
@@ -124,18 +128,29 @@ impl Gear {
         let stack = self.charm_target(target).ok_or(CharmRefusal::NoSuchItem)?;
         let item_id = stack.item_id.clone();
         let row = rolls.item(&item_id).ok_or(CharmRefusal::NoSuchItem)?;
-        let index = usize::try_from(perk_index).map_err(|_| CharmRefusal::WrongSlot)?;
+        let named = usize::try_from(perk_index).map_err(|_| CharmRefusal::WrongSlot)?;
         let mut perks = stack.perks.clone();
-        let current = perks.get(index).ok_or(CharmRefusal::WrongSlot)?;
+        let current = perks.get(named).ok_or(CharmRefusal::WrongSlot)?;
         let replaces_gem = is_gem_socket(socket)
             && row.can_replace_gem
             && rolls
                 .perks
                 .perk(current)
                 .is_some_and(|perk| perk.perk_type.eq_ignore_ascii_case(GEM_PERK_TYPE));
-        if !current.eq_ignore_ascii_case(empty) && !replaces_gem {
+        let replaces_charm = charm_perk_type(socket).is_some_and(|kind| {
+            rolls
+                .perks
+                .perk(current)
+                .is_some_and(|perk| perk.perk_type.eq_ignore_ascii_case(kind))
+        });
+        if !current.eq_ignore_ascii_case(empty) && !replaces_gem && !replaces_charm {
             return Err(CharmRefusal::WrongSlot);
         }
+        // The slot the player selected, also when another one of its kind is empty (user
+        // 2026-12-29). The charm window sends the selected slot's own index; it opens with the
+        // first slot selected (`charmpopup.luac`, `ShowCharms`).
+        let index = named;
+        let replaced = Some(current.clone()).filter(|perk| !perk.eq_ignore_ascii_case(empty));
         let held: Vec<String> = perks
             .iter()
             .enumerate()
@@ -156,7 +171,11 @@ impl Gear {
         stack.set_perks(kits, perks);
         self.changed = true;
         self.unsaved = true;
-        Ok(SlottedCharm { item_id, perk_id })
+        Ok(SlottedCharm {
+            item_id,
+            perk_id,
+            replaced,
+        })
     }
 }
 
@@ -327,6 +346,321 @@ mod tests {
             try_slot(&mut gear, &kits, &replaceable, staff, gem_slot, 1),
             Err(CharmRefusal::NoSuchItem)
         );
+    }
+
+    /// A charm takes the place of a charm of its own socket type, of no other and of no fixed
+    /// perk; the same charm again is refused and stays in the bag.
+    #[test]
+    fn a_charm_replaces_a_charm_of_its_own_type() {
+        const NEW: &str = "PerkID_Slottable_New";
+        const OLD: &str = "PerkID_Slottable_Old";
+        const SKILL: &str = "PerkID_Slottable_Skill";
+        let table = PerkTable::build(PerkSource {
+            sheets: vec![PerkSheet {
+                unique_id: "ItemPerks".to_owned(),
+                perks: vec![
+                    perk(NEW, "OffensiveCharm", "EquippableMainHand"),
+                    perk(OLD, "OffensiveCharm", "EquippableMainHand"),
+                    perk(SKILL, "SkillCharm", "EquippableMainHand"),
+                    perk(SWORD_PERK, "Generated", "EquippableMainHand"),
+                ],
+            }],
+            buckets: vec![PerkBucketRow {
+                id: GEM_BUCKET.to_owned(),
+                chance: Some(1.0),
+                entries: vec![NEW.to_owned()],
+                ..PerkBucketRow::default()
+            }],
+            ..PerkSource::default()
+        });
+        let rolls = ItemRolls::build(
+            [
+                ItemRollRow {
+                    item_id: SWORD.to_owned(),
+                    classes: parts(Some("Weapon+EquippableMainHand+Sword+Melee")),
+                    ..ItemRollRow::default()
+                },
+                ItemRollRow {
+                    item_id: GEM.to_owned(),
+                    classes: parts(Some("Resource")),
+                    resource_bucket: Some(GEM_BUCKET.to_owned()),
+                    socket_type: Some("Offense".to_owned()),
+                    ..ItemRollRow::default()
+                },
+            ],
+            table,
+        );
+        let (mut gear, kits, slot) = gear_with_gems(&[SWORD_PERK, SKILL, OLD]);
+        for index in [0, 1] {
+            assert_eq!(
+                try_slot(&mut gear, &kits, &rolls, sword_target(), slot, index),
+                Err(CharmRefusal::WrongSlot)
+            );
+        }
+        assert_eq!(gear.bag_count(GEM), GEMS, "nothing taken");
+        try_slot(&mut gear, &kits, &rolls, sword_target(), slot, 2).expect("replaced");
+        assert_eq!(sword_perks(&gear), [SWORD_PERK, SKILL, NEW]);
+        assert_eq!(gear.bag_count(GEM), GEMS - 1, "one charm used");
+        const EMPTY: &str = "PerkID_Charm_EmptyOffense";
+        // Two slots of one kind: always the selected one, whichever of them is empty.
+        for (before, index, after, replaced) in [
+            ([OLD, EMPTY], 1, [OLD, NEW], None),
+            ([OLD, EMPTY], 0, [NEW, EMPTY], Some(OLD)),
+            ([EMPTY, OLD], 1, [EMPTY, NEW], Some(OLD)),
+            ([EMPTY, EMPTY], 1, [EMPTY, NEW], None),
+        ] {
+            let (mut gear, kits, slot) = gear_with_gems(&before);
+            let slotted =
+                try_slot(&mut gear, &kits, &rolls, sword_target(), slot, index).expect("slotted");
+            assert_eq!(sword_perks(&gear), after, "{before:?} slot {index}");
+            assert_eq!(slotted.replaced.as_deref(), replaced);
+        }
+    }
+
+    /// The whole request: the selected slot's charm is overwritten, and the player's bag gets
+    /// the old charm or materials of it.
+    #[test]
+    fn an_overwritten_charm_pays_the_player() {
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, connection, world_with_spawns};
+        const PLAYER: u64 = 1;
+        const NEW: &str = "PerkID_Slottable_New";
+        const OLD_CHARM: &str = "OldCharm";
+        const DUST: &str = "CharmDust";
+        const SEAL: &str = "ChromaticSeal";
+        const OLD: &str = "PerkID_Slottable_Old";
+        const OVERWRITES: u32 = 40;
+        const DUST_EACH: u32 = 100;
+        let offense = |perk_id| perk(perk_id, "OffensiveCharm", "EquippableMainHand");
+        let bucket = |id: &str, entry: &str| PerkBucketRow {
+            id: id.to_owned(),
+            chance: Some(1.0),
+            entries: vec![entry.to_owned()],
+            ..PerkBucketRow::default()
+        };
+        let charm = |id: &str| ItemRollRow {
+            item_id: id.to_owned(),
+            classes: parts(Some("Resource")),
+            resource_bucket: Some(id.to_owned()),
+            socket_type: Some("Offense".to_owned()),
+            ..ItemRollRow::default()
+        };
+        let table = PerkTable::build(PerkSource {
+            sheets: vec![PerkSheet {
+                unique_id: "ItemPerks".to_owned(),
+                perks: vec![offense(NEW), offense(OLD)],
+            }],
+            buckets: vec![bucket(GEM, NEW), bucket(OLD_CHARM, OLD)],
+            ..PerkSource::default()
+        });
+        let sword = ItemRollRow {
+            item_id: SWORD.to_owned(),
+            classes: parts(Some("Weapon+EquippableMainHand+Sword+Melee")),
+            ..ItemRollRow::default()
+        };
+        let mut world = world_with_spawns(Vec::new());
+        let kits = kits_with(&[
+            (GEM, "Resource"),
+            (OLD_CHARM, "Resource"),
+            (DUST, "Resource"),
+            (SEAL, "Resource"),
+        ]);
+        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            kits: kits.clone(),
+            item_rolls: ItemRolls::build([sword, charm(GEM), charm(OLD_CHARM)], table),
+            recipes: nw_content::crafting::Recipes::build(
+                [nw_content::crafting::Recipe {
+                    id: "Old_High".to_owned(),
+                    item: OLD_CHARM.to_owned(),
+                    quantity: 1,
+                    ingredients: [(DUST, DUST_EACH), (SEAL, 1)]
+                        .map(|(item, quantity)| nw_content::crafting::Ingredient {
+                            kind: nw_content::crafting::IngredientKind::Item(item.to_owned()),
+                            quantity,
+                        })
+                        .to_vec(),
+                    stations: Vec::new(),
+                }],
+                [],
+            ),
+            ..Default::default()
+        });
+        let mut admit = admit_at(PLAYER, 0.0, true);
+        admit.backstory = Some(BACKSTORY.to_owned());
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.by_connection[&connection(PLAYER)];
+        for _ in 0..OVERWRITES {
+            let (gear, _, bag_slot) = gear_with_gems(&[OLD, OLD]);
+            let mut player = world
+                .world
+                .get_mut::<crate::world::Player>(entity)
+                .expect("player");
+            let before = player.gear.replace(gear).expect("gear");
+            let held = |item| before.bag_count(item);
+            let (dust, charms, seals) = (held(DUST), held(OLD_CHARM), held(SEAL));
+            let new = player.gear.as_mut().expect("gear");
+            for (item, count) in [(DUST, dust), (OLD_CHARM, charms), (SEAL, seals)] {
+                if count > 0 {
+                    assert!(new.add(kits.item(item).expect("item"), count, ItemReason::GmGive));
+                }
+            }
+            player.last_charm = None;
+            let item = |location, slot| nw_messages::ItemRef {
+                location,
+                slot,
+                instance: NO_INSTANCE,
+                extra: 0,
+            };
+            let target = item(LOCATION_PAPERDOLL_SLOT, slot::MAIN_HAND_OPTION_1);
+            world.slot_charm(entity, PLAYER, target, item(LOCATION_BAG, bag_slot), 1, NOW);
+            let player = world
+                .world
+                .get::<crate::world::Player>(entity)
+                .expect("player");
+            let gear = player.gear.as_ref().expect("gear");
+            assert_eq!(sword_perks(gear), [OLD, NEW], "the selected slot alone");
+            let gained = |item, before| gear.bag_count(item) - before;
+            assert!(gained(DUST, dust) <= 95);
+            match gained(OLD_CHARM, charms) {
+                0 => assert!(gained(SEAL, seals) <= 1),
+                1 => assert_eq!(
+                    (gained(DUST, dust), gained(SEAL, seals)),
+                    (0, 0),
+                    "the charm alone"
+                ),
+                more => panic!("{more} charms"),
+            }
+        }
+        let player = world
+            .world
+            .get::<crate::world::Player>(entity)
+            .expect("player");
+        let gear = player.gear.as_ref().expect("gear");
+        let (dust, charms) = (gear.bag_count(DUST), gear.bag_count(OLD_CHARM));
+        assert!(
+            (8..=32).contains(&charms),
+            "about half of {OVERWRITES}: {charms}"
+        );
+        assert!((250..=1_900).contains(&dust), "about 950: {dust}");
+        let seals = gear.bag_count(SEAL);
+        assert!(
+            (1..=22).contains(&seals),
+            "about a quarter of {OVERWRITES}: {seals}"
+        );
+    }
+
+    /// An item with two gem sockets (gem setting pins) takes a gem in each, unless the
+    /// game's labels exclude the pair.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn two_gem_sockets_take_two_gems() {
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let rolls = ItemRolls::from_tables(&bundle.tables);
+        let mut refused = Vec::new();
+        for item_id in [
+            "Ring_Mythril_T52",
+            "Amulet_Mythril_T52",
+            "2hBow_Slots4_DropT5",
+        ] {
+            let item = rolls.item(item_id).expect("item");
+            let pick = |gem: &ItemRollRow, held: &[String]| {
+                let bucket = gem.resource_bucket.as_deref()?;
+                rolls
+                    .perks
+                    .pick(bucket, item_id, &item.classes, held, &mut |_| 0)
+            };
+            let gems: Vec<_> = rolls
+                .rows()
+                .filter(|row| row.socket_type.as_deref() == Some(SOCKET_GEM))
+                .filter_map(|gem| Some((gem, pick(gem, &[EMPTY_GEM.to_owned()])?)))
+                .collect();
+            println!("{item_id}: {} gems fit", gems.len());
+            assert!(gems.len() > 10, "{item_id}: {}", gems.len());
+            for (first, one) in &gems {
+                for (second, _) in &gems {
+                    if pick(second, std::slice::from_ref(one)).is_none() {
+                        refused.push((item_id, first.item_id.clone(), second.item_id.clone()));
+                    }
+                }
+            }
+        }
+        // The game's own exclusive labels keep two gems of one effect off an item; the others pair.
+        let labels = |gem: &str, item_id: &str| {
+            let item = rolls.item(item_id).expect("item");
+            let bucket = rolls.item(gem).and_then(|row| row.resource_bucket.clone());
+            let id = rolls
+                .perks
+                .pick(
+                    &bucket.expect("bucket"),
+                    item_id,
+                    &item.classes,
+                    &[],
+                    &mut |_| 0,
+                )
+                .expect("perk");
+            rolls.perks.perk(&id).expect("perk").labels.clone()
+        };
+        for (item_id, first, second) in &refused {
+            let (one, two) = (labels(first, item_id), labels(second, item_id));
+            assert!(
+                one.iter().any(|label| two.contains(label)),
+                "{item_id}: {first} {one:?} + {second} {two:?}"
+            );
+        }
+        println!("{} pairs refused, all by a shared label", refused.len());
+    }
+
+    /// The charm perk types are those of the perks that charms give: no fixed perk of an item has
+    /// one, and each perk of a charm has the type of its charm's socket.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn charm_perk_types_name_charms_only() {
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let rolls = ItemRolls::from_tables(&bundle.tables);
+        let mut given = std::collections::HashSet::new();
+        let mut other = Vec::new();
+        for charm in rolls.rows() {
+            let Some(kind) = charm.socket_type.as_deref().and_then(charm_perk_type) else {
+                continue;
+            };
+            let bucket = charm.resource_bucket.as_deref().expect("a bucket");
+            for item in rolls.rows().filter(|row| row.item_id.contains("_DropT5")) {
+                if let Some(id) =
+                    rolls
+                        .perks
+                        .pick(bucket, &item.item_id, &item.classes, &[], &mut |_| 0)
+                {
+                    let perk = rolls.perks.perk(&id).expect("perk");
+                    if !perk.perk_type.eq_ignore_ascii_case(kind) {
+                        other.push((charm.item_id.clone(), id.clone(), perk.perk_type.clone()));
+                    }
+                    given.insert(id);
+                }
+            }
+        }
+        other.sort();
+        other.dedup();
+        println!("{} perks of charms; other type: {other:?}", given.len());
+        assert!(given.len() > 100, "{}", given.len());
+        assert!(other.is_empty(), "{other:?}");
+        assert!(
+            given
+                .iter()
+                .all(|id| !id.to_lowercase().contains("_fixed_")),
+            "a charm gives a fixed perk"
+        );
+        for id in [
+            "PerkID_Fixed_Armor_Conditioning_Thrust",
+            "PerkID_Fixed_Armor_LifestealNoConsumable",
+            "PerkID_Fixed_Weapon_HealOnDmg",
+            "PerkID_Fixed_Ring_OnTargetDoT_DoTDurRed",
+            "PerkID_Fixed_Earring_OnPotionFort",
+        ] {
+            let kind = &rolls.perks.perk(id).expect("fixed perk").perk_type;
+            println!("{id}: {kind}");
+            assert!(!kind.to_lowercase().ends_with("charm"), "{id}: {kind}");
+        }
     }
 
     /// Every runeglass gem (socket type `Runeglass`) fits the gem socket of the soulmark gear: a

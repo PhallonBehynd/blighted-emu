@@ -15,11 +15,11 @@
 //!   form of one door).
 //! - The region is the territory (`IsTerritory`) of the point; an entrance has no territory list
 //!   and takes the region of the nearest landmark that has one.
-//! - A settlement or an outpost with a retail town point
-//!   ([`sim::retail_home_points::TOWN_POINTS`]) stands at that point: where a fast travel there
-//!   arrives. Every other place stands at its level point; the sim's teleport lands the body on
-//!   the nearest dry floor with room for it ([`nw_sim_core::landing_place`]). Live 2026-12-12:
-//!   landmark points put the body in the sea, inside a tree and in a creek bed.
+//! - A settlement or an outpost with a town point ([`nw_world::travel_slices::town_points`])
+//!   stands at that point: where a fast travel there arrives. Every other place stands at its
+//!   level point; the sim's teleport lands the body on the nearest dry floor with room for it
+//!   ([`nw_sim_core::landing_place`]). Live 2026-12-12: landmark points put the body in the sea,
+//!   inside a tree and in a creek bed.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -30,8 +30,8 @@ use nw_content::{ContentBundle, Tables};
 use nw_world::WorldFile;
 use nw_world::dungeon_areas::DungeonAreas;
 use nw_world::records::{Capital, Landmark};
+use nw_world::travel_slices::{TownPoint, town_points};
 use serde::Serialize;
-use sim::retail_home_points::TOWN_POINTS;
 
 /// The route of the places.
 pub const PLACES_ROUTE: &str = "/api/world/places";
@@ -128,6 +128,7 @@ impl Territories {
     }
 
     /// A list of `(id, territory)` pairs.
+    #[cfg(test)]
     pub fn from_list(list: impl IntoIterator<Item = (u16, Territory)>) -> Self {
         Self(list.into_iter().collect())
     }
@@ -159,22 +160,11 @@ impl Territories {
     }
 }
 
-/// The places of the level of `bundle`.
-pub fn places_of_bundle(world: &WorldFile, bundle: &ContentBundle) -> Vec<Place> {
-    let territories = Territories::of_tables(&bundle.tables, &bundle.text);
-    let catalog = InstanceCatalog::from_tables(&bundle.tables);
-    let areas = DungeonAreas::of_level(world, &bundle.tables);
-    let display_names: HashMap<&str, &str> = bundle
-        .tables
-        .game_mode_data
-        .iter()
-        .flat_map(|table| &table.rows)
-        .filter_map(|row| {
-            let name = english(&bundle.text, row.display_name.as_deref()?)?;
-            Some((row.game_mode_id.as_str(), name))
-        })
-        .collect();
-    let territory_names: HashMap<&str, &str> = bundle
+/// The English name of each game mode of `bundle`, by game mode id: its `DisplayName`, else the
+/// name of the territory definition of that `GameMode` (some trials have no display name; a
+/// later entry of the same id wins when collected, so the display names come last).
+fn mode_names(bundle: &ContentBundle) -> HashMap<&str, &str> {
+    let territory_names = bundle
         .tables
         .territory_definition
         .iter()
@@ -182,8 +172,46 @@ pub fn places_of_bundle(world: &WorldFile, bundle: &ContentBundle) -> Vec<Place>
         .filter_map(|row| {
             let name = english(&bundle.text, row.name_localization_key.as_deref()?)?;
             Some((row.game_mode.as_deref()?, name))
-        })
-        .collect();
+        });
+    let display_names = bundle
+        .tables
+        .game_mode_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let name = english(&bundle.text, row.display_name.as_deref()?)?;
+            Some((row.game_mode_id.as_str(), name))
+        });
+    territory_names.chain(display_names).collect()
+}
+
+/// The English name of each instance level of `bundle`, by level folder: the display name of
+/// its first game mode that is not a mutated one and has a name, else of any.
+pub fn map_names_of_bundle(bundle: &ContentBundle) -> BTreeMap<String, String> {
+    let mode_names = mode_names(bundle);
+    let catalog = InstanceCatalog::from_tables(&bundle.tables);
+    let mut modes: Vec<_> = catalog.modes().collect();
+    modes.sort_by_key(|mode| (mode.mutable, mode.id.clone()));
+    let mut names = BTreeMap::new();
+    for mode in modes {
+        let Some(name) = mode_names.get(mode.id.as_str()) else {
+            continue;
+        };
+        for map in mode.maps() {
+            names
+                .entry(map.folder.clone())
+                .or_insert_with(|| (*name).to_owned());
+        }
+    }
+    names
+}
+
+/// The places of the level of `bundle`.
+pub fn places_of_bundle(world: &WorldFile, bundle: &ContentBundle) -> Vec<Place> {
+    let territories = Territories::of_tables(&bundle.tables, &bundle.text);
+    let catalog = InstanceCatalog::from_tables(&bundle.tables);
+    let areas = DungeonAreas::of_level(world, &bundle.tables);
+    let mode_names = mode_names(bundle);
     places_of(world, &territories, |capital| {
         let mode = entrance_mode(
             catalog.modes(),
@@ -198,9 +226,8 @@ pub fn places_of_bundle(world: &WorldFile, bundle: &ContentBundle) -> Vec<Place>
                 return None;
             }
         };
-        let name = display_names
+        let name = mode_names
             .get(mode.id.as_str())
-            .or_else(|| territory_names.get(mode.id.as_str()))
             .map_or_else(|| mode.id.clone(), |name| (*name).to_owned());
         Some(Entrance {
             mode: mode.id.clone(),
@@ -228,10 +255,11 @@ pub fn places_of(
     territories: &Territories,
     entrance_of: impl Fn(&Capital) -> Option<Entrance>,
 ) -> Vec<Place> {
+    let towns = town_points(&world.respawn_points, &world.landmarks);
     let mut places: Vec<Place> = world
         .landmarks
         .iter()
-        .filter_map(|landmark| landmark_place(landmark, territories))
+        .filter_map(|landmark| landmark_place(landmark, territories, &towns))
         .collect();
     let mut entrances: Vec<(String, Place)> = Vec::new();
     for capital in &world.capitals {
@@ -271,7 +299,11 @@ pub fn places_of(
     places
 }
 
-fn landmark_place(landmark: &Landmark, territories: &Territories) -> Option<Place> {
+fn landmark_place(
+    landmark: &Landmark,
+    territories: &Territories,
+    towns: &[TownPoint],
+) -> Option<Place> {
     let kind = match landmark.landmark_type {
         SETTLEMENT_LANDMARK => PlaceKind::Settlement,
         OUTPOST_LANDMARK => PlaceKind::Outpost,
@@ -287,13 +319,9 @@ fn landmark_place(landmark: &Landmark, territories: &Territories) -> Option<Plac
         territories.name(ids)?.to_owned()
     };
     let town_point = matches!(kind, PlaceKind::Settlement | PlaceKind::Outpost)
-        .then(|| {
-            TOWN_POINTS
-                .iter()
-                .find(|town| ids.contains(&town.territory))
-        })
+        .then(|| towns.iter().find(|town| ids.contains(&town.territory)))
         .flatten();
-    let [x, y, z] = town_point.map_or(landmark.position, |town| town.position);
+    let [x, y, z] = town_point.map_or(landmark.position, |town| town.point.position);
     Some(Place {
         kind,
         name,
@@ -325,6 +353,8 @@ fn nearest_region<'a>(
 
 #[cfg(test)]
 mod tests {
+    use nw_messages::home_point_kind;
+    use nw_world::travel_slices::RespawnPoint;
 
     use super::*;
 
@@ -335,6 +365,9 @@ mod tests {
     const SHRINE_POI: u16 = 10228;
     const OUTPOST_AREA: u16 = 9210;
     const OUTPOST_POI: u16 = 10330;
+    /// The settlement's and the outpost's respawn points, near their landmarks.
+    const TOWN_POINT: [f32; 3] = [7_360.0, 3_792.0, 117.0];
+    const OUTPOST_POINT: [f32; 3] = [3_878.0, 6_982.0, 157.0];
 
     fn territory(name: &str, region: bool, poi: bool, area: bool) -> Territory {
         Territory {
@@ -366,6 +399,14 @@ mod tests {
             position,
             territory_ids: ids.to_vec(),
             ..Landmark::default()
+        }
+    }
+
+    fn town_point(position: [f32; 3]) -> RespawnPoint {
+        RespawnPoint {
+            kind: home_point_kind::TOWN,
+            position,
+            ..RespawnPoint::default()
         }
     }
 
@@ -410,6 +451,7 @@ mod tests {
                 landmark(SHRINE_LANDMARK, [5.0, 5.0, 5.0], &[AREA]),
                 landmark(20, [0.0, 0.0, 0.0], &[REGION, TOWN]),
             ],
+            respawn_points: vec![town_point(TOWN_POINT), town_point(OUTPOST_POINT)],
             ..WorldFile::default()
         };
         let places = places_of(&world, &territories(), |_| None);
@@ -434,12 +476,12 @@ mod tests {
         );
         assert_eq!(
             [places[1].x, places[1].y, places[1].z],
-            [7_359.36, 3_792.735, 117.079_765],
-            "a town stands at its retail town point, not at its landmark under the terrain"
+            TOWN_POINT,
+            "a town stands at its town point, not at its landmark under the terrain"
         );
         assert_eq!(
             [places[2].x, places[2].y, places[2].z],
-            [3_878.831_3, 6_982.706_5, 157.289_55],
+            OUTPOST_POINT,
             "an outpost at its town point"
         );
         assert_eq!(
@@ -477,6 +519,23 @@ mod tests {
             .map(|place| (place.name.as_str(), place.kind, [place.x, place.y, place.z]))
             .collect();
         assert!(without.is_empty(), "no landing: {without:?}");
+    }
+
+    /// The instance levels of the installed game data have their English names.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn instance_levels_have_their_english_names() {
+        let layout = nw_content::layout::repo_layout();
+        let bundle = ContentBundle::load(&layout).expect("the bundle");
+        let names = map_names_of_bundle(&bundle);
+        assert_eq!(
+            names.get("nw_dungeon_windsward_00").map(String::as_str),
+            Some("Amrine Excavation")
+        );
+        assert_eq!(
+            names.get("nw_trial_dw_dracula").map(String::as_str),
+            Some("Lilith's Dream")
+        );
     }
 
     #[test]

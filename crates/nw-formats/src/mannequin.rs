@@ -42,34 +42,13 @@ const TAG_DEFINITION: &str = "TagDefinition";
 const GROUP_ELEMENT: &str = "Group";
 const TAG_ELEMENT: &str = "Tag";
 const NAME_ATTRIBUTE: &str = "name";
-const PRIORITY_ATTRIBUTE: &str = "priority";
 const ACTION_ELEMENT: &str = "Action";
 const ACTION_NAME_ATTRIBUTE: &str = "ActionName";
 const ALIAS_ATTRIBUTE: &str = "Alias";
 const ACTION_LISTS_ELEMENT: &str = "ActionLists";
-const VIRTUAL_INPUT_LISTS_ELEMENT: &str = "VirtualInputLists";
 const IGNORED_BY_GRID_ATTRIBUTE: &str = "IsIgnoredByGrid";
 const INPUT_REQUIREMENTS_ATTRIBUTE: &str = "InputRequirements";
 const INPUT_BACK_TICKS_ATTRIBUTE: &str = "InputRequirementsBackTicks";
-const ALIASES_ELEMENT: &str = "Aliases";
-const ALIAS_ELEMENT: &str = "Alias";
-const ALIAS_NAME_ATTRIBUTE: &str = "Name";
-const TRANSITION_RULES_ELEMENT: &str = "TransitionRules";
-const RULE_ELEMENT: &str = "Rule";
-const RULE_FROM_ATTRIBUTE: &str = "From";
-const RULE_TO_ATTRIBUTE: &str = "To";
-const RULE_TRANSITION_ATTRIBUTE: &str = "Transition";
-const RULE_SCOPE_ATTRIBUTE: &str = "ScopeBehavior";
-const RULE_CONDITION_ELEMENT: &str = "Condition";
-const RULE_BUFFER_ELEMENT: &str = "BufferCondition";
-const RULE_NEVER: &str = "Never";
-const RULE_SOMETIMES: &str = "Sometimes";
-const SCOPE_PASSIVE: &str = "Passive";
-const SCOPE_AGGRESSIVE: &str = "Aggressive";
-/// The separator of the aliases of a rule's `From` and `To` (`Idle,SprintPoseTrans`).
-const RULE_ALIAS_SEPARATOR: char = ',';
-/// The `From` or `To` of a rule that names every alias.
-pub const ANY_ALIAS: &str = "*";
 const ACTION_LIST_ELEMENT: &str = "ActionList";
 const PATH_ATTRIBUTE: &str = "Path";
 const FRAGMENT_LIST: &str = "FragmentList";
@@ -92,9 +71,10 @@ const DEFAULT_SPEED: f64 = 1.0;
 const DEFAULT_WEIGHT: f64 = 1.0;
 const BLEND_ELEMENT: &str = "Blend";
 const EXIT_TIME_ATTRIBUTE: &str = "ExitTime";
-const DURATION_ATTRIBUTE: &str = "Duration";
 const PROCEDURAL_ELEMENT: &str = "Procedural";
 const TYPE_ATTRIBUTE: &str = "type";
+/// what parts the values of a parameter that is a list
+pub const PARAM_LIST_SEPARATOR: &str = ",";
 const PROCEDURAL_PARAMS: &str = "ProceduralParams";
 const VALUE_ATTRIBUTE: &str = "value";
 const ACTION_LIST_NAME_ATTRIBUTE: &str = "Name";
@@ -121,6 +101,22 @@ const THEN_ACTIVITY_ELEMENT: &str = "ThenActivity";
 const CAST_SPELL_ELEMENT: &str = "CastSpell";
 /// The activity that runs a `TriggerEntityComponent` of the character's slice.
 const TRIGGER_ENTITY_ELEMENT: &str = "TriggerEntity";
+/// The activity that kills its character (`DeathAction`, read by `FUN_142ad8240`).
+const DEATH_ELEMENT: &str = "Death";
+const TRIGGER_OPTION_ATTRIBUTE: &str = "TriggerOption";
+/// The `TriggerOption` that waits for the end of the action.
+const ON_EXIT_VALUE: &str = "OnExit";
+/// The activity that gives an order to those that its character called.
+const ASSIGN_ORDER_ELEMENT: &str = "AIAssignOrder";
+const ORDER_ATTRIBUTE: &str = "Order";
+const DEATH_DELAY_ATTRIBUTE: &str = "DelayTime";
+const CLEAR_CONTRIBUTORS_ATTRIBUTE: &str = "ClearContributors";
+/// The activity that stands its character up from death's door (`ReviveFromDeathsDoor`, read by
+/// `FUN_142b69c60`).
+const REVIVE_ELEMENT: &str = "ReviveFromDeathsDoor";
+/// The one delay the client reads: the `DelayTime` that 2 lists write is no field of it.
+const REVIVE_DELAY_ATTRIBUTE: &str = "DelayTimeSeconds";
+const REVIVE_HEALTH_ATTRIBUTE: &str = "HealthPercent";
 /// The trigger name of its `<Default>`.
 const TRIGGER_NAME_ATTRIBUTE: &str = "TriggerName";
 const CAST_RAYCAST_ELEMENT: &str = "CastSpellRaycast";
@@ -269,6 +265,11 @@ const TAKE_VALUE: &str = "Take";
 /// `<ClearActiveAbilityMoveInput><Default AbilityName OnEnter OnExit>`: the action clears an
 /// ability key press ([`MoveClear`]).
 const CLEAR_MOVE_ELEMENT: &str = "ClearActiveAbilityMoveInput";
+/// `<SetWeaponAccuracyBonus><Default StanceBonus MovementBonus>`: the weapon accuracy bonus of
+/// the stance and the movement while the action runs ([`AccuracyActivity`]).
+const WEAPON_ACCURACY_ELEMENT: &str = "SetWeaponAccuracyBonus";
+const STANCE_BONUS_ATTRIBUTE: &str = "StanceBonus";
+const MOVEMENT_BONUS_ATTRIBUTE: &str = "MovementBonus";
 /// `<ClearMannequinTagGroup><Default TagGroupName OnEnter OnExit>`: the action clears every tag
 /// of a Mannequin tag group ([`GroupClear`]).
 const CLEAR_TAG_GROUP_ELEMENT: &str = "ClearMannequinTagGroup";
@@ -302,6 +303,8 @@ const MS_PER_SECOND: f64 = 1_000.0;
 const REACTION_ROW_ELEMENT: &str = "ReactionTableData";
 const POWER_LEVEL_ATTRIBUTE: &str = "PowerLevel";
 const REACTION_ATTRIBUTE: &str = "Reaction";
+const ALIGN_ATTRIBUTE: &str = "AlignToDirection";
+const ALIGN_OFFSET_ATTRIBUTE: &str = "AlignOffsetAngle";
 /// The power level of a row for every hit.
 const ANY_POWER_LEVEL: &str = "*";
 /// How deep named conditions may name others (a named condition that names itself stops there).
@@ -599,6 +602,10 @@ const ENTRY_NAME: &str = "name";
 const ENTRY_PATH: &str = "path";
 /// The entry name that makes the folder of the wildcard entries after it.
 const FOLDER_ENTRY: &str = "#filepath";
+/// The element of a `.chrparams` file with the character's directional poses, and the word of a
+/// pose's name in one of its entries.
+const DIRECTIONAL_BLENDS: &str = "DirectionalBlends";
+const POSE_TOKEN: &str = "AnimToken";
 /// The entry name that takes in another animation list.
 const INCLUDE_ENTRY: &str = "$Include";
 
@@ -621,6 +628,9 @@ pub struct AnimationList {
     /// Its `$Include` and `#filepath` entries, in file order; the other entries (wildcards,
     /// event databases) are left out.
     pub sources: Vec<AnimationSource>,
+    /// The words that make a clip of the character an aim or look pose when its name has one
+    /// (`<DirectionalBlends>`: `aim_poses` and `Look_Poses` for the player), in file order.
+    pub pose_tokens: Vec<String>,
 }
 
 impl AnimationList {
@@ -649,7 +659,23 @@ impl AnimationList {
                 }
             })
             .collect();
-        Ok(Self { sources })
+        let mut pose_tokens = Vec::new();
+        let mut nodes: Vec<&Node> = root.children.iter().rev().collect();
+        while let Some(node) = nodes.pop() {
+            if node.name == DIRECTIONAL_BLENDS {
+                pose_tokens.extend(
+                    node.children
+                        .iter()
+                        .filter_map(|entry| entry.attribute(POSE_TOKEN))
+                        .map(str::to_owned),
+                );
+            }
+            nodes.extend(node.children.iter().rev());
+        }
+        Ok(Self {
+            sources,
+            pose_tokens,
+        })
     }
 }
 
@@ -799,23 +825,11 @@ pub struct TagBits {
     pub value: u8,
 }
 
-/// A group of a Mannequin tag definition (`<Group name>`): its tags share the bits of one value
-/// in the tag state, so at most one of them is on at a time.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TagGroup {
-    /// `name`.
-    pub name: String,
-    /// The names of its tags, in file order.
-    pub tags: Vec<String>,
-}
-
-/// A Mannequin tag definition: the bits of each tag, and its groups.
+/// A Mannequin tag definition: the bits of each tag. The tags of a group (`<Group name>`) share
+/// the bits of one value in the tag state, so at most one of them is on at a time.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TagDefinition {
     tags: HashMap<String, TagBits>,
-    groups: Vec<TagGroup>,
-    /// The `priority` of each tag that writes one.
-    priorities: HashMap<String, u32>,
     /// Every tag, in file order (a group's tags where the group stands).
     file_order: Vec<String>,
 }
@@ -837,15 +851,11 @@ impl TagDefinition {
         }
         let entries = &root.child(TAGS_ELEMENT)?.children;
         let name_of = |node: &Node| node.attribute(NAME_ATTRIBUTE).map(str::to_owned);
-        let named_groups: Vec<TagGroup> = entries
+        let groups: Vec<Vec<String>> = entries
             .iter()
             .filter(|node| node.name == GROUP_ELEMENT)
-            .map(|group| TagGroup {
-                name: name_of(group).unwrap_or_default(),
-                tags: group.children.iter().filter_map(name_of).collect(),
-            })
+            .map(|group| group.children.iter().filter_map(name_of).collect())
             .collect();
-        let groups: Vec<&Vec<String>> = named_groups.iter().map(|group| &group.tags).collect();
         let singles: Vec<String> = entries
             .iter()
             .filter(|node| node.name == TAG_ELEMENT)
@@ -857,17 +867,8 @@ impl TagDefinition {
             .filter(|node| node.name == TAG_ELEMENT)
             .filter_map(name_of)
             .collect();
-        let priorities: HashMap<String, u32> = entries
-            .iter()
-            .flat_map(|node| std::iter::once(node).chain(node.children.iter()))
-            .filter(|node| node.name == TAG_ELEMENT)
-            .filter_map(|tag| {
-                let priority = tag.attribute(PRIORITY_ATTRIBUTE)?.parse().ok()?;
-                Some((name_of(tag)?, priority))
-            })
-            .collect();
         let mut tags = HashMap::new();
-        let mut groups_left: Vec<&Vec<String>> = groups;
+        let mut groups_left = groups;
         let mut singles_left = singles.iter();
         let mut byte: u8 = 0;
         while !groups_left.is_empty() || singles_left.len() > 0 {
@@ -912,28 +913,12 @@ impl TagDefinition {
             }
             byte += 1;
         }
-        Ok(Self {
-            tags,
-            groups: named_groups,
-            priorities,
-            file_order,
-        })
+        Ok(Self { tags, file_order })
     }
 
     /// Every tag, in file order: a group's tags where the group stands.
     pub fn file_order(&self) -> &[String] {
         &self.file_order
-    }
-
-    /// The `priority` of each tag that writes one (player tags: `Crouch` 2, `Aim` 1): of the
-    /// entries of a fragment that fit a tag state, the one with the highest sum plays.
-    pub fn priorities(&self) -> &HashMap<String, u32> {
-        &self.priorities
-    }
-
-    /// Its groups, in file order.
-    pub fn groups(&self) -> &[TagGroup] {
-        &self.groups
     }
 
     /// Every tag with its bits.
@@ -986,6 +971,27 @@ impl TagDefinition {
         }
         state
     }
+
+    /// whether tag `name` (any case) is on in `state`
+    pub fn is_on(&self, state: &[u8; TAG_STATE_LEN], name: &str) -> bool {
+        let Some(bits) = self
+            .tags
+            .iter()
+            .find(|(own, _)| own.eq_ignore_ascii_case(name))
+            .map(|(_, bits)| *bits)
+        else {
+            return false;
+        };
+        // the bits of its group: those of the greatest value there
+        let greatest = self
+            .tags
+            .values()
+            .filter(|own| (own.byte, own.shift) == (bits.byte, bits.shift))
+            .map(|own| own.value)
+            .fold(bits.value, u8::max);
+        let mask = u8::MAX >> greatest.leading_zeros();
+        (state[usize::from(bits.byte)] >> bits.shift) & mask == bits.value
+    }
 }
 
 impl FromIterator<(String, TagBits)> for TagDefinition {
@@ -993,8 +999,6 @@ impl FromIterator<(String, TagBits)> for TagDefinition {
     fn from_iter<T: IntoIterator<Item = (String, TagBits)>>(tags: T) -> Self {
         Self {
             tags: tags.into_iter().collect(),
-            groups: Vec::new(),
-            priorities: HashMap::new(),
             file_order: Vec::new(),
         }
     }
@@ -1022,53 +1026,6 @@ pub struct GridAction {
     pub input_back_ticks: Option<u32>,
 }
 
-/// Whether a grid rule lets its transition happen (the grid cell value,
-/// `CharacterActionGridCellValue`). Observed (rule loader `FUN_142a4a030`, build 25810808): the
-/// value is `Always` when the rule names no `Transition`, and a rule of value `Always` with a
-/// `<Condition>` or a `<BufferCondition>` takes the value `Sometimes`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum RuleTransition {
-    /// `Transition="Never"`.
-    Never,
-    /// `Transition="Always"`, or no `Transition`, with no condition: the transition happens.
-    Always,
-    /// `Transition="Sometimes"`, or `Always` (said or not) with a `<Condition>` or a
-    /// `<BufferCondition>`: while the rule's `<Condition>` holds.
-    #[default]
-    OnCondition,
-}
-
-/// `ScopeBehavior` of a grid rule: how the new action takes the scopes of the running one.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ScopeBehavior {
-    /// `Passive`.
-    Passive,
-    /// `Moderate`, and a rule that names none.
-    #[default]
-    Moderate,
-    /// `Aggressive`.
-    Aggressive,
-}
-
-/// One `<Rule>` of a grid's `<TransitionRules>`: whether an action of an alias in `to` may start
-/// while one of an alias in `from` runs. Later rules of the file overrule earlier ones for the
-/// alias pairs they name (the file starts with `From="*" To="*" Transition="Never"`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct GridRule {
-    /// `From`, split at `,` ([`ANY_ALIAS`]: every alias).
-    pub from: Vec<String>,
-    /// `To`, split at `,`.
-    pub to: Vec<String>,
-    /// `Transition`.
-    pub transition: RuleTransition,
-    /// `ScopeBehavior`.
-    pub scope: ScopeBehavior,
-    /// `<Condition>`: all its parts.
-    pub condition: Option<Condition>,
-    /// `<BufferCondition>`: while it holds, the wish to start is kept until the condition holds.
-    pub buffer: Option<Condition>,
-}
-
 /// One `<ActionList>` of a grid's `<ActionLists>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GridList {
@@ -1088,9 +1045,19 @@ impl GridList {
         pak_path(&self.path)
     }
 
-    /// Whether its `<AliasMap>` names action `name` (the client compares the names without
-    /// case: `_stricmp` in `FUN_142a4f6c0`).
+    /// Whether its `<AliasMap>` names action `name`, in the same case. `FUN_142a4f6c0` compares
+    /// without case (`_stricmp`), but only to check the file. Inferred (retail captures): the
+    /// numbering compares with case, since `cryptkeeper.grid` writes 5 names `Gravedigger_*`
+    /// where its list has `GraveDigger_*`, and retail's numbers do not count them. No other grid
+    /// of build 25810808 writes a name in another case than its list.
     pub fn names(&self, name: &str) -> bool {
+        self.aliased.iter().any(|action| action.name == name)
+    }
+
+    /// Whether the creature may play action `name`: its `<AliasMap>` names it in any case, as
+    /// `FUN_142a4f6c0` compares. Observed (retail): the cryptkeepers played
+    /// `GraveDigger_WalkBackFar` 29 times, which their grid writes `Gravedigger_WalkBackFar`.
+    pub fn plays(&self, name: &str) -> bool {
         self.aliased
             .iter()
             .any(|action| action.name.eq_ignore_ascii_case(name))
@@ -1114,7 +1081,8 @@ pub fn pak_path(path: &str) -> String {
 
 impl CageGrid {
     /// The action lists of `*.grid`, in file order: the `<ActionList>`s of its `<ActionLists>`
-    /// (the `<ReactionTables>` lists name no actions).
+    /// (the `<ReactionTables>` lists name no actions). `legionsignifer.grid` writes two of its
+    /// entries `Actionname`, and retail's numbers count both (Observed, retail captures).
     ///
     /// # Errors
     ///
@@ -1147,7 +1115,7 @@ impl CageGrid {
                         .into_iter()
                         .filter_map(|action| {
                             Some(GridAction {
-                                name: action.attribute(ACTION_NAME_ATTRIBUTE)?.to_owned(),
+                                name: action.attribute_any_case(ACTION_NAME_ATTRIBUTE)?.to_owned(),
                                 alias: action.attribute(ALIAS_ATTRIBUTE).map(str::to_owned),
                                 ignored_by_grid: action
                                     .attribute(IGNORED_BY_GRID_ATTRIBUTE)
@@ -1163,86 +1131,6 @@ impl CageGrid {
                         })
                         .collect(),
                 })
-            })
-            .collect())
-    }
-
-    /// The alias names of `*.grid`, in file order (`<Aliases>`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MannequinError`] when the XML is not well formed.
-    pub fn aliases(text: &str) -> Result<Vec<String>, MannequinError> {
-        let root = parse_tree(text)?;
-        Ok(root
-            .children
-            .iter()
-            .filter(|child| child.name == ALIASES_ELEMENT)
-            .flat_map(|aliases| &aliases.children)
-            .filter(|alias| alias.name == ALIAS_ELEMENT)
-            .filter_map(|alias| alias.attribute(ALIAS_NAME_ATTRIBUTE).map(str::to_owned))
-            .collect())
-    }
-
-    /// The pak paths ([`pak_path`]) of the virtual input lists of `*.grid`, in file order
-    /// (`<VirtualInputLists>`): each named condition of these lists is the virtual input of its
-    /// name, which `<IfInput>` tests read (`playerinput_combat.actionlist` names
-    /// `attack_primary_virtual`, `ForwardNav`, `attack_success`, ...).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MannequinError`] when the XML is not well formed.
-    pub fn virtual_input_lists(text: &str) -> Result<Vec<String>, MannequinError> {
-        let root = parse_tree(text)?;
-        Ok(root
-            .children
-            .iter()
-            .filter(|child| child.name == VIRTUAL_INPUT_LISTS_ELEMENT)
-            .flat_map(|lists| &lists.children)
-            .filter(|list| list.name == ACTION_LIST_ELEMENT)
-            .filter_map(|list| list.attribute(PATH_ATTRIBUTE).map(pak_path))
-            .collect())
-    }
-
-    /// The transition rules of `*.grid`, in file order (`<TransitionRules>`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MannequinError`] when the XML is not well formed.
-    pub fn rules(text: &str) -> Result<Vec<GridRule>, MannequinError> {
-        let root = parse_tree(text)?;
-        Ok(root
-            .children
-            .iter()
-            .filter(|child| child.name == TRANSITION_RULES_ELEMENT)
-            .flat_map(|rules| &rules.children)
-            .filter(|rule| rule.name == RULE_ELEMENT)
-            .map(|rule| {
-                let condition = condition_of(rule, RULE_CONDITION_ELEMENT);
-                let buffer = condition_of(rule, RULE_BUFFER_ELEMENT);
-                GridRule {
-                    from: rule
-                        .attribute(RULE_FROM_ATTRIBUTE)
-                        .map(|names| split_names(names, RULE_ALIAS_SEPARATOR))
-                        .unwrap_or_default(),
-                    to: rule
-                        .attribute(RULE_TO_ATTRIBUTE)
-                        .map(|names| split_names(names, RULE_ALIAS_SEPARATOR))
-                        .unwrap_or_default(),
-                    transition: match rule.attribute(RULE_TRANSITION_ATTRIBUTE) {
-                        Some(RULE_NEVER) => RuleTransition::Never,
-                        Some(RULE_SOMETIMES) => RuleTransition::OnCondition,
-                        _ if condition.is_some() || buffer.is_some() => RuleTransition::OnCondition,
-                        _ => RuleTransition::Always,
-                    },
-                    scope: match rule.attribute(RULE_SCOPE_ATTRIBUTE) {
-                        Some(SCOPE_PASSIVE) => ScopeBehavior::Passive,
-                        Some(SCOPE_AGGRESSIVE) => ScopeBehavior::Aggressive,
-                        _ => ScopeBehavior::Moderate,
-                    },
-                    condition,
-                    buffer,
-                }
             })
             .collect())
     }
@@ -1313,12 +1201,9 @@ pub struct AnimClip {
     /// When it starts: the sum of the layer's blend exit times up to it, seconds after the
     /// fragment starts.
     pub start_s: f64,
-    /// The point of the animation it starts at (the blend's `StartTime`), seconds (Observed fit:
-    /// `grtswrd_prim_c1` at 0.1448 s and 1.15 times as fast puts the greatsword's
-    /// 0.433-0.533 s damage window on the clip's horizontal swing, frames 19 to 23).
-    pub anim_start_s: f64,
-    /// Its blend-in time (the blend's `Duration`), seconds.
-    pub blend_s: f64,
+    /// The blend's `StartTime`: how much of its play it leaves out at its start, seconds at its own
+    /// speed ([`Self::anim_start_s`]).
+    pub start_time_s: f64,
     /// How fast it plays (`speed`, 1 when not written).
     pub speed: f64,
     /// Whether it loops (`flags` has `Loop`).
@@ -1347,9 +1232,20 @@ pub struct AnimClip {
 }
 
 impl AnimClip {
+    /// The point of the animation it starts at, seconds: its `StartTime` times its speed, and its
+    /// `StartTime` for a clip that stands still (Observed: client build 25810808 `FUN_146da8960`).
+    pub fn anim_start_s(&self) -> f64 {
+        if self.speed == 0.0 {
+            self.start_time_s
+        } else {
+            self.start_time_s * self.speed
+        }
+    }
+
     /// Where it ends when it plays its animation of `length_s` seconds to the end: its start
-    /// plus the rest of the animation from its `StartTime` at its speed, in f32 as the game
-    /// times clips (Observed: the elk's `POI_Graze` of three chained clips, 0.6 + 9.366667 +
+    /// plus the whole animation at its speed, less its `StartTime`, in f32 as the game times
+    /// clips (Observed: client build 25810808 `FUN_146d86ce0`, where a clip that stands still has
+    /// no length; and: the elk's `POI_Graze` of three chained clips, 0.6 + 9.366667 +
     /// 1.1 s in f32, is 11.066668 s, the database's own `ExitTime` after it and past tick 332,
     /// where 111 retail plays of the reindeer and 4 of the spring stag stopped (none at 331;
     /// `11-elysian-wilds-8330a50b70ad5744/09a_m2_findoakes-...` 354.229 s the first); the f64 sum,
@@ -1357,18 +1253,24 @@ impl AnimClip {
     pub fn natural_end_s(&self, length_s: f64) -> f64 {
         // Lengths and times of seconds, as the game holds them.
         #[allow(clippy::cast_possible_truncation, reason = "the game's f32 times")]
-        let (start, length, anim_start, speed) = (
+        let (start, length, start_time, speed) = (
             self.start_s as f32,
             length_s as f32,
-            self.anim_start_s as f32,
+            self.start_time_s as f32,
             self.speed as f32,
         );
-        f64::from(start + (length - anim_start).max(0.0) / speed)
+        let plays = if speed > 0.0 {
+            length / speed - start_time
+        } else {
+            0.0
+        };
+        f64::from(start + plays.max(0.0))
     }
 }
 
 impl ProcClip {
-    /// The value of parameter `key`; `None` when the clip has none.
+    /// The value of parameter `key`, a list joined by [`PARAM_LIST_SEPARATOR`]; `None` when the clip
+    /// has none.
     pub fn param(&self, key: &str) -> Option<&str> {
         self.params
             .iter()
@@ -1405,6 +1307,15 @@ pub struct Fragment {
 }
 
 impl Fragment {
+    /// Whether this is an entry of fragment `name`, in any case.
+    ///
+    /// The game's files spell some fragments in two ways: `skeleton.grid` and its action list say
+    /// `Attack_2H_Whirlwind`, the animation database `Attack_2h_Whirlwind`. Retail skeletons play
+    /// it (Observed, 140 times); no database holds two spellings of one name.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+
     /// The body's animation: the first clip of the animation layers with a weight above 0, else
     /// the first clip (Inferred: the dagger's attacks and the rapier's third have only clips of
     /// weight 0, and they swing the weapon in the game, so the clip is played all the same).
@@ -1417,7 +1328,7 @@ impl Fragment {
 
     /// Times the clips that start after the one before them ([`AnimClip::after_previous`]) and
     /// the clips an empty clip ends when they end ([`AnimClip::chained_end`]): such a clip ends
-    /// `(length - StartTime) / speed` after its start, the chained clip starts there, and the
+    /// `length / speed - StartTime` after its start, the chained clip starts there, and the
     /// later clips of its layer move with it (their exit times count from it). `length_s` gives
     /// an animation's length in seconds; `None` when it is not known. Without a length, or for
     /// a looping clip, the entry keeps [`Fragment::awaits_clip_lengths`] set. Timing twice
@@ -1546,9 +1457,8 @@ fn anim_clips(layer: &Node) -> Result<(Vec<AnimClip>, Option<f64>), MannequinErr
                 clips.push(AnimClip {
                     name: name.to_owned(),
                     start_s: time_s,
-                    anim_start_s: blend
+                    start_time_s: blend
                         .map_or(0.0, |blend| number_or(blend, START_TIME_ATTRIBUTE, 0.0)),
-                    blend_s: blend.map_or(0.0, |blend| number_or(blend, DURATION_ATTRIBUTE, 0.0)),
                     speed: number_or(node, SPEED_ATTRIBUTE, DEFAULT_SPEED),
                     looped: node
                         .attribute(FLAGS_ATTRIBUTE)
@@ -1563,6 +1473,18 @@ fn anim_clips(layer: &Node) -> Result<(Vec<AnimClip>, Option<f64>), MannequinErr
         }
     }
     Ok((clips, layer_end_s))
+}
+
+/// the value of the clip parameter `param`; the values of a list (`AITargetOffsetInMeters`), joined
+fn param_value(param: &Node) -> String {
+    let own = param.attribute(VALUE_ATTRIBUTE).map(str::to_owned);
+    own.unwrap_or_else(|| {
+        let values = param.children.iter();
+        let values: Vec<&str> = values
+            .filter_map(|element| element.attribute(VALUE_ATTRIBUTE))
+            .collect();
+        values.join(PARAM_LIST_SEPARATOR)
+    })
 }
 
 /// The clips of one `<ProcLayer>`: start times are the running sum of the blend exit times.
@@ -1585,15 +1507,7 @@ fn layer_clips(layer: &Node, index: usize) -> Result<Vec<ProcClip>, MannequinErr
                     .iter()
                     .filter(|child| child.name == PROCEDURAL_PARAMS)
                     .flat_map(|params| &params.children)
-                    .map(|param| {
-                        (
-                            param.name.clone(),
-                            param
-                                .attribute(VALUE_ATTRIBUTE)
-                                .unwrap_or_default()
-                                .to_owned(),
-                        )
-                    })
+                    .map(|param| (param.name.clone(), param_value(param)))
                     .collect();
                 clips.push(ProcClip {
                     kind: kind.to_owned(),
@@ -1727,6 +1641,16 @@ impl AnimDatabase {
             }));
     }
 
+    /// The entries of fragment `name` without fragment tags, for any tag state, in file order.
+    pub fn entries<'a, 'n>(
+        &'a self,
+        name: &'n str,
+    ) -> impl Iterator<Item = &'a Fragment> + use<'a, 'n> {
+        self.fragments
+            .iter()
+            .filter(move |fragment| fragment.is_named(name) && fragment.frag_tags.is_empty())
+    }
+
     /// The entry of fragment `name` that Mannequin plays for the tag state `tags`: the first of
     /// its [`AnimDatabase::options`]; `None` when no entry fits.
     pub fn best(&self, name: &str, tags: &[&str]) -> Option<&Fragment> {
@@ -1739,13 +1663,8 @@ impl AnimDatabase {
     pub fn options(&self, name: &str, tags: &[&str]) -> Vec<&Fragment> {
         let has = |tag: &String| tags.iter().any(|wanted| wanted.eq_ignore_ascii_case(tag));
         let fitting: Vec<&Fragment> = self
-            .fragments
-            .iter()
-            .filter(|fragment| {
-                fragment.name == name
-                    && fragment.frag_tags.is_empty()
-                    && fragment.tags.iter().all(has)
-            })
+            .entries(name)
+            .filter(|fragment| fragment.tags.iter().all(has))
             .collect();
         let most = fitting.iter().map(|fragment| fragment.tags.len()).max();
         fitting
@@ -1753,15 +1672,6 @@ impl AnimDatabase {
             .filter(|fragment| Some(fragment.tags.len()) == most)
             .collect()
     }
-}
-
-/// The parts of a [`Condition`] that count as either way when it is asked whether it can hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpenParts {
-    /// The player's inputs, the named conditions left open and the engine tests.
-    InputsAndEngine,
-    /// The player's inputs only.
-    Inputs,
 }
 
 /// A CAGE action list condition, as far as a character's tags, the markers of its fragment and
@@ -2041,8 +1951,8 @@ pub struct StatusTest {
     pub effect: Option<String>,
     /// `StatusEffectCategory`: any effect of the category.
     pub category: Option<String>,
-    /// `StackSize` with its `ComparisonType`: the stack count compares so.
-    pub stack: Option<(ValueCompare, i32)>,
+    /// `ComparisonType` and `StackSize` ([`holds_stacks`]).
+    pub stack: Option<StackTest>,
     /// `OnlyCheckOwnedStatusEffects="true"`: only effects the character applied count.
     pub owned_only: bool,
     /// `CheckForPredictedStatusEffects="true"`: effects the client predicts count too. A server
@@ -2050,14 +1960,32 @@ pub struct StatusTest {
     pub predicted: bool,
 }
 
-impl StatusTest {
-    /// Whether `stacks` stacks of the effects it names pass it: they compare with its stack
-    /// size as it says, or, with no stack size, are more than none.
-    pub fn holds_stacks(&self, stacks: u32) -> bool {
-        self.stack.map_or(stacks > 0, |(compare, size)| {
-            compare.holds(i32::try_from(stacks).unwrap_or(i32::MAX), size)
+/// The `ComparisonType` and the `StackSize` of an `<IfHasStatusEffect>` test.
+pub type StackTest = (ValueCompare, i32);
+
+/// The stack test of an `<IfHasStatusEffect>`. Observed (client): its parser `FUN_142c1f2b0`
+/// leaves a comparison word it does not know at `Equal` (`GreatherThanOrEqual`, 13 times in the
+/// creature lists, and `GreaterThenOrEqual`, 9 times), and a `StackSize` of 0 is no stack test
+/// (`FUN_142c1de30`).
+fn stack_test(compare: Option<&str>, size: Option<&str>) -> Option<StackTest> {
+    let size = size?.trim().parse().ok().filter(|size| *size != 0)?;
+    let compare = compare
+        .and_then(ValueCompare::named)
+        .unwrap_or(ValueCompare::Equal);
+    Some((compare, size))
+}
+
+/// Whether `stacks` stacks of an effect pass the test `test`: no stack never does, and any does
+/// without a stack size. Observed (client, `FUN_142c1de30` and its machine code): the size stands
+/// left of the word, so `LessThanOrEqual` 1 holds for one stack and more, and
+/// `GreaterThanOrEqual` 1 for one stack alone. Observed (retail): the moves that ask for 2, 3 and
+/// 4 stacks of `AI_PalatineGuards_NearbyCheck` gave 23, 23 and 21 guards their own effects.
+#[must_use]
+pub fn holds_stacks(test: Option<StackTest>, stacks: u32) -> bool {
+    stacks > 0
+        && test.is_none_or(|(compare, size)| {
+            compare.holds(size, i32::try_from(stacks).unwrap_or(i32::MAX))
         })
-    }
 }
 
 /// An `<IfItemInSlot>` test.
@@ -2172,17 +2100,23 @@ pub enum ValueCompare {
 }
 
 impl ValueCompare {
-    /// The comparison a `Comparison` (or `ComparisonType`) value names; `GreaterThanOrEqual`, an
-    /// unknown one and none compare as at least.
+    /// The comparison a `Comparison` (or `ComparisonType`) value names; an unknown one and none
+    /// compare as at least.
     #[must_use]
     pub fn of(value: Option<&str>) -> Self {
-        match value {
-            Some(GREATER_THAN) => Self::Above,
-            Some(LESS_THAN) => Self::Below,
-            Some(LESS_THAN_OR_EQUAL) => Self::AtMost,
-            Some(EQUAL) => Self::Equal,
-            Some(GREATER_THAN_OR_EQUAL | _) | None => Self::AtLeast,
-        }
+        value.and_then(Self::named).unwrap_or(Self::AtLeast)
+    }
+
+    /// The comparison that `name` names.
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            GREATER_THAN => Self::Above,
+            GREATER_THAN_OR_EQUAL => Self::AtLeast,
+            LESS_THAN => Self::Below,
+            LESS_THAN_OR_EQUAL => Self::AtMost,
+            EQUAL => Self::Equal,
+            _ => return None,
+        })
     }
 
     /// Whether `value` compares with `limit` so.
@@ -2194,6 +2128,28 @@ impl ValueCompare {
             Self::Below => value < limit,
             Self::AtMost => value <= limit,
             Self::Equal => value == limit,
+        }
+    }
+
+    /// Whether `value` compares with `limit` so in the client's value tests. Observed (slot 18
+    /// of each test's vtable: `IfStaminaValue` `FUN_142c4d6c0`, `IfManaValue` `FUN_142c36250`,
+    /// `IfHealthPercentage` `FUN_142c24650`, `IfOnRoad` `FUN_142c41000`, `IfMountStamina`
+    /// `FUN_142c3b070`, `IfGritValue` `FUN_142c1daf0`): each compares in `f32` within
+    /// [`f32::EPSILON`] (`DAT_147f41070`): `Equal` is `|value - number| <= eps`, `LessThan`
+    /// `value < number - eps`, `LessThanOrEqual` `value < number + eps`, `GreaterThan`
+    /// `number + eps < value`, `GreaterThanOrEqual` `number - eps < value` (the `Equal` of
+    /// `IfHealthPercentage` leaves out its two bounds: no other value differs). So a stamina
+    /// share of 0.999999 is not `Equal 1.00`, and a share of 0.004 is not
+    /// `LessThanOrEqual 0.00`. `IfAmmoLoaded` (`FUN_142bed070`) compares whole counts, which
+    /// this rule compares the same.
+    #[must_use]
+    pub fn holds_value(self, value: f32, limit: f32) -> bool {
+        match self {
+            Self::Equal => (value - limit).abs() <= f32::EPSILON,
+            Self::Below => value < limit - f32::EPSILON,
+            Self::AtMost => value < limit + f32::EPSILON,
+            Self::Above => limit + f32::EPSILON < value,
+            Self::AtLeast => limit - f32::EPSILON < value,
         }
     }
 }
@@ -2374,12 +2330,6 @@ pub trait CageWorld {
     fn input_test(&self, test: &InputTest) -> bool {
         self.input(&test.name)
     }
-    /// Input `input` can be on now for some keys of the player: a virtual input whose
-    /// condition the state rules out cannot (`attack_primary_virtual` with the tag `Aim`). A
-    /// world with no virtual inputs lets every input be on.
-    fn input_may_hold(&self, _input: &str) -> bool {
-        true
-    }
     /// Action `action` is in `status`, for a time that passes `time` when the test names one.
     fn action_status(&self, _action: &str, _status: ActionPhase, _time: Option<TimeTest>) -> bool {
         false
@@ -2417,17 +2367,6 @@ pub trait CageWorld {
     fn analog_input(&self, _test: &AnalogTest) -> bool {
         false
     }
-    /// The Mannequin tags of the source `source` (`PaperdollSlot`: the item in paper doll slot
-    /// `slot`), as a `SetMannequinTagFromSource` activity sets or unsets them.
-    fn source_tags(&self, _source: &str, _slot: &str) -> Vec<String> {
-        Vec::new()
-    }
-    /// The fragment the tag source `source` gives an action that takes its tags as it starts,
-    /// in place of the action's own (`InteractingGatherable`: the gatherable's
-    /// `GatheringFragment`); none for a source that gives none.
-    fn source_fragment(&self, _source: &str) -> Option<String> {
-        None
-    }
     /// The emote the input record asks for; `None` when it asks for none.
     fn emote(&self) -> Option<EmoteRequest> {
         None
@@ -2461,11 +2400,6 @@ pub trait CageWorld {
     }
     /// Slot `test.slot` holds an item and is the active weapon slot, as `test` asks.
     fn item_in_slot(&self, _test: &SlotTest) -> bool {
-        false
-    }
-    /// Paper doll slot `slot` (an alias the asking world resolved, such as `MAIN_HAND_OPTION_2`
-    /// for `ACTIVE_MAIN_HAND_WEAPON`) holds an item.
-    fn slot_holds_item(&self, _slot: &str) -> bool {
         false
     }
     /// The item in slot `slot` has Mannequin tag `tag`.
@@ -2673,10 +2607,10 @@ impl Condition {
                 Self::StatusEffect(StatusTest {
                     effect: named(STATUS_EFFECT_ATTRIBUTE),
                     category: named(STATUS_CATEGORY_ATTRIBUTE),
-                    stack: node
-                        .attribute(STACK_SIZE_ATTRIBUTE)
-                        .and_then(|size| size.trim().parse().ok())
-                        .map(|size| (ValueCompare::of(node.attribute(COMPARISON_ATTRIBUTE)), size)),
+                    stack: stack_test(
+                        node.attribute(COMPARISON_ATTRIBUTE),
+                        node.attribute(STACK_SIZE_ATTRIBUTE),
+                    ),
                     owned_only: flag(OWNED_EFFECTS_ATTRIBUTE),
                     predicted: flag(PREDICTED_EFFECTS_ATTRIBUTE),
                 })
@@ -2779,59 +2713,6 @@ impl Condition {
             Self::RequiredEquipment(classes) => world.required_equipment(classes),
             Self::TargetLock => world.target_lock(),
             Self::Other(test) => world.other(test),
-        }
-    }
-
-    /// Whether it can hold in `world` for some inputs of the player: `false` only when its parts
-    /// that read no input rule it out (an input that can be on, [`CageWorld::input_may_hold`],
-    /// a move stick, an ability key, a named condition left open and an engine test count as
-    /// either way). `attack_primary_virtual` with the tag `Aim` on cannot hold for any input.
-    pub fn may_hold_in(&self, world: &dyn CageWorld) -> bool {
-        self.known_in(world, OpenParts::InputsAndEngine) != Some(false)
-    }
-
-    /// Whether the player's inputs can make it hold in `world`: `false` when its parts that read
-    /// no input rule it out, as `world` answers them (an input that can be on,
-    /// [`CageWorld::input_may_hold`], a move stick and an ability key count as either way; a
-    /// named condition left open and an engine test count as `world` answers them). Live
-    /// 2026-12-08 record 4282: with [`Self::may_hold_in`] the client's greatsword idle started
-    /// the `Cutscene` action (activation `HasTimelineFragment`, a cutscene of the server), which
-    /// never ended and held the body: the weapon keys and the sheathe key did nothing after it.
-    pub fn inputs_may_make_hold(&self, world: &dyn CageWorld) -> bool {
-        self.known_in(world, OpenParts::Inputs) != Some(false)
-    }
-
-    /// Whether it holds in `world` whatever the parts `open` names are; `None` when that hangs
-    /// on one of them ([`Self::may_hold_in`], [`Self::inputs_may_make_hold`]).
-    fn known_in(&self, world: &dyn CageWorld, open: OpenParts) -> Option<bool> {
-        match self {
-            Self::All(parts) => {
-                let known: Vec<Option<bool>> = parts
-                    .iter()
-                    .map(|part| part.known_in(world, open))
-                    .collect();
-                if known.contains(&Some(false)) {
-                    Some(false)
-                } else {
-                    known.iter().all(Option::is_some).then_some(true)
-                }
-            }
-            Self::Any(parts) => {
-                let known: Vec<Option<bool>> = parts
-                    .iter()
-                    .map(|part| part.known_in(world, open))
-                    .collect();
-                if known.contains(&Some(true)) {
-                    Some(true)
-                } else {
-                    known.iter().all(Option::is_some).then_some(false)
-                }
-            }
-            Self::Not(part) => part.known_in(world, open).map(|holds| !holds),
-            Self::Input(test) => (!world.input_may_hold(&test.name)).then_some(false),
-            Self::AnalogInput(_) | Self::AbilityMove { .. } => None,
-            Self::External(_) | Self::Other(_) if open == OpenParts::InputsAndEngine => None,
-            known => Some(known.holds_in(world)),
         }
     }
 
@@ -3035,6 +2916,13 @@ pub struct Action {
     pub casts: Vec<SpellCast>,
     /// The slice triggers its `TriggerEntity` activities run, in file order.
     pub triggers: Vec<EntityTrigger>,
+    /// Its `Death` activity, when one is among its activities (no mob list has one under a branch).
+    pub death: Option<DeathActivity>,
+    /// Its `ReviveFromDeathsDoor` activity, when one is directly among its activities.
+    pub revive: Option<ReviveActivity>,
+    /// The orders of its `AIAssignOrder` activities to those that its character called, each with
+    /// the conditions of the branches it is in; `True` for an unconditional one.
+    pub orders: Vec<(Condition, String)>,
     /// Its activation on a status effect: an `<ActivationCondition>` whose `And` holds one test
     /// `<IfHasStatusEffect>` (not under a `Not`), the effect and the rest of the `And`.
     pub on_status_effect: Option<(String, Condition)>,
@@ -3075,6 +2963,8 @@ pub struct Action {
     /// Its body motion activities (`CameraRelativeFacing`, `InputRelativeFacing`,
     /// `AnimationDrivenMotion`), in file order, with the branches they are in.
     pub motion_activities: Vec<MotionActivity>,
+    /// Its `SetWeaponAccuracyBonus` activities, in file order, with the branches they are in.
+    pub accuracy_activities: Vec<AccuracyActivity>,
 }
 
 /// A body motion activity ([`BodyMotion`]): the body turns or moves by its entry, the first
@@ -3082,28 +2972,83 @@ pub struct Action {
 /// of `InputRelativeFacing` `FUN_142a731f0` and `CameraRelativeFacing` `FUN_142a730e0`). Each
 /// entry has the constructor's values where it leaves a value out, not its `<Default>`'s, and
 /// an entry whose value does not read is not kept ([`crate::mannequin_motion`]).
+pub type MotionActivity = CasedActivity<BodyMotion>;
+
+/// An activity whose entry is the first `<Conditional>` whose named condition holds, else its
+/// `<Default>` ([`MotionActivity`], [`AccuracyActivity`]).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct MotionActivity {
+pub struct CasedActivity<C> {
     /// The conditions of the branches it is in; `True` for none.
     pub condition: Condition,
     /// A reinstall of its action ends it and starts it again.
     #[serde(default)]
     pub resets: bool,
     /// Its `<Conditional>` entries, in file order: the named condition (resolved) and the entry.
-    pub cases: Vec<(Condition, BodyMotion)>,
+    pub cases: Vec<(Condition, C)>,
     /// Its `<Default>` entry.
-    pub default: Option<BodyMotion>,
+    pub default: Option<C>,
 }
 
-impl MotionActivity {
+impl<C> CasedActivity<C> {
     /// The entry it uses in `world`: the first `<Conditional>` whose condition holds, else its
     /// `<Default>`.
-    pub fn case_in(&self, world: &dyn CageWorld) -> Option<&BodyMotion> {
+    pub fn case_in(&self, world: &dyn CageWorld) -> Option<&C> {
         self.cases
             .iter()
             .find(|(condition, _)| condition.holds_in(world))
             .map(|(_, case)| case)
             .or(self.default.as_ref())
+    }
+
+    /// This activity with its conditions resolved from the list's own `conditions`.
+    fn resolved(self, conditions: &[(String, Condition)]) -> Self {
+        Self {
+            condition: self.condition.resolved(conditions, 0),
+            cases: self
+                .cases
+                .into_iter()
+                .map(|(condition, case)| (condition.resolved(conditions, 0), case))
+                .collect(),
+            ..self
+        }
+    }
+
+    /// Each of its conditions passed through `resolve`.
+    fn resolve_each(&mut self, resolve: impl Fn(&mut Condition)) {
+        resolve(&mut self.condition);
+        self.cases
+            .iter_mut()
+            .for_each(|(condition, _)| resolve(condition));
+    }
+}
+
+/// A `SetWeaponAccuracyBonus` activity: the weapon accuracy bonus of the character's stance and
+/// movement while it runs ([`AccuracyBonus`]).
+pub type AccuracyActivity = CasedActivity<AccuracyBonus>;
+
+/// One entry of a `SetWeaponAccuracyBonus` activity: `StanceBonus` and `MovementBonus`, each
+/// `None` where the entry leaves it out. The client's entry reader (`FUN_142bb85b0`) reads the
+/// two attributes into the entry at `+0x8` and `+0xc` and leaves an absent one at the entry's
+/// constructor value (Unknown: that value; the constructor of `MovementAccuracyBonus` sets the
+/// none value -101, `DAT_14811ba40`). Inferred: an absent bonus leaves the component's value as
+/// it was.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AccuracyBonus {
+    /// `StanceBonus`.
+    pub stance: Option<f32>,
+    /// `MovementBonus`.
+    pub movement: Option<f32>,
+}
+
+impl AccuracyBonus {
+    /// The entry `entry`; `None` when it sets neither bonus.
+    fn of(entry: &Node) -> Option<Self> {
+        let read = |key| entry.attribute(key).and_then(|value| value.parse().ok());
+        let bonus = Self {
+            stance: read(STANCE_BONUS_ATTRIBUTE),
+            movement: read(MOVEMENT_BONUS_ATTRIBUTE),
+        };
+        (bonus != Self::default()).then_some(bonus)
     }
 }
 
@@ -3144,9 +3089,8 @@ pub struct MoveClear {
     pub on_exit: bool,
 }
 
-/// A `ClearMannequinTagGroup` activity: every tag of the Mannequin tag group `group`
-/// ([`TagGroup`]) goes off as the action starts (`OnEnter="Clear"`) or as it stops
-/// (`OnExit="Clear"`). Observed (`playeractions_ability_bow.actionlist`, build 25810808):
+/// A `ClearMannequinTagGroup` activity: every tag of the Mannequin tag group `group` goes off as
+/// the action starts (`OnEnter="Clear"`) or as it stops (`OnExit="Clear"`). Observed (`playeractions_ability_bow.actionlist`, build 25810808):
 /// `Bow_Penetrating_Aim_SubState`, `Bow_Smoke_Aim_SubState` and `Bow_RainOfArrows_AimSubState`
 /// clear the `Aiming` group (`PenetratingAim`, `SmokeAim`, `HeavyAim`, `Aim`, ...) as they stop:
 /// an aim that another ability ends leaves no aim tag behind.
@@ -3528,6 +3472,27 @@ pub struct EntityTrigger {
     pub name: String,
 }
 
+/// A `ReviveFromDeathsDoor` activity: the action stands its character up.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReviveActivity {
+    /// How long after the start of the action, s; `None` for `TriggerOption="OnExit"`: at its
+    /// end.
+    pub after_s: Option<f32>,
+    /// `HealthPercent`: the share of its max health it has then.
+    pub health_share: f32,
+}
+
+/// A `Death` activity: the action kills its character.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeathActivity {
+    /// How long after the start of the action, s; `None` for `TriggerOption="OnExit"`: at its
+    /// end. Observed: with no `TriggerOption` it comes on the start (`Minion_Despawn`: 186 of 199
+    /// retail plays, most within 70 ms).
+    pub after_s: Option<f32>,
+    /// `ClearContributors="true"`: no player gets credit for it.
+    pub clears_credit: bool,
+}
+
 /// The active ability parts of an action (the `playeractions_ability_*` lists).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AbilityUse {
@@ -3664,38 +3629,6 @@ pub struct FragmentCooldown {
     pub fragment: String,
     /// `SetCooldownTimer AbilityID`.
     pub ability: String,
-}
-
-impl AbilityUse {
-    /// It uses an ability of `world`'s character: it is the move of a mapped ability, it costs
-    /// mana, it needs or starts a cooldown, or it performs an ability the character holds
-    /// ([`CageWorld::ability_active`]). A perform of an ability the character does not hold uses
-    /// none. Observed (build 25810808): the seven attacks of `playeractions_attack`
-    /// (`Attack_Primary_C1` to `Attack_Heavy_Charged_C4`) perform `MarauderPass5`, which no
-    /// table of the build has; the heart rune actions perform the rune's ability
-    /// (`Ability_Rune_FireStorm`), which the worn rune grants; the hatchet's
-    /// `Hatchet_AimThrow_FullBody` performs `Passive_Hatchet_ThrowingAxe_AimedThrow`, the point
-    /// its aim needs.
-    pub fn uses_ability(&self, world: &dyn CageWorld) -> bool {
-        self.move_name.is_some()
-            || self.mana_cost.is_some()
-            || !self.needs_ready.is_empty()
-            || !self.cooldowns.is_empty()
-            || self
-                .performs
-                .iter()
-                .any(|ability| world.ability_active(ability))
-    }
-
-    /// The cooldowns that fragment `fragment` starts as it starts to play
-    /// ([`AbilityUse::fragment_cooldowns`]); the names compare without case, as the runner's
-    /// `IfFragmentPlaying` does.
-    pub fn cooldowns_of_fragment<'a>(&'a self, fragment: &'a str) -> impl Iterator<Item = &'a str> {
-        self.fragment_cooldowns
-            .iter()
-            .filter(move |cooldown| cooldown.fragment.eq_ignore_ascii_case(fragment))
-            .map(|cooldown| cooldown.ability.as_str())
-    }
 }
 
 /// The child `element` of `action` (`<ActivationCondition>`, ...) as one condition: all its parts.
@@ -3937,28 +3870,66 @@ fn casts(action: &Node) -> Vec<SpellCast> {
     found
 }
 
-/// The `TriggerEntity` activities of `action`, each with the conditions of the branches it is
-/// in, in file order.
-fn entity_triggers(action: &Node) -> Vec<EntityTrigger> {
+/// What the `Default` of each `element` activity of `action` names in `attribute`, with the
+/// conditions of the branches it is in, in file order.
+fn named_in_branches(action: &Node, element: &str, attribute: &str) -> Vec<(Condition, String)> {
     let mut found = Vec::new();
     walk_activities(action, &mut |activity, condition, _| {
-        if activity.name != TRIGGER_ENTITY_ELEMENT {
+        if activity.name != element {
             return false;
         }
         if let Some(name) = activity
             .children
             .iter()
             .find(|child| child.name == DEFAULT_ELEMENT)
-            .and_then(|default| default.attribute(TRIGGER_NAME_ATTRIBUTE))
+            .and_then(|default| default.attribute(attribute))
         {
-            found.push(EntityTrigger {
-                condition,
-                name: name.to_owned(),
-            });
+            found.push((condition, name.to_owned()));
         }
         true
     });
     found
+}
+
+/// The `Default` of the activity `element` directly among the activities of `action`.
+fn activity_default<'a>(action: &'a Node, element: &str) -> Option<&'a Node> {
+    action
+        .children
+        .iter()
+        .filter(|child| child.name == ACTIVITIES_ELEMENT)
+        .flat_map(|activities| &activities.children)
+        .find(|activity| activity.name == element)?
+        .children
+        .iter()
+        .find(|child| child.name == DEFAULT_ELEMENT)
+}
+
+/// The `ReviveFromDeathsDoor` activity of `action`; `None` also for one without a health share,
+/// whose share the client's default gives.
+fn revive_activity(action: &Node) -> Option<ReviveActivity> {
+    let default = activity_default(action, REVIVE_ELEMENT)?;
+    let at_end = default.attribute(TRIGGER_OPTION_ATTRIBUTE) == Some(ON_EXIT_VALUE);
+    let number = |name| default.attribute(name)?.trim().parse::<f32>().ok();
+    Some(ReviveActivity {
+        after_s: (!at_end).then_some(number(REVIVE_DELAY_ATTRIBUTE).unwrap_or_default()),
+        health_share: number(REVIVE_HEALTH_ATTRIBUTE)?,
+    })
+}
+
+/// The `Death` activity directly among the activities of `action`.
+fn death_activity(action: &Node) -> Option<DeathActivity> {
+    let default = activity_default(action, DEATH_ELEMENT)?;
+    let at_end = default.attribute(TRIGGER_OPTION_ATTRIBUTE) == Some(ON_EXIT_VALUE);
+    let delay_s = default
+        .attribute(DEATH_DELAY_ATTRIBUTE)
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_default();
+    Some(DeathActivity {
+        after_s: (!at_end).then_some(delay_s),
+        clears_credit: default
+            .attribute(CLEAR_CONTRIBUTORS_ATTRIBUTE)
+            .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE)),
+    })
 }
 
 /// The spell an activity casts and how: `<CastSpell><Default SpellName>`, or a raycast,
@@ -4045,13 +4016,31 @@ fn tag_activities(action: &Node) -> Vec<TagActivity> {
 /// with the conditions of the branches it is in, in file order. The client finds an entry's
 /// `Name` in any case ([`crate::mannequin_motion`]).
 fn motion_activities(action: &Node) -> Vec<MotionActivity> {
+    cased_activities(action, &BODY_MOTION_ELEMENTS, body_motion)
+}
+
+/// The `SetWeaponAccuracyBonus` activities of `action` (named conditions not resolved yet), with
+/// the branches they are in, in file order.
+fn accuracy_activities(action: &Node) -> Vec<AccuracyActivity> {
+    cased_activities(action, &[WEAPON_ACCURACY_ELEMENT], |_, entry| {
+        AccuracyBonus::of(entry)
+    })
+}
+
+/// The activities of `action` named in `kinds` (named conditions not resolved yet), with the
+/// branches they are in, in file order; `read` reads an entry of an activity of a kind.
+fn cased_activities<C>(
+    action: &Node,
+    kinds: &[&str],
+    read: impl Fn(&str, &Node) -> Option<C>,
+) -> Vec<CasedActivity<C>> {
     let mut found = Vec::new();
     walk_activities(action, &mut |activity, condition, resets| {
         let kind = activity.name.as_str();
-        if !BODY_MOTION_ELEMENTS.contains(&kind) {
+        if !kinds.contains(&kind) {
             return false;
         }
-        found.push(MotionActivity {
+        found.push(CasedActivity {
             condition,
             resets,
             cases: activity
@@ -4060,17 +4049,14 @@ fn motion_activities(action: &Node) -> Vec<MotionActivity> {
                 .filter(|entry| entry.name == CONDITIONAL_ELEMENT)
                 .filter_map(|entry| {
                     let name = entry.attribute_any_case(CASE_NAME_ATTRIBUTE)?;
-                    Some((
-                        Condition::External(name.to_owned()),
-                        body_motion(kind, entry)?,
-                    ))
+                    Some((Condition::External(name.to_owned()), read(kind, entry)?))
                 })
                 .collect(),
             default: activity
                 .children
                 .iter()
                 .find(|entry| entry.name == DEFAULT_ELEMENT)
-                .and_then(|entry| body_motion(kind, entry)),
+                .and_then(|entry| read(kind, entry)),
         });
         true
     });
@@ -4566,11 +4552,10 @@ impl ActionList {
                     .for_each(|(condition, _)| resolve(condition));
             }
             for activity in &mut action.motion_activities {
-                resolve(&mut activity.condition);
-                activity
-                    .cases
-                    .iter_mut()
-                    .for_each(|(condition, _)| resolve(condition));
+                activity.resolve_each(resolve);
+            }
+            for activity in &mut action.accuracy_activities {
+                activity.resolve_each(resolve);
             }
             action
                 .fragment_cases
@@ -4614,12 +4599,22 @@ impl ActionList {
                                 ..cast
                             })
                             .collect(),
-                        triggers: entity_triggers(action)
+                        triggers: named_in_branches(
+                            action,
+                            TRIGGER_ENTITY_ELEMENT,
+                            TRIGGER_NAME_ATTRIBUTE,
+                        )
+                        .into_iter()
+                        .map(|(condition, name)| EntityTrigger {
+                            condition: condition.resolved(&conditions, 0),
+                            name,
+                        })
+                        .collect(),
+                        death: death_activity(action),
+                        revive: revive_activity(action),
+                        orders: named_in_branches(action, ASSIGN_ORDER_ELEMENT, ORDER_ATTRIBUTE)
                             .into_iter()
-                            .map(|trigger| EntityTrigger {
-                                condition: trigger.condition.resolved(&conditions, 0),
-                                ..trigger
-                            })
+                            .map(|(condition, order)| (condition.resolved(&conditions, 0), order))
                             .collect(),
                         on_status_effect: on_status_effect(action)
                             .map(|(effect, rest)| (effect, rest.resolved(&conditions, 0))),
@@ -4684,17 +4679,11 @@ impl ActionList {
                             .collect(),
                         motion_activities: motion_activities(action)
                             .into_iter()
-                            .map(|activity| MotionActivity {
-                                condition: activity.condition.resolved(&conditions, 0),
-                                cases: activity
-                                    .cases
-                                    .into_iter()
-                                    .map(|(condition, case)| {
-                                        (condition.resolved(&conditions, 0), case)
-                                    })
-                                    .collect(),
-                                ..activity
-                            })
+                            .map(|activity| activity.resolved(&conditions))
+                            .collect(),
+                        accuracy_activities: accuracy_activities(action)
+                            .into_iter()
+                            .map(|activity| activity.resolved(&conditions))
                             .collect(),
                         charge_take: charge_take(action).map(|take| ChargeTake {
                             condition: take.condition.resolved(&conditions, 0),
@@ -4785,6 +4774,11 @@ pub struct ReactionRow {
     pub power_level: Option<u32>,
     /// `Reaction`: the fragment it plays (`r_R2_F`).
     pub fragment: String,
+    /// `AlignOffsetAngle`, degrees, of a row with `AlignToDirection`: the body turns until the
+    /// attacker is this far to its left; `None` for a row that does not turn it (Observed,
+    /// `FUN_142ba0170`: it turns by the offset less the angle of the hit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_offset_deg: Option<i32>,
     /// Its tests, all of which must hold (`True` when it has none).
     pub condition: Condition,
 }
@@ -4817,6 +4811,10 @@ pub fn reaction_table(text: &str) -> Result<Vec<ReactionRow>, MannequinError> {
             Some(ReactionRow {
                 power_level,
                 fragment: row.attribute(REACTION_ATTRIBUTE)?.to_owned(),
+                align_offset_deg: row
+                    .attribute(ALIGN_ATTRIBUTE)
+                    .filter(|align| align.eq_ignore_ascii_case(TRUE_VALUE))
+                    .and_then(|_| row.attribute(ALIGN_OFFSET_ATTRIBUTE)?.parse().ok()),
                 condition,
             })
         })
@@ -4959,7 +4957,7 @@ mod tests {
   </AliasMap></ActionList>
   <ActionList Path="SharedAssets/Broken_Global.actionlist"><AliasMap>
     <Action ActionName="LookPose" Alias="LookPose"/>
-    <Action ActionName="equip" IsIgnoredByGrid="true"/>
+    <Action ActionName="Equip" IsIgnoredByGrid="true"/>
   </AliasMap></ActionList>
 </ActionLists><ReactionTables><ActionList Path="SharedAssets/Harness.actionlist"/></ReactionTables></Grid>"#;
     /// `Thorpe_Combat.actionlist` holds `Phase_Transition_1_to_2`, which this grid's
@@ -5001,6 +4999,62 @@ mod tests {
         );
     }
 
+    /// The numbers of the actions of `list` in `grid`, which has that one list.
+    fn numbered(grid: &str, list: &str) -> Vec<String> {
+        let lists = CageGrid::lists(grid).expect("grid");
+        let list = ActionList::parse(list).expect("list");
+        CageGrid::number(&lists, |_| Some(&list))
+            .expect("numbered")
+            .actions
+    }
+
+    /// `legionsignifer.grid` lines 77 and 78, cut: retail's numbers after `LookPose` are 2 higher
+    /// than without the two `Actionname` entries.
+    #[test]
+    fn a_grid_entry_counts_with_its_attribute_in_another_case() {
+        let grid = r#"<Grid><ActionLists><ActionList Path="x/Signifer.actionlist"><AliasMap>
+  <Action ActionName="LookPose" Alias="LookPose"/>
+  <Action Actionname="HeroOfLegion_Broken" Alias="Reaction" IsIgnoredByGrid="false"/>
+  <Action ActionName="Idle" Alias="Idle"/>
+</AliasMap></ActionList></ActionLists></Grid>"#;
+        let list = r#"<ActionList><Actions>
+  <Action Name="LookPose"/><Action Name="HeroOfLegion_Broken"/><Action Name="Idle"/>
+</Actions></ActionList>"#;
+        assert_eq!(
+            numbered(grid, list),
+            ["LookPose", "HeroOfLegion_Broken", "Idle"]
+        );
+    }
+
+    /// `cryptkeeper.grid` lines 64 to 68, cut: retail's numbers do not count the names that the
+    /// grid writes in another case than the list.
+    #[test]
+    fn a_grid_name_in_another_case_than_its_list_does_not_count() {
+        let grid = r#"<Grid><ActionLists><ActionList Path="x/Gravedigger.actionlist"><AliasMap>
+  <Action ActionName="GraveDigger_Slam" Alias="Attack"/>
+  <Action ActionName="Gravedigger_WalkBack" Alias="Attack"/>
+  <Action ActionName="Idle" Alias="Idle"/>
+</AliasMap></ActionList></ActionLists></Grid>"#;
+        let list = r#"<ActionList><Actions>
+  <Action Name="GraveDigger_Slam"/><Action Name="GraveDigger_WalkBack"/><Action Name="Idle"/>
+</Actions></ActionList>"#;
+        assert_eq!(numbered(grid, list), ["GraveDigger_Slam", "Idle"]);
+    }
+
+    /// `player.grid`, cut: each of its 530 entries writes `ActionName` and the name in the case
+    /// of its list, so each counts, in the list's order.
+    #[test]
+    fn a_player_grid_counts_each_action_it_names() {
+        let grid = r#"<Grid><ActionLists><ActionList Path="x/PlayerActions_Use.actionlist"><AliasMap>
+  <Action ActionName="Use_2" Alias="Use" IsIgnoredByGrid="false"/>
+  <Action ActionName="Use_1" Alias="Use" IsIgnoredByGrid="false"/>
+</AliasMap></ActionList></ActionLists></Grid>"#;
+        let list = r#"<ActionList><Actions>
+  <Action Name="Use_1"/><Action Name="Use_2"/><Action Name="Use_Not_In_Grid"/>
+</Actions></ActionList>"#;
+        assert_eq!(numbered(grid, list), ["Use_1", "Use_2"]);
+    }
+
     #[test]
     fn a_player_grid_list_names_its_weapon_classes() {
         // `player.grid`.
@@ -5016,146 +5070,15 @@ mod tests {
         );
     }
 
-    /// The grid's virtual input lists come in file order as pak paths; its reaction tables are
-    /// no virtual input lists.
     #[test]
-    fn a_player_grid_gives_its_virtual_input_lists_as_pak_paths() {
+    fn a_player_grid_gives_its_alias_map_flags() {
+        // `player.grid`: three alias map rows.
         let grid = r#"<Grid>
-<VirtualInputLists>
-  <ActionList Path="SharedAssets/SpringboardEntitites/PlayerData/CAGE/PlayerInput_Combat.actionlist"/>
-  <ActionList Path="SharedAssets\SpringboardEntitites\PlayerData\CAGE\PlayerInput_Mount.actionlist"/>
-</VirtualInputLists>
-<ReactionTables>
-  <ActionList Path="SharedAssets/SpringboardEntitites/PlayerData/CAGE/PlayerReactionTableHarness.actionlist"/>
-</ReactionTables>
-</Grid>"#;
-        assert_eq!(
-            CageGrid::virtual_input_lists(grid).expect("grid"),
-            [
-                "sharedassets/springboardentitites/playerdata/cage/playerinput_combat.actionlist",
-                "sharedassets/springboardentitites/playerdata/cage/playerinput_mount.actionlist",
-            ]
-        );
-    }
-
-    /// A condition may hold unless its parts that read no input rule it out: the attack key's
-    /// virtual input with `Aim` on cannot hold for any key; an `Or` with an input part can; an
-    /// input the world rules out counts as off.
-    #[test]
-    fn a_condition_may_hold_unless_the_state_rules_it_out_for_every_input() {
-        struct NoAttackKey<'a>(CageState<'a>);
-        impl CageWorld for NoAttackKey<'_> {
-            fn tag(&self, tag: &str) -> bool {
-                self.0.tag(tag)
-            }
-            fn marker(&self, marker: &str) -> bool {
-                self.0.marker(marker)
-            }
-            fn input(&self, input: &str) -> bool {
-                self.0.input(input)
-            }
-            fn input_may_hold(&self, input: &str) -> bool {
-                input != "attack_primary_virtual"
-            }
-        }
-        let not_aim = Condition::Not(Box::new(Condition::Tag("Aim".to_owned())));
-        let attack = Condition::All(vec![
-            Condition::Input(InputTest::named("attack_primary")),
-            not_aim.clone(),
-        ]);
-        let forward = Condition::Any(vec![
-            Condition::Input(InputTest::named("moveforward")),
-            Condition::Tag("AutoRun".to_owned()),
-        ]);
-        let aiming = CageState {
-            tags: &["Aim"],
-            ..CageState::default()
-        };
-        let standing = CageState::default();
-        assert!(!attack.may_hold_in(&aiming), "in a throw aim");
-        assert!(attack.may_hold_in(&standing), "the key decides");
-        assert!(!attack.holds_in(&standing), "no key on");
-        assert!(forward.may_hold_in(&standing), "the key decides");
-        assert!(not_aim.may_hold_in(&standing) && !not_aim.may_hold_in(&aiming));
-        let virtual_input = Condition::Input(InputTest::named("attack_primary_virtual"));
-        assert!(!virtual_input.may_hold_in(&NoAttackKey(standing)));
-        assert!(virtual_input.may_hold_in(&standing));
-    }
-
-    /// The player's inputs alone cannot make a condition hold whose engine test the world
-    /// answers off: the `Cutscene` action's `HasTimelineFragment` with no cutscene (live
-    /// 2026-12-08 record 4282). Its input part still counts as either way.
-    #[test]
-    fn inputs_cannot_make_a_condition_hold_whose_engine_test_is_off() {
-        let cutscene = Condition::Other(EngineTest::named("HasTimelineFragment"));
-        let keyed = Condition::All(vec![
-            Condition::Input(InputTest::named("attack_primary")),
-            Condition::Any(vec![cutscene.clone(), Condition::Tag("Aim".to_owned())]),
-        ]);
-        let standing = CageState::default();
-        let aiming = CageState {
-            tags: &["Aim"],
-            ..CageState::default()
-        };
-        assert!(cutscene.may_hold_in(&standing), "an engine test is open");
-        assert!(!cutscene.inputs_may_make_hold(&standing), "no cutscene");
-        assert!(!keyed.inputs_may_make_hold(&standing));
-        assert!(keyed.inputs_may_make_hold(&aiming), "the key decides");
-    }
-
-    #[test]
-    fn a_player_grid_gives_its_aliases_rules_and_alias_map_flags() {
-        // `player.grid`: the first rules, the dodge rule of an attack, the aim's rule to an
-        // attack (no `Transition`, no condition: `Always`, the rule loader's default), and three
-        // alias map rows.
-        let grid = r#"<Grid>
-<Aliases><Alias Name="Idle"/><Alias Name="Attack"/><Alias Name="Dodge"/><Alias Name="Aim"/></Aliases>
-<TransitionRules>
-  <Rule From="*" To="*" Transition="Never"/>
-  <Rule From="Idle" To="*" Transition="Always" ScopeBehavior="Moderate"/>
-  <Rule From="Attack" To="Dodge, Idle" ScopeBehavior="Aggressive">
-    <Condition><Or><IfMannequinMarker MarkerName="CanDodgeCancel"/></Or></Condition>
-    <BufferCondition><Or><IfMannequinMarker MarkerName="CanDodgeBuffer"/></Or></BufferCondition>
-  </Rule>
-  <Rule From="Aim" To="Attack,Shoot" ScopeBehavior="Aggressive"/>
-</TransitionRules>
 <ActionLists><ActionList Path="x/PlayerActions_Use.actionlist"><AliasMap>
   <Action ActionName="Use_1" InputRequirements="Use_Quickslot_1" InputRequirementsBackTicks="15" Alias="Use" IsIgnoredByGrid="false"/>
   <Action ActionName="Build_Up" InputRequirements="Placing_Building+shift_mod" IsIgnoredByGrid="true"/>
   <Action ActionName="Plain" Alias="Idle" IsIgnoredByGrid="false"/>
 </AliasMap></ActionList></ActionLists></Grid>"#;
-        assert_eq!(
-            CageGrid::aliases(grid).expect("aliases"),
-            ["Idle", "Attack", "Dodge", "Aim"]
-        );
-        let rules = CageGrid::rules(grid).expect("rules");
-        assert_eq!(
-            rules
-                .iter()
-                .map(|rule| (rule.transition, rule.scope))
-                .collect::<Vec<_>>(),
-            [
-                (RuleTransition::Never, ScopeBehavior::Moderate),
-                (RuleTransition::Always, ScopeBehavior::Moderate),
-                (RuleTransition::OnCondition, ScopeBehavior::Aggressive),
-                (RuleTransition::Always, ScopeBehavior::Aggressive),
-            ]
-        );
-        assert_eq!(
-            (&rules[0].from, &rules[0].to),
-            (&vec![ANY_ALIAS.to_owned()], &vec![ANY_ALIAS.to_owned()])
-        );
-        let dodge = &rules[2];
-        assert_eq!(dodge.to, ["Dodge", "Idle"]);
-        let state = |markers: &'static [&'static str]| CageState {
-            markers,
-            ..CageState::default()
-        };
-        let condition = dodge.condition.as_ref().expect("the condition");
-        assert!(condition.holds_in(&state(&["CanDodgeCancel"])));
-        assert!(!condition.holds_in(&state(&["CanDodgeBuffer"])));
-        let buffer = dodge.buffer.as_ref().expect("the buffer condition");
-        assert!(buffer.holds_in(&state(&["CanDodgeBuffer"])));
         let actions = &CageGrid::lists(grid).expect("lists")[0].aliased;
         assert_eq!(
             (
@@ -5232,6 +5155,23 @@ mod tests {
 
     fn ms(seconds: f64) -> u64 {
         (seconds * MS_PER_SECOND).round() as u64
+    }
+
+    /// the clip of a boss that casts at its target: a list has one `Element` for each axis
+    #[test]
+    fn a_clip_parameter_that_is_a_list_keeps_all_its_values() {
+        let adb = AnimDatabase::parse(
+            r#"<AnimDB FragDef="x" TagDef="y"><FragmentList><Cast><Fragment BlendOutDuration="0.2" Tags="">
+<ProcLayer><Blend ExitTime="0" StartTime="0" Duration="0"/>
+<Procedural type="CAGE-CastSpell" contextType="CastSpellContext"><ProceduralParams>
+<AimAtTarget value="1"/><AITargetOffsetInMeters><Element value="0"/><Element value="0"/><Element value="-1"/></AITargetOffsetInMeters><Empty/>
+</ProceduralParams></Procedural></ProcLayer></Fragment></Cast></FragmentList></AnimDB>"#,
+        )
+        .expect("adb");
+        let clip = &adb.fragments[0].clips[0];
+        assert_eq!(clip.param("AimAtTarget"), Some("1"));
+        assert_eq!(clip.param("AITargetOffsetInMeters"), Some("0,0,-1"));
+        assert_eq!(clip.param("Empty"), Some(""));
     }
 
     #[test]
@@ -5476,14 +5416,43 @@ mod tests {
             "only clips of weight 0: the first"
         );
         assert_eq!(
-            (main.anim_start_s, main.speed, main.looped),
+            (main.start_time_s, main.speed, main.looped),
             (0.144_800_01, 1.15, false)
         );
+        assert!((main.anim_start_s() - 0.144_800_01 * 1.15).abs() < 1e-9);
+        assert_eq!(main.natural_end_s(1.15), f64::from(1.0 - 0.144_8_f32));
+        let still = AnimClip {
+            speed: 0.0,
+            ..main.clone()
+        };
+        assert_eq!(still.anim_start_s(), still.start_time_s);
+        assert_eq!(still.natural_end_s(1.15), still.start_s);
         assert_eq!(main.end_s, Some(0.5));
         let idle = &entry.anim_layers[1][1];
         assert!(idle.looped && (idle.start_s - 0.5).abs() < 1e-9);
         assert_eq!(idle.end_s, Some(0.8), "the empty clip ends it");
         assert_eq!(entry.clips[0].layer, 1, "the second procedural layer");
+    }
+
+    #[test]
+    fn a_clip_starts_at_its_start_time_times_its_speed() {
+        // `player_warhammer.adb`, the Armor Breaker
+        const START_TIME_S: f64 = 0.982_999_98;
+        const SPEED: f64 = 1.1;
+        const LENGTH_S: f64 = 2.2;
+        let text = r#"<AnimDB><FragmentList><Ability_WarHammer_BlockBreaker>
+ <Fragment BlendOutDuration="0.2" Tags="2H_Melee+Warhammer"><AnimLayer>
+  <Blend ExitTime="0" StartTime="0.98299998" Duration="0.36715049" CurveType="0"/>
+  <Animation name="warham_special_c3" speed="1.1"/>
+ </AnimLayer></Fragment>
+</Ability_WarHammer_BlockBreaker></FragmentList></AnimDB>"#;
+        let adb = AnimDatabase::parse(text).expect("adb");
+        let clip = adb.fragments[0].main_animation().expect("the swing");
+        assert!((clip.anim_start_s() - START_TIME_S * SPEED).abs() < 1e-9);
+        let plays_s = clip.natural_end_s(LENGTH_S);
+        assert!((plays_s - (LENGTH_S / SPEED - START_TIME_S)).abs() < 1e-6);
+        let reached_s = clip.anim_start_s() + plays_s * SPEED;
+        assert!((reached_s - LENGTH_S).abs() < 1e-6, "it plays to its end");
     }
 
     #[test]
@@ -5506,6 +5475,11 @@ mod tests {
             adb.options("r_Death", &["BlightFiend"]).len(),
             1,
             "only the tagged one: it has more tags"
+        );
+        assert_eq!(
+            adb.options("r_death", &["Base"]).len(),
+            2,
+            "a grid may spell the fragment in another case"
         );
         assert_eq!(
             adb.best("r_Death", &["Base"])
@@ -5899,6 +5873,59 @@ mod tests {
     /// 25810808, trimmed): each body motion activity keeps its branch, its `<Default>` and its
     /// `<Conditional>` entries in file order with their named conditions, and an entry starts
     /// from the constructor's values, not the `<Default>`'s.
+    /// `SetWeaponAccuracyBonus` (`playeractions_idle.actionlist` and
+    /// `playeractions_ability_blunderbuss.actionlist`, build 25810808, trimmed): the first
+    /// `<Conditional>` whose named condition holds gives the stance bonus, else the `<Default>`;
+    /// an entry keeps only the bonuses it names.
+    #[test]
+    fn accuracy_activities_pick_the_first_case_that_holds_else_the_default() {
+        let text = r#"<ActionList><Conditions>
+ <And Name="AimStandMusket"><IfMannequinTag TagName="Rifle"/><IfMannequinTag TagName="Stand"/><IfMannequinTag TagName="Aim"/></And>
+ <And Name="Leviathon"><And><IfMannequinTag TagName="Blunderbuss"/><Not><IfMannequinTag TagName="Aim"/></Not></And></And>
+ <And Name="AimStand"><IfMannequinTag TagName="Stand"/><Not><IfMannequinTag TagName="Rifle"/></Not><IfMannequinTag TagName="Aim"/></And>
+ <And Name="Crouch"><IfMannequinTag TagName="Crouch"/></And>
+</Conditions><Actions>
+<Action Name="Idle" FragmentName="Idle"><Activities>
+ <SetWeaponAccuracyBonus ResetWhenReinstalled="true">
+  <Default StanceBonus="12.25"/>
+  <Conditional Name="AimStandMusket" StanceBonus="13"/>
+  <Conditional Name="Leviathon" StanceBonus="12.0"/>
+  <Conditional Name="AimStand" StanceBonus="25.0"/>
+  <Conditional Name="Crouch" StanceBonus="12.5"/>
+ </SetWeaponAccuracyBonus>
+</Activities></Action>
+<Action Name="ClawShot" FragmentName="Ability_Blunderbuss_ClawShot"><Activities>
+ <SetWeaponAccuracyBonus ResetWhenReinstalled="true"><Default StanceBonus="0.0" MovementBonus="75.0"/></SetWeaponAccuracyBonus>
+</Activities></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let idle = &list.action("Idle").expect("idle").accuracy_activities;
+        let [idle] = idle.as_slice() else {
+            panic!("one activity: {idle:?}");
+        };
+        assert!(idle.resets);
+        let stance = |tags: &[&str]| {
+            idle.case_in(&CageState {
+                tags,
+                ..CageState::default()
+            })
+            .and_then(|bonus| bonus.stance)
+        };
+        assert_eq!(stance(&["Stand"]), Some(12.25));
+        assert_eq!(stance(&["Stand", "Rifle", "Aim"]), Some(13.0));
+        assert_eq!(stance(&["Stand", "Blunderbuss"]), Some(12.0));
+        assert_eq!(stance(&["Stand", "Bow", "Aim"]), Some(25.0));
+        assert_eq!(stance(&["Crouch"]), Some(12.5));
+        let claw = &list.action("ClawShot").expect("claw").accuracy_activities;
+        assert_eq!(
+            claw.first().and_then(|activity| activity.default),
+            Some(AccuracyBonus {
+                stance: Some(0.0),
+                movement: Some(75.0),
+            })
+        );
+    }
+
     #[test]
     fn motion_activities_keep_their_branch_default_and_conditionals_in_file_order() {
         use crate::mannequin_motion::AnalogStick;
@@ -6200,7 +6227,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tag_definition_names_its_groups_and_their_tags() {
+    fn a_tag_definition_keeps_the_file_order_of_its_tags() {
         // `playermaletags.xml`, build 25810808, trimmed.
         let text = r#"<TagDefinition version="2"><Tags>
  <Group name="Aiming"><Tag name="ChargedAim" priority="1"/><Tag name="Aim" priority="1"/>
@@ -6208,18 +6235,7 @@ mod tests {
  <Tag name="Idle"/>
 </Tags></TagDefinition>"#;
         let tags = TagDefinition::parse(text).expect("tags");
-        assert_eq!(
-            tags.groups(),
-            [TagGroup {
-                name: "Aiming".to_owned(),
-                tags: vec![
-                    "ChargedAim".to_owned(),
-                    "Aim".to_owned(),
-                    "PenetratingAim".to_owned()
-                ],
-            }]
-        );
-        assert!(tags.has("Idle"), "a single tag is in no group");
+        assert!(tags.has("Aim") && tags.has("Idle"));
         assert_eq!(
             tags.file_order(),
             ["ChargedAim", "Aim", "PenetratingAim", "Idle"],
@@ -6271,16 +6287,6 @@ mod tests {
                 ability: "Ability_Musket_StoppingPower".to_owned(),
             }]
         );
-        let of = |fragment| {
-            ability
-                .cooldowns_of_fragment(fragment)
-                .collect::<Vec<&str>>()
-        };
-        assert_eq!(
-            of("firearm_shoot_primary_upperbody_stoppingpower"),
-            ["Ability_Musket_StoppingPower"]
-        );
-        assert!(of("Firearm_Aim_UpperBody").is_empty());
     }
 
     /// A player whose Powder Burn cooldown runs to `end_ms` (`u64::MAX`: no end), at time 0.
@@ -6837,6 +6843,83 @@ mod tests {
                     name: "EnableNameplate".to_owned(),
                 },
             ]
+        );
+    }
+
+    /// `Revive` of `broken_reaction.actionlist` and `HeavyRevive` of
+    /// `ancientguardian_heavyboss_combat.actionlist` (build 25810808), cut to their revives. The
+    /// retail skeletons stand up 0.03 to 0.1 s after their fall, not after the 6 s of `DelayTime`.
+    #[test]
+    fn a_revive_activity_reads_the_delay_the_client_reads() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Revive" FragmentName="Revive"><Activities><ReviveFromDeathsDoor><Default TriggerOption="OnUpdate" DelayTime="6.0" HealthPercent="0.45"/></ReviveFromDeathsDoor></Activities></Action>
+ <Action Name="HeavyRevive" FragmentName="HeavyRevive"><Activities><ReviveFromDeathsDoor><Default TriggerOption="OnExit" DelayTimeSeconds="0.0" HealthPercent="1.00"/></ReviveFromDeathsDoor></Activities></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("a list");
+        let revive = |name| list.action(name).expect("the action").revive;
+        assert_eq!(
+            revive("Revive"),
+            Some(ReviveActivity {
+                after_s: Some(0.0),
+                health_share: 0.45,
+            })
+        );
+        assert_eq!(
+            revive("HeavyRevive"),
+            Some(ReviveActivity {
+                after_s: None,
+                health_share: 1.0,
+            })
+        );
+    }
+
+    /// `Despawn` of `baseai_spawn.actionlist`, `Minion_Despawn` of `baseai_summon_reset.actionlist`,
+    /// `Attack_SelfExplode` of `autoguided_surprise_combat.actionlist` and `Death_Interact_End` of
+    /// `isabella_phase2_combat.actionlist` (build 25810808), cut to their deaths.
+    #[test]
+    fn a_death_activity_keeps_its_time_and_its_credit() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Despawn" FragmentName="Idle"><Activities><Death><Default TriggerOption="OnEnter" DelayTime="0.0" SkipDeathsDoor="true" ClearContributors="true"/></Death></Activities></Action>
+ <Action Name="Minion_Despawn" FragmentName="r_Death"><Activities><Death><Default DelayTime="0.0"/></Death></Activities></Action>
+ <Action Name="Attack_SelfExplode" FragmentName="SelfExplode"><Activities><Death><Default TriggerOption="OnExit" SkipDeathsDoor="true" ClearContributors="false"/></Death></Activities></Action>
+ <Action Name="Death_Interact_End" FragmentName="End"><Activities><Death><Default TriggerOption="OnUpdate" DelayTime="18.25" SkipDeathsDoor="true" ClearContributors="false"/></Death></Activities></Action>
+ <Action Name="Idle" FragmentName="Idle"><Activities/></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let death = |name: &str| list.action(name).expect("action").death;
+        let dies = |after_s, clears_credit| {
+            Some(DeathActivity {
+                after_s,
+                clears_credit,
+            })
+        };
+        assert_eq!(death("Despawn"), dies(Some(0.0), true));
+        assert_eq!(death("Minion_Despawn"), dies(Some(0.0), false));
+        assert_eq!(death("Attack_SelfExplode"), dies(None, false));
+        assert_eq!(death("Death_Interact_End"), dies(Some(18.25), false));
+        assert_eq!(death("Idle"), None);
+    }
+
+    /// `Leash` of `baseai_leash.actionlist` and `SummonReset` of `baseai_summon_reset.actionlist`
+    /// (build 25810808), cut to their orders.
+    #[test]
+    fn an_order_keeps_its_branch() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Leash" FragmentName="Leash"><Activities><IfThenElse ResetWhenReinstalled="true"><IfCondition><IfMannequinTag TagName="HasSummonedMinion"/></IfCondition>
+  <ThenActivity><Group><AIAssignOrder><Default Order="Despawn"/></AIAssignOrder></Group></ThenActivity><ElseActivity/></IfThenElse></Activities></Action>
+ <Action Name="SummonReset" FragmentName=""><Activities><AIAssignOrder><Default Order="Despawn"/></AIAssignOrder></Activities></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let orders = |name: &str| list.action(name).expect("action").orders.clone();
+        let [(branch, order)] = &orders("Leash")[..] else {
+            panic!("one order");
+        };
+        assert_eq!(order, "Despawn");
+        assert!(branch.holds(&["HasSummonedMinion"], &[]));
+        assert!(!branch.holds(&[], &[]));
+        assert_eq!(
+            orders("SummonReset"),
+            [(Condition::True, "Despawn".to_owned())]
         );
     }
 
@@ -7537,7 +7620,7 @@ mod tests {
  <ReactionTableData PowerLevel="*" Reaction="r_B0_Break"><And>
   <IfExternalCondition ConditionName="blocked"/>
   <IfExternalCondition ConditionName="last_hit_depleted_stamina"/></And></ReactionTableData>
- <ReactionTableData PowerLevel="0" Reaction="r_R2_F"><IfExternalCondition ConditionName="unknown_fact"/></ReactionTableData>
+ <ReactionTableData PowerLevel="0" Reaction="r_R2_F" AlignToDirection="true" AlignOffsetAngle="-90"><IfExternalCondition ConditionName="unknown_fact"/></ReactionTableData>
 </Reactions><Conditions>
  <And Name="blocked"><IfDamaged RequireDamageWasBlocked="true" RequireDamageDepletedStamina="false"/></And>
  <IfDamaged Name="last_hit_depleted_stamina" RequireDamageDepletedStamina="true"/>
@@ -7566,6 +7649,10 @@ mod tests {
             rows[1].condition,
             Condition::All(vec![Condition::External("unknown_fact".to_owned())]),
             "a name the table does not hold stays a name"
+        );
+        assert_eq!(
+            [rows[0].align_offset_deg, rows[1].align_offset_deg],
+            [None, Some(-90)]
         );
     }
 
@@ -7643,9 +7730,13 @@ mod tests {
   <Animation name="*" path="*/*.bspace"/>
  </AnimationList>
  <BBoxIncludeList/>
+ <IK_Definition><AimIK_Definition><DirectionalBlends>
+  <Joint AnimToken="aim_poses" ParameterJoint="aim_direction"/>
+ </DirectionalBlends></AimIK_Definition></IK_Definition>
 </Params>"##
         );
         let list = AnimationList::parse(&text).expect("list");
+        assert_eq!(list.pose_tokens, ["aim_poses"]);
         assert_eq!(
             list.sources,
             [
@@ -7789,6 +7880,28 @@ mod tests {
             })
         );
         assert!(ValueCompare::Above.holds(1, 0) && !ValueCompare::Above.holds(0, 0));
+    }
+
+    /// The stack tests of the creature lists (build 25810808): a misspelled word is `Equal`, and
+    /// the size stands left of the word.
+    #[test]
+    fn a_stack_test_puts_its_size_left_of_the_word() {
+        const MOST: u32 = 4;
+        let held = |compare, size| -> Vec<u32> {
+            let test = stack_test(Some(compare), Some(size));
+            (0..=MOST)
+                .filter(|stacks| holds_stacks(test, *stacks))
+                .collect()
+        };
+        assert_eq!(held("Equal", "2"), [2]);
+        assert_eq!(held("GreatherThanOrEqual", "2"), [2]);
+        assert_eq!(held("GreaterThenOrEqual", "4"), [4]);
+        assert_eq!(held("GreaterThanOrEqual", "1"), [1]);
+        assert_eq!(held("LessThanOrEqual", "1"), [1, 2, 3, 4]);
+        assert_eq!(held("GreaterThan", "0"), [1, 2, 3, 4], "0 is no stack test");
+        assert_eq!(held("Equal", "0"), [1, 2, 3, 4]);
+        assert_eq!(stack_test(None, None), None);
+        assert_eq!(stack_test(None, Some("2")), Some((ValueCompare::Equal, 2)));
     }
 
     /// A condition tests an element through its `All`, `Any` and `Not` parts (the gather's

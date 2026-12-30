@@ -114,22 +114,48 @@ const FISH_SIZE: (&str, u8) = ("FishSize", 0);
 const FISH_RARITY: (&str, u8) = ("FishRarity", 1);
 const SUMMER_FISH_RARITY: (&str, u8) = ("SummerFishRarity", 2);
 const LOOT_TABLE_DIVERTED: (&str, u8) = ("LootTableDiverted", 3);
-/// The player's action with the pole in the hands (`player-cage.json`).
-const FISHING_ACTION: &str = "Fishing_SubState";
-/// How long that action may be gone before the pole goes away (Inferred).
+/// How near a hotspot's gather point stands to the hotspot, m.
+pub(crate) const HOTSPOT_ON_POINT_M: f32 = 0.5;
+/// What a hotspot of one gatherable gives before it is empty, and how long it stays so.
+struct HotspotRule {
+    /// The gatherable, lowercase.
+    gatherable: &'static str,
+    /// How many fish it gives, whoever catches them.
+    fish: u32,
+    /// The shortest and the longest time until it is back, minutes.
+    back_min: (u32, u32),
+}
+/// The user's numbers (2026-12-29); no table and no capture gives the count, and the gatherables'
+/// own respawn times are 15-25, 25-40 and 40-85 minutes. The better fish of the higher ones come
+/// from the game's own `FishRarityRollModifier` (7.66, 15.99 and 24.33).
+const HOTSPOT_RULES: [HotspotRule; 3] = [
+    HotspotRule {
+        gatherable: "fishinghotspot_broad",
+        fish: 30,
+        back_min: (20, 30),
+    },
+    HotspotRule {
+        gatherable: "fishinghotspot_rare",
+        fish: 20,
+        back_min: (30, 45),
+    },
+    HotspotRule {
+        gatherable: "fishinghotspot_secret",
+        fish: 10,
+        back_min: (45, 90),
+    },
+];
+/// Milliseconds per minute.
+const MS_PER_MIN: u32 = 60_000;
+/// How long the player's fishing action may be over with the pole still out before the pole goes
+/// away (Inferred: longer than a round trip).
 const ACTION_LOST_MS: u64 = 300;
-/// How long a step waits for the client's acknowledgement (Inferred).
-const UNHEARD_MS: u64 = 2_000;
-/// How many input records (30 a second) after a chosen bait a bait window key does nothing
-/// (Inferred). a player's video of 2026-12-26 17:01 UTC: the window closed on Confirm and came
-/// back a second later by itself.
-const BAIT_AGAIN_RECORDS: u16 = 18;
-/// Milliseconds per second.
-const MS_PER_S: f64 = 1_000.0;
 /// The input records a client makes each second (live 2026-12-26: 120 in 4.007 s).
 const RECORDS_PER_S: u64 = 30;
 /// The most a late packet moves the measured hold of a cast (Inferred).
 const LATE_PACKET_MS: u64 = 300;
+/// Milliseconds per second.
+const MS_PER_S: f64 = 1_000.0;
 /// One firing of a game event.
 const ONCE: u32 = 1;
 /// One bait goes on the hook.
@@ -156,6 +182,8 @@ pub(super) struct FishingKeys {
     pub(super) toggle: bool,
     /// The bait window key was pressed.
     pub(super) bait_window: bool,
+    /// The input was recorded while the client still showed the bait window.
+    from_bait_window: bool,
     /// The attack key was pressed.
     pub(super) press: bool,
     /// The attack key is held.
@@ -170,6 +198,8 @@ impl FishingKeys {
         Self {
             toggle: record.fishing_toggle_pressed(),
             bait_window: record.bait_window_pressed(),
+            from_bait_window: record.row_14.map(u32::from)
+                == Some(FishingState::ApplyingBait.value()),
             press: record.attack_pressed(),
             held: record.attack_held(),
             release: record.attack_released(),
@@ -188,6 +218,8 @@ pub(super) struct Cast {
     pub(super) hotspot: Option<String>,
     /// The CRC-32 of the hotspot's id for 2444; 0 for none.
     pub(super) hotspot_crc: u32,
+    /// Its number among the level's hotspots.
+    pub(super) hotspot_place: Option<usize>,
     /// The reel distance, m.
     pub(super) reel_m: f32,
     /// The wait for the nibble, and for the bite after it.
@@ -195,6 +227,13 @@ pub(super) struct Cast {
     pub(super) bite_ms: u64,
     /// The flight time.
     pub(super) flight_ms: u64,
+}
+
+/// The multiplier of the fishing experience of a catch with a pole of `tier`. Server design (user
+/// 2026-12-29): each tier above the first adds 1 to the remote config's multiplier `base` (3: T1
+/// x3, T2 x4, T3 x5, T4 x6, T5 x7); a pole without a tier gives `base`.
+fn pole_experience_scale(base: f64, tier: u32) -> f64 {
+    base + f64::from(tier.saturating_sub(1))
 }
 
 /// A hooked fish and its fight.
@@ -225,8 +264,8 @@ pub(super) struct Fight {
     /// The fish's length and weight.
     pub(super) length: f32,
     pub(super) weight: f32,
-    /// It bit at a hotspot.
-    pub(super) at_hotspot: bool,
+    /// The hotspot it bit at: its number among the level's hotspots.
+    pub(super) hotspot_place: Option<usize>,
 }
 
 impl Fight {
@@ -330,6 +369,10 @@ pub(super) enum FishingAction {
 struct Steps {
     /// The next step's sequence.
     next: u16,
+    /// The states of the steps of the client's newest acknowledgement, the ones it went through
+    /// taken off; empty after a handoff, until it has a step of this sim: the giver's steps are
+    /// not here.
+    acknowledged: Vec<FishingState>,
     /// The steps the client has not acknowledged.
     unacknowledged: Vec<StateTransition>,
     /// The version of the newest list sent.
@@ -342,6 +385,7 @@ impl Default for Steps {
     fn default() -> Self {
         Self {
             next: 0,
+            acknowledged: vec![FishingState::FishingUnequipped],
             unacknowledged: Vec::new(),
             version: FIRST_VERSION,
             changed: false,
@@ -353,14 +397,8 @@ impl Default for Steps {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PlayerFishing {
     phase: Phase,
-    /// The newest state entered.
+    /// The newest state entered: what the action lists' `IfFishingIsInState` reads.
     state: FishingState,
-    /// The newest state the client acknowledged ([`Self::client_state`]).
-    client_state: FishingState,
-    /// Since when the client owes an acknowledgement.
-    unheard_ms: Option<u64>,
-    /// The input record a bait was chosen at.
-    bait_chosen_at: Option<u16>,
     steps: Steps,
     /// The counter of the newest input record read.
     last_counter: Option<u16>,
@@ -374,9 +412,9 @@ pub(super) struct PlayerFishing {
     quest_misses: HashMap<String, u32>,
     /// The client hears of the applied bait next ([`Self::take_bait_to_tell`]).
     tell_bait: bool,
-    /// The fishing action ran since the pole came out.
+    /// Its fishing action ran with the pole out ([`Self::note_action`]).
     in_action: bool,
-    /// Since when it runs no more, with the pole still out.
+    /// Since when that action is over, server ms.
     action_lost_ms: Option<u64>,
 }
 
@@ -385,9 +423,6 @@ impl Default for PlayerFishing {
         Self {
             phase: Phase::Unequipped,
             state: FishingState::FishingUnequipped,
-            client_state: FishingState::FishingUnequipped,
-            unheard_ms: None,
-            bait_chosen_at: None,
             steps: Steps::default(),
             last_counter: None,
             held: false,
@@ -408,6 +443,11 @@ impl PlayerFishing {
         Self {
             steps: Steps {
                 next: next_sequence,
+                acknowledged: if next_sequence == 0 {
+                    vec![FishingState::FishingUnequipped]
+                } else {
+                    Vec::new()
+                },
                 version: list_version.max(FIRST_VERSION),
                 ..Steps::default()
             },
@@ -449,11 +489,6 @@ impl PlayerFishing {
         self.hooked_bait.as_deref()
     }
 
-    /// The newest state entered.
-    pub(super) const fn state(&self) -> FishingState {
-        self.state
-    }
-
     fn enter(&mut self, state: FishingState) {
         self.state = state;
         self.steps.unacknowledged.push(StateTransition {
@@ -466,48 +501,38 @@ impl PlayerFishing {
 
     /// The client has every step before `next_sequence`: they leave the list.
     pub(super) fn acknowledge(&mut self, next_sequence: u16) {
-        if let Some(heard) = self
-            .steps
-            .unacknowledged
-            .iter()
-            .rfind(|step| next_sequence.wrapping_sub(step.sequence) as i16 > 0)
-        {
-            self.client_state = heard.state;
-            self.unheard_ms = None;
+        let steps = &mut self.steps;
+        let waits = |step: &StateTransition| next_sequence.wrapping_sub(step.sequence) as i16 <= 0;
+        let (unacknowledged, had): (Vec<_>, Vec<_>) =
+            steps.unacknowledged.drain(..).partition(waits);
+        steps.unacknowledged = unacknowledged;
+        if !had.is_empty() {
+            steps.acknowledged = had.iter().map(|step| step.state).collect();
         }
-        self.steps
-            .unacknowledged
-            .retain(|step| next_sequence.wrapping_sub(step.sequence) as i16 <= 0);
     }
 
-    /// The state the client's own action lists read by now: what `IfFishingIsInState` answers
-    /// here too. The client learns of a step a trip later; a runner that went on at once played
-    /// another fragment than the client, which took the server's and lost its fishing action
-    /// (live 2026-12-26 17:01 to 17:06 UTC: a sword swung at every reel, from the hook on).
-    pub(super) const fn client_state(&self) -> FishingState {
-        self.client_state
-    }
-
-    /// The client has the pole in the hands ([`Self::client_state`]).
-    pub(super) const fn client_has_pole(&self) -> bool {
-        !matches!(
-            self.client_state,
-            FishingState::FishingDisabled
-                | FishingState::FishingUnequipped
-                | FishingState::StartedEquippingFishing
-        )
-    }
-
-    /// The client has every step.
-    #[cfg(test)]
-    pub(super) fn hear_all(&mut self) {
-        self.acknowledge(self.steps.next);
-    }
-
-    /// The sequence of the next step.
-    #[cfg(test)]
-    pub(super) const fn next_step(&self) -> u16 {
-        self.steps.next
+    /// The fishing state the next input record counts for, which claims `claim`: the claim when it
+    /// is a state the server gave the client and the client may be in, else the newest state. The
+    /// client acknowledges the steps of a list at once and goes through them one record at a time
+    /// (retail, two fishing sessions: 7 of 2,897 records claim the first of two steps right after
+    /// the acknowledgement of both).
+    pub(super) fn record_state(&mut self, claim: Option<u8>) -> FishingState {
+        let Steps {
+            acknowledged,
+            unacknowledged,
+            ..
+        } = &mut self.steps;
+        let counts = claim
+            .and_then(|claim| FishingState::of(claim.into()))
+            .filter(|state| {
+                acknowledged.is_empty()
+                    || acknowledged.contains(state)
+                    || unacknowledged.iter().any(|step| step.state == *state)
+            });
+        if acknowledged.len() > 1 {
+            acknowledged.remove(0);
+        }
+        counts.unwrap_or(self.state)
     }
 
     /// The own fishing state for the next bundle: the whole list with the first card, the list
@@ -550,7 +575,7 @@ impl PlayerFishing {
         if keys.toggle {
             self.toggle(pole, now_ms, &mut actions);
         } else if keys.bait_window {
-            self.bait_window();
+            self.bait_window(keys.from_bait_window);
         } else if keys.press {
             self.press(now_ms, &mut actions);
         } else if keys.release
@@ -563,10 +588,7 @@ impl PlayerFishing {
                 hold_ms: held_ms(pressed, counter, now_ms.saturating_sub(since_ms)),
             });
         }
-        // The reel starts with the hold, a record after the press: the list goes from the resting
-        // to the reeling fragment while the state is still `ReelingRecover`
-        // (`Fishing_Reel_Recover`: `fishing_primary_hold`).
-        self.held = keys.held && !keys.press && !keys.release;
+        self.held = keys.press || (keys.held && !keys.release);
         actions
     }
 
@@ -592,27 +614,32 @@ impl PlayerFishing {
         }
     }
 
-    /// Whether the last record read is one of the [`BAIT_AGAIN_RECORDS`] after a bait was chosen.
-    fn bait_just_chosen(&self) -> bool {
-        self.bait_chosen_at
-            .zip(self.last_counter)
-            .is_some_and(|(at, last)| last.wrapping_sub(at) < BAIT_AGAIN_RECORDS)
-    }
-
-    fn bait_window(&mut self) {
+    fn bait_window(&mut self, from_bait_window: bool) {
         match self.phase {
-            // The key record that closed the window comes after the 2309 it sent.
-            Phase::Equipped if self.bait_just_chosen() => {}
-            Phase::Equipped => {
+            // Observed in 25810808 fishing.luac: OnApplyBaitPressed sends
+            // RequestApplyBait and closes the window via RequestCloseBaitBox.
+            // The toggle can arrive after 2309 has already closed the window.
+            // Row 14 only vetoes a stale press. It cannot set the server phase.
+            Phase::Equipped if !from_bait_window && !self.bait_close_in_flight() => {
                 self.enter(FishingState::ApplyingBait);
                 self.phase = Phase::ApplyingBait;
             }
-            Phase::ApplyingBait => {
-                self.enter(FishingState::FishingEquipped);
-                self.phase = Phase::Equipped;
-            }
+            Phase::ApplyingBait => self.apply_bait(None),
             _ => {}
         }
+    }
+
+    /// Until the client acknowledges the close, another toggle can belong to
+    /// the old window even when that input has no fishing state.
+    fn bait_close_in_flight(&self) -> bool {
+        let Some((last, earlier)) = self.steps.unacknowledged.split_last() else {
+            return false;
+        };
+        let previous = earlier
+            .last()
+            .map(|step| step.state)
+            .or_else(|| self.steps.acknowledged.last().copied());
+        last.state == FishingState::FishingEquipped && previous == Some(FishingState::ApplyingBait)
     }
 
     /// The bait window closes on bait `item` (2309); `None` for a bait the player does not carry,
@@ -624,7 +651,6 @@ impl PlayerFishing {
         if self.phase == Phase::ApplyingBait {
             self.enter(FishingState::FishingEquipped);
             self.phase = Phase::Equipped;
-            self.bait_chosen_at = self.last_counter;
         }
     }
 
@@ -750,27 +776,10 @@ impl PlayerFishing {
         actions
     }
 
-    /// The client swings a weapon or gathers although the pole is out here: it lost its fishing
-    /// action, and it takes a new one only from `FishingUnequipped` (`Fishing_SubState`). The
-    /// pole goes away at once, so that the fishing key works again. Not while the pole comes out
-    /// or goes away: the client may be a moment behind.
-    pub(super) fn client_dropped_it(&mut self) -> Vec<FishingAction> {
-        match self.phase {
-            Phase::Equipping { .. } | Phase::Ending { unequip: true, .. } => Vec::new(),
-            _ => self.pole_gone(),
-        }
-    }
-
-    /// A fish is on the hook.
-    pub(super) const fn reels(&self) -> bool {
-        matches!(self.phase, Phase::Hooked { .. } | Phase::Reeling { .. })
-    }
-
     /// Whether the player's fishing action `runs` at `now_ms`: when it is over for
     /// [`ACTION_LOST_MS`] with the pole still out, the pole goes away. The action starts only
-    /// from `FishingUnequipped`, so nothing brings it back while the server says otherwise.
-    /// Live 2026-12-26 16:41 and 16:49 UTC: after the inventory was open the attack key drew
-    /// the bow at each cast and reel, and the bait window did not end.
+    /// from `FishingUnequipped` (`Fishing_SubState`), so nothing brings it back while the server
+    /// says otherwise. The inventory ends it (live 2026-12-26 16:41 UTC; user report 2026-12-28).
     pub(super) fn note_action(&mut self, runs: bool, now_ms: u64) -> Vec<FishingAction> {
         if !self.pole_out() || runs {
             self.in_action = runs && self.pole_out();
@@ -781,21 +790,18 @@ impl PlayerFishing {
             return Vec::new();
         }
         let since_ms = *self.action_lost_ms.get_or_insert(now_ms);
-        if now_ms.saturating_sub(since_ms) < ACTION_LOST_MS {
+        let moves = matches!(
+            self.phase,
+            Phase::Equipping { .. } | Phase::Ending { unequip: true, .. }
+        );
+        if moves || now_ms.saturating_sub(since_ms) < ACTION_LOST_MS {
             return Vec::new();
         }
-        self.client_dropped_it()
+        self.pole_gone()
     }
 
     /// Moves the machine on to `now_ms`.
     pub(super) fn tick(&mut self, now_ms: u64) -> Vec<FishingAction> {
-        if self.client_state == self.state {
-            self.unheard_ms = None;
-        } else if now_ms.saturating_sub(*self.unheard_ms.get_or_insert(now_ms)) >= UNHEARD_MS {
-            // A client that acknowledges nothing holds nothing up.
-            self.client_state = self.state;
-            self.unheard_ms = None;
-        }
         let mut actions = Vec::new();
         match std::mem::replace(&mut self.phase, Phase::Unequipped) {
             Phase::Equipping { at_ms } if now_ms >= at_ms => {
@@ -1095,41 +1101,6 @@ impl SimWorld {
             return;
         };
         let pole = self.worn_pole(entity).is_some();
-        // Player report 2026-12-25 ("in a fight with the water"): the client swung its weapon at
-        // each press while the pole was out here.
-        let swings = records
-            .iter()
-            .filter_map(InputRecord::slayer_input)
-            .find(|input| {
-                // The client counts its sequences from 1 (0: none). Live 2026-12-26 17:01 UTC: its
-                // 3728, the second swing of a sword and shield, was read as 3728 from 0, a drink:
-                // the server reeled a fish in while the player swung the sword.
-                u32::try_from(input.sequence)
-                    .ok()
-                    .and_then(|number| number.checked_sub(1))
-                    .is_some_and(|number| {
-                        self.combat
-                            .data
-                            .player_sequences()
-                            .slayer_shared()
-                            .is_some_and(|slayer| slayer.uses_weapon(number))
-                    })
-            });
-        if let Some(input) = swings {
-            // With a fish on the hook the pole stays: the player may still reel it in.
-            let reels = self
-                .world
-                .get::<Player>(entity)
-                .is_some_and(|player| player.fishing.reels());
-            if reels {
-                tracing::info!(
-                    sequence = input.sequence,
-                    "the client swings its weapon while it reels"
-                );
-            } else {
-                self.end_lost_fishing(entity, input.sequence, now_ms);
-            }
-        }
         for record in records.iter().rev() {
             let actions = match self.world.get_mut::<Player>(entity) {
                 Some(mut player) => player.fishing.keys(
@@ -1142,34 +1113,6 @@ impl SimWorld {
             };
             self.fishing_actions(entity, actions, now_ms);
         }
-    }
-
-    /// The client of player `entity` plays `sequence` (0: a gather), not its fishing action: the
-    /// pole goes away here too ([`PlayerFishing::client_dropped_it`]).
-    pub(super) fn end_lost_fishing(&mut self, entity: Entity, sequence: u64, now_ms: u64) {
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return;
-        };
-        let state = player.fishing.state();
-        let actions = player.fishing.client_dropped_it();
-        if actions.is_empty() {
-            return;
-        }
-        tracing::info!(
-            player = player.number,
-            sequence,
-            ?state,
-            "the client fishes no more: the pole goes away"
-        );
-        self.fishing_actions(entity, actions, now_ms);
-    }
-
-    /// Whether the attack key of the client of `connection` fishes: its pole is out.
-    pub fn fishing_holds_attack(&self, connection: &ConnectionRef) -> bool {
-        self.by_connection
-            .get(connection)
-            .and_then(|entity| self.world.get::<Player>(*entity))
-            .is_some_and(|player| player.fishing.pole_out())
     }
 
     /// A fishing call of the client of `connection`: an acknowledgement, or a bait to apply (557
@@ -1206,13 +1149,9 @@ impl SimWorld {
                             .as_ref()
                             .is_some_and(|gear| gear.bag_count(id) > 0)
                     });
-                tracing::info!(
-                    player = player.number,
-                    bait,
-                    ?carried,
-                    state = ?player.fishing.state(),
-                    "bait chosen"
-                );
+                if carried.is_none() {
+                    tracing::debug!(player = player.number, bait, "bait not carried");
+                }
                 let answer = carried.is_some().then_some(ServerMessage::Fishing(
                     FishingServerMsg::BaitData { header, bait },
                 ));
@@ -1227,7 +1166,6 @@ impl SimWorld {
     /// Moves every player's fishing on to `now_ms`.
     pub(super) fn tick_fishing(&mut self, now_ms: u64) {
         let entities: Vec<Entity> = self.by_connection.values().copied().collect();
-        let runner = Arc::clone(&self.cage_runner);
         for entity in entities {
             let pole = self.worn_pole(entity).is_some();
             let actions = match self.world.get_mut::<Player>(entity) {
@@ -1237,22 +1175,16 @@ impl SimWorld {
                     } else {
                         player.fishing.pole_gone()
                     };
-                    let runs = runner.runs(player.slayer.cage_state(), FISHING_ACTION);
-                    let before = player.fishing.state();
+                    let runs = player.slayer.script_tags().fishing;
                     let lost = player.fishing.note_action(runs, now_ms);
                     if !lost.is_empty() {
                         tracing::info!(
                             player = player.number,
-                            ?before,
                             "the fishing action is over: the pole goes away"
                         );
                     }
                     actions.extend(lost);
                     actions.extend(player.fishing.tick(now_ms));
-                    let state = player.fishing.state();
-                    if state != before {
-                        tracing::info!(player = player.number, ?before, ?state, "fishing step");
-                    }
                     if let Some(bait) = player
                         .fishing
                         .take_bait_to_tell()
@@ -1461,6 +1393,7 @@ impl SimWorld {
         let pole = self.worn_pole(entity).cloned();
         let perks = self.fishing_perks(entity, None);
         let ground = Arc::clone(&self.ground);
+        let open = |number: usize| self.hotspot_open(number);
         let landing = place.zip(pole).and_then(|(place, pole)| {
             if water_at(
                 &*ground,
@@ -1492,7 +1425,9 @@ impl SimWorld {
                 .or_else(|| ground.height_at(x, y))
                 .unwrap_or(place.z);
             let water = water_at(&*ground, [x, y, z], sea_level_m, Probe::Bobber);
-            let hotspot = water.and_then(|_| content.fishing.hotspot_at(x, y, rank).cloned());
+            let hotspot = water
+                .and_then(|_| content.fishing.hotspot_at(x, y, rank, open))
+                .map(|(number, hotspot)| (number, hotspot.clone()));
             Some((place, tip, [x, y, z], water, hotspot))
         });
         let Some((place, tip, bobber, water, hotspot)) = landing else {
@@ -1501,10 +1436,18 @@ impl SimWorld {
             }
             return;
         };
+        tracing::info!(
+            target: PLAY_TARGET,
+            player = self.world.get::<Player>(entity).map_or(0, |player| player.number),
+            rank,
+            ?bobber,
+            hotspot = hotspot.as_ref().map_or("none", |(_, hotspot)| hotspot.id.as_str()),
+            "fishing cast"
+        );
         let bait = self.bait_on_hook(entity, water);
         let waits = hotspot
             .as_ref()
-            .map(|hotspot| hotspot.waits)
+            .map(|(_, hotspot)| hotspot.waits)
             .or_else(|| water.and_then(|water| content.fishing.waits(water)));
         let nibble_multiplier = bait
             .as_deref()
@@ -1524,14 +1467,15 @@ impl SimWorld {
         let cast = Cast {
             bobber,
             water,
-            hotspot_crc: hotspot.as_ref().map_or(0, |hotspot| hotspot.crc),
-            hotspot: hotspot.map(|hotspot| hotspot.id),
+            hotspot_crc: hotspot.as_ref().map_or(0, |(_, hotspot)| hotspot.crc),
+            hotspot_place: hotspot.as_ref().map(|(number, _)| *number),
+            hotspot: hotspot.map(|(_, hotspot)| hotspot.id),
             reel_m: reel_distance(&*ground, tip, [bobber[0], bobber[1]], sea_level_m),
             nibble_ms,
             bite_ms,
             flight_ms: flight_ms(distance),
         };
-        tracing::info!(?cast, hold_ms, "cast");
+        tracing::debug!(?cast, hold_ms, "cast");
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.fishing.cast(Some(cast), bait, now_ms);
         }
@@ -1743,13 +1687,14 @@ impl SimWorld {
                 hooked_ms: now_ms,
                 length,
                 weight,
-                at_hotspot: hotspot.is_some(),
+                hotspot_place: cast.hotspot_place,
             },
         })
     }
 
     /// Player `entity` caught the fish of `fight` at `now_ms`: the item goes into the bag, its
-    /// `FishingXp` times the remote config's `Fishing` multiplier into the `Fishing` tradeskill
+    /// `FishingXp` times the multiplier of the worn pole's tier ([`pole_experience_scale`], on the
+    /// remote config's `Fishing` multiplier) into the `Fishing` tradeskill
     /// (Observed: retail raised it by exactly twice `FishingXp` at all 6 catches of the
     /// feed-the-fire quest, under multiplier 2), and the catch event and the catchable's reward
     /// event fire.
@@ -1768,21 +1713,21 @@ impl SimWorld {
                 FISHING_TRADESKILL,
                 super::status_effects::GainKind::Progression,
             );
+            let tier = player
+                .gear
+                .as_ref()
+                .and_then(|gear| gear.worn_item(FISHING_SLOT))
+                .and_then(|pole| content.item_rolls.item(pole))
+                .map_or(0, |pole| pole.tier);
+            let base = content.gameplay.xp.progression(FISHING_TRADESKILL);
             let gain = progression_gain(
                 f64::from(fight.fishing_xp),
                 ONCE,
-                content.gameplay.xp.progression(FISHING_TRADESKILL) * bonus,
+                pole_experience_scale(base, tier) * bonus,
             );
             rank_events = gain_progression(&mut player, &content, mastery, gain);
         }
-        tracing::info!(
-            target: PLAY_TARGET,
-            player = number,
-            item = %fight.item,
-            reel_m = fight.reel_m,
-            fight_ms = now_ms.saturating_sub(fight.hooked_ms),
-            "fish caught"
-        );
+        tracing::info!(target: PLAY_TARGET, player = number, item = %fight.item, "fish caught");
         for rank_event in rank_events {
             self.fire_game_event(number, &rank_event, now_ms);
         }
@@ -1798,14 +1743,77 @@ impl SimWorld {
                 item: &fight.item,
                 length: fight.length,
                 weight: fight.weight,
-                hotspot: fight.at_hotspot,
+                hotspot: fight.hotspot_place.is_some(),
             }),
             now_ms,
         );
+        if let Some(place) = fight.hotspot_place {
+            self.hotspot_caught(place, now_ms);
+        }
         self.fishing_event(number, FISHING_DATA.catch_event, now_ms);
         if let Some(event) = &fight.reward_event {
             self.fishing_event(number, event, now_ms);
         }
+    }
+
+    /// The gather point of hotspot `number` of the level ([`HOTSPOT_ON_POINT_M`]).
+    fn hotspot_point(&self, number: usize) -> Option<(usize, u32)> {
+        let place = self.content.fishing.hotspot_places().get(number)?;
+        let kind = lowercase_crc32(&place.gatherable);
+        let [x, y, z] = place.position;
+        let points = &self.content.gather_points;
+        let near = points.within(kind, Position { x, y, z }, HOTSPOT_ON_POINT_M);
+        near.first().map(|(point, _)| (*point, kind))
+    }
+
+    /// Whether hotspot `number` of the level gives fish now.
+    fn hotspot_open(&self, number: usize) -> bool {
+        self.hotspot_point(number)
+            .is_none_or(|(point, _)| !self.nodes.point_depleted(point))
+    }
+
+    /// A fish was caught at hotspot `number` at `now_ms`: after its last one ([`HOTSPOT_RULES`])
+    /// the hotspot is empty and its splashes stop, until its time to come back.
+    fn hotspot_caught(&mut self, number: usize, now_ms: u64) {
+        let content = Arc::clone(&self.content);
+        let Some(place) = content.fishing.hotspot_places().get(number) else {
+            return;
+        };
+        let Some((point, _)) = self.hotspot_point(number) else {
+            return;
+        };
+        let rule = HOTSPOT_RULES
+            .iter()
+            .find(|rule| rule.gatherable.eq_ignore_ascii_case(&place.gatherable));
+        let Some(rule) = rule else {
+            tracing::warn!(gatherable = %place.gatherable, "a hotspot without a rule");
+            return;
+        };
+        if self.nodes.point_depleted(point) || self.nodes.count_catch(point) < rule.fish {
+            return;
+        }
+        let (shortest, longest) = rule.back_min;
+        let more = self.dice.below((longest - shortest) * MS_PER_MIN + 1);
+        let respawn_at_ms = now_ms.saturating_add(u64::from(shortest * MS_PER_MIN + more));
+        let harvest = super::gathering::HarvestTime {
+            at_ms: now_ms,
+            unix_ms: self.unix_clock()(now_ms),
+        };
+        let [x, y, z] = place.position;
+        let gde_ref = super::travel::entity_ref(place.id).id;
+        let layout = self.node_layout(point);
+        self.nodes.deplete_point(
+            (gde_ref, point, Position { x, y, z }),
+            layout,
+            harvest,
+            respawn_at_ms,
+        );
+        tracing::info!(
+            target: PLAY_TARGET,
+            hotspot = %place.hotspot,
+            back_in_s = respawn_at_ms.saturating_sub(now_ms) / 1_000,
+            "fishing hotspot is empty"
+        );
     }
 
     /// Game event `event` of fishing happens for player `number` at `now_ms`: its quest task
@@ -1849,13 +1857,91 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-pub(in crate::world) mod tests {
+mod tests {
     use super::*;
 
     const NOW: u64 = 1_000_000;
+
+    #[test]
+    fn each_pole_tier_adds_one_to_the_fishing_experience_multiplier() {
+        let scales = [0, 1, 2, 3, 4, 5].map(|tier| pole_experience_scale(3.0, tier));
+        assert_eq!(scales, [3.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    }
+
+    /// Every pole of the game has a tier, and a catch with it pays by that tier.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_catch_pays_the_experience_of_the_worn_pole_s_tier() {
+        use nw_content::item_rolls::ItemRolls;
+        use nw_content::progression::Progression;
+
+        use crate::world::gear;
+        use crate::world::tests::{SERVER_TIME, admit_at, connection, world_with_spawns};
+
+        const NUMBER: u64 = 7;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let rolls = ItemRolls::from_tables(tables);
+        let rules = nw_content::fishing::FishingRules::from_tables(tables);
+        let poles: Vec<(String, u32)> = tables
+            .master_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter(|row| rules.pole(&row.item_id).is_some())
+            .map(|row| {
+                let tier = rolls.item(&row.item_id).expect("pole").tier;
+                (row.item_id.clone(), tier)
+            })
+            .collect();
+        assert!(poles.len() >= 26, "{}", poles.len());
+        for (pole, tier) in &poles {
+            assert!((1..=5).contains(tier), "{pole} has tier {tier}");
+        }
+        for tier in 1..=5_u32 {
+            let pole = format!("2hFishingPoleT{tier}");
+            let mut world = world_with_spawns(Vec::new());
+            let content = Arc::make_mut(&mut world.content);
+            content.kits = gear::tests::kits_with(&[(&pole, "EquippableTool+FishingPole")]);
+            content.item_rolls = ItemRolls::from_tables(tables);
+            content.progression = Progression::of_tables(tables);
+            content
+                .gameplay
+                .xp
+                .progression
+                .insert(FISHING_TRADESKILL.to_lowercase(), 3.0);
+            let mut admit = admit_at(NUMBER, 0.0, true);
+            admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
+            world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+            let entity = world.by_connection[&connection(NUMBER)];
+            let item = world.content.kits.item(&pole).cloned().expect("pole");
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .and_then(|mut player| {
+                    player
+                        .gear
+                        .as_mut()
+                        .map(|gear| gear.renew(&item, (1, FISHING_SLOT), 0, ItemReason::GmGive))
+                })
+                .expect("gear");
+            let content = Arc::clone(&world.content);
+            let mastery = content
+                .progression
+                .tradeskill(FISHING_TRADESKILL)
+                .expect("fishing");
+            let held = |world: &SimWorld| {
+                let player = world.world.get::<Player>(entity).expect("player");
+                player.masteries.experience(mastery)
+            };
+            let before = held(&world);
+            world.caught(entity, &fight(0), NOW);
+            assert_eq!(held(&world) - before, 110 * (tier + 2), "tier {tier}");
+        }
+    }
     /// A pole's fight values (T5: reel 8 s, gain 12.5/s, recovery 47/s) on a medium salmon
     /// (swim 0.15 m/s, tension x1.2) of the `SporadicEasy` behavior, 20 m out.
-    pub(in crate::world) fn fight(bits: u8) -> Fight {
+    fn fight(bits: u8) -> Fight {
         Fight {
             item: "FishingSalmonMediumT1".to_owned(),
             fishing_xp: 110,
@@ -1876,16 +1962,17 @@ pub(in crate::world) mod tests {
             hooked_ms: NOW,
             length: 12.0,
             weight: 3.0,
-            at_hotspot: false,
+            hotspot_place: None,
         }
     }
 
-    pub(in crate::world) fn cast(water: Option<WaterType>) -> Cast {
+    fn cast(water: Option<WaterType>) -> Cast {
         Cast {
             bobber: [10.0, 20.0, 40.0],
             water,
             hotspot: None,
             hotspot_crc: 0,
+            hotspot_place: None,
             reel_m: 20.0,
             nibble_ms: 10_000,
             bite_ms: 1_200,
@@ -1931,34 +2018,67 @@ pub(in crate::world) mod tests {
         (fishing, 2)
     }
 
-    /// Live 2026-12-25 17:48 to 17:50 UTC: the client lost its fishing action and swung its
-    /// weapon at each press, while the server cast; the pole goes away, and the key takes it out.
     #[test]
-    fn a_client_that_swings_its_weapon_has_no_pole_out_and_can_take_it_again() {
+    fn applying_bait_and_closing_the_window_work_in_either_order() {
+        // Observed in Fishing, 1782652288392..1782652290576 (fish_bait.toml):
+        // toggleFishingBaitWindow (265) and ApplyBait (2309). Exercise both
+        // arrival orders, including a late close after acknowledgement.
+        use nw_messages::ClientControls;
+
+        let idle = ClientControls::default();
+        let press = idle.clone().with_recorded(&[265]);
+        let mut record = InputRecord::of_controls(1, &press, &idle);
+        let toggle = FishingKeys::of(&record);
+        record.row_14 = Some(u8::try_from(FishingState::ApplyingBait.value()).expect("state"));
+        let close = FishingKeys::of(&record);
+        for apply_first in [true, false] {
+            let (mut fishing, n) = equipped();
+            fishing.keys(n, toggle, true, NOW);
+            assert_eq!(states(&fishing), [FishingState::ApplyingBait]);
+            fishing.acknowledge(fishing.next_sequence());
+            let item = "BaitFreshFireflyT3";
+            if apply_first {
+                fishing.apply_bait(Some(item.to_owned()));
+                fishing.keys(n + 1, close, true, NOW);
+            } else {
+                fishing.keys(n + 1, close, true, NOW);
+                fishing.apply_bait(Some(item.to_owned()));
+            }
+            assert_eq!(fishing.bait(), Some(item));
+            assert_eq!(states(&fishing), [FishingState::FishingEquipped]);
+            fishing.acknowledge(fishing.next_sequence());
+            fishing.keys(n + 2, close, true, NOW);
+            assert!(
+                states(&fishing).is_empty(),
+                "late close after acknowledgement"
+            );
+            fishing.keys(n + 3, toggle, true, NOW);
+            assert_eq!(states(&fishing), [FishingState::ApplyingBait]);
+        }
+    }
+
+    #[test]
+    fn repeated_cancel_waits_for_the_close_ack_and_keeps_the_bait() {
+        let (mut fishing, n) = equipped();
+        fishing.apply_bait(Some("BaitFreshFireflyT3".to_owned()));
         let toggle = FishingKeys {
-            toggle: true,
+            bait_window: true,
             ..FishingKeys::default()
         };
-        let mut coming = PlayerFishing::default();
-        coming.keys(1, toggle, true, NOW);
-        assert!(
-            coming.client_dropped_it().is_empty(),
-            "the pole still comes out"
-        );
-        let (mut fishing, counter) = equipped();
-        assert_eq!(
-            fishing.client_dropped_it(),
-            [FishingAction::PoleInHand(false)]
-        );
+        for offset in 0..5 {
+            fishing.keys(n + offset, toggle, true, NOW);
+        }
         assert_eq!(
             states(&fishing),
-            [FishingState::FishingEnded, FishingState::FishingUnequipped]
+            [FishingState::ApplyingBait, FishingState::FishingEquipped]
         );
-        assert!(fishing.client_dropped_it().is_empty(), "only once");
-        assert_eq!(
-            fishing.keys(counter, toggle, true, NOW),
-            [FishingAction::PutWeaponAway]
-        );
+        fishing.acknowledge(fishing.next_sequence().wrapping_sub(1));
+        fishing.keys(n + 5, toggle, true, NOW);
+        assert_eq!(states(&fishing), [FishingState::FishingEquipped]);
+        assert_eq!(fishing.bait(), Some("BaitFreshFireflyT3"));
+        fishing.acknowledge(fishing.next_sequence());
+        fishing.keys(n + 6, toggle, true, NOW);
+        assert_eq!(states(&fishing), [FishingState::ApplyingBait]);
     }
 
     #[test]
@@ -2168,25 +2288,6 @@ pub(in crate::world) mod tests {
     }
 
     #[test]
-    fn a_bait_window_key_right_after_a_chosen_bait_does_not_open_it_again() {
-        let (mut fishing, counter) = equipped();
-        let window = FishingKeys {
-            bait_window: true,
-            ..FishingKeys::default()
-        };
-        let mut press = |fishing: &mut PlayerFishing, after: u16| {
-            fishing.keys(counter + after, window, true, NOW);
-            fishing.state()
-        };
-        assert_eq!(press(&mut fishing, 1), FishingState::ApplyingBait);
-        fishing.apply_bait(Some("BaitFishT4".to_owned()));
-        assert_eq!(fishing.state(), FishingState::FishingEquipped);
-        assert_eq!(press(&mut fishing, 2), FishingState::FishingEquipped);
-        assert_eq!(press(&mut fishing, 18), FishingState::FishingEquipped);
-        assert_eq!(press(&mut fishing, 19), FishingState::ApplyingBait);
-    }
-
-    #[test]
     fn a_pole_whose_action_is_over_goes_away_and_comes_out_again() {
         let (mut fishing, counter) = equipped();
         assert!(fishing.note_action(false, NOW).is_empty(), "it never ran");
@@ -2201,7 +2302,7 @@ pub(in crate::world) mod tests {
             fishing.note_action(false, NOW + 3 + ACTION_LOST_MS),
             [FishingAction::PoleInHand(false)]
         );
-        assert_eq!(fishing.state(), FishingState::FishingUnequipped);
+        assert_eq!(fishing.record_state(None), FishingState::FishingUnequipped);
         let toggle = FishingKeys {
             toggle: true,
             ..FishingKeys::default()
@@ -2209,45 +2310,6 @@ pub(in crate::world) mod tests {
         assert_eq!(
             fishing.keys(counter, toggle, true, NOW + 9_000),
             [FishingAction::PutWeaponAway]
-        );
-    }
-
-    /// Live 2026-12-26 17:01 to 17:02 UTC, a sword and shield player: what the client started
-    /// while the server fished. Its attacks take the weapon; its stand (4063) and its own
-    /// fishing do not.
-    #[cfg(feature = "local-data")]
-    #[test]
-    fn the_client_s_swings_while_it_fishes_are_known_as_weapon_use() {
-        let slayer =
-            nw_content::player_slayer::PlayerSlayer::load(&nw_content::layout::repo_layout())
-                .expect("the sequences");
-        for client in [1_595, 3_728, 5_034] {
-            assert!(slayer.uses_weapon(client - 1), "{client}");
-        }
-        for client in [4_063, 1_821, 1_946, 2_266, 4_131] {
-            assert!(!slayer.uses_weapon(client - 1), "{client}");
-        }
-    }
-
-    #[test]
-    fn the_action_lists_read_the_step_the_client_has() {
-        let (mut fishing, _) = equipped();
-        assert_eq!(fishing.client_state(), FishingState::FishingEquipped);
-        fishing.enter(FishingState::HookHit);
-        fishing.enter(FishingState::ReelingRecover);
-        assert_eq!(fishing.client_state(), FishingState::FishingEquipped);
-        fishing.acknowledge(fishing.next_step().wrapping_sub(1));
-        assert_eq!(fishing.client_state(), FishingState::HookHit);
-        fishing.hear_all();
-        assert_eq!(fishing.client_state(), FishingState::ReelingRecover);
-        fishing.enter(FishingState::FishingEnded);
-        fishing.tick(NOW);
-        assert_eq!(fishing.client_state(), FishingState::ReelingRecover);
-        fishing.tick(NOW + UNHEARD_MS);
-        assert_eq!(
-            fishing.client_state(),
-            FishingState::FishingEnded,
-            "a silent client holds nothing up"
         );
     }
 
@@ -2306,6 +2368,57 @@ pub(in crate::world) mod tests {
             ))
         );
         assert_eq!(member.component, FISHING_COMPONENT);
+    }
+
+    /// The states that count when the next record claims them.
+    fn counted(fishing: &PlayerFishing) -> Vec<FishingState> {
+        (0..=u8::MAX)
+            .filter_map(|claim| FishingState::of(claim.into()).map(|state| (claim, state)))
+            .filter(|(claim, state)| fishing.clone().record_state(Some(*claim)) == *state)
+            .map(|(_, state)| state)
+            .collect()
+    }
+
+    /// a record's fishing state counts from the step the client may still be in to the newest one,
+    /// also with two steps at once; any other claim reads as the newest state
+    #[test]
+    fn a_claimed_fishing_state_counts_only_while_the_client_may_be_in_it() {
+        use FishingState::{
+            CastStart, FishingEnded, FishingEquipped, FishingStarted, FishingUnequipped,
+        };
+        let mut fishing = PlayerFishing::default();
+        assert_eq!(counted(&fishing), [FishingUnequipped]);
+        fishing.enter(FishingStarted);
+        fishing.acknowledge(1);
+        assert_eq!(counted(&fishing), [FishingStarted]);
+        fishing.end();
+        assert_eq!(
+            counted(&fishing),
+            [FishingEquipped, FishingStarted, FishingEnded]
+        );
+        for claim in [None, Some(u8::MAX), u8::try_from(CastStart.value()).ok()] {
+            assert_eq!(fishing.record_state(claim), FishingEquipped, "{claim:?}");
+        }
+        fishing.acknowledge(3);
+        assert_eq!(counted(&fishing), [FishingEquipped, FishingEnded]);
+        let ended = u8::try_from(FishingEnded.value()).ok();
+        assert_eq!(fishing.record_state(ended), FishingEnded);
+        assert_eq!(counted(&fishing), [FishingEquipped]);
+        fishing.acknowledge(3);
+        assert_eq!(counted(&fishing), [FishingEquipped]);
+    }
+
+    /// after a handoff the claim counts until the client has a step of the new sim
+    #[test]
+    fn a_claimed_fishing_state_goes_over_a_handoff() {
+        use FishingState::{FishingEquipped, FishingUnequipped, StartedEquippingFishing};
+        const NEXT: u16 = 4;
+        let mut fishing = PlayerFishing::continuing(NEXT, FIRST_VERSION, None);
+        assert!(counted(&fishing).contains(&FishingEquipped));
+        assert_eq!(fishing.record_state(None), FishingUnequipped);
+        fishing.enter(StartedEquippingFishing);
+        fishing.acknowledge(NEXT + 1);
+        assert_eq!(counted(&fishing), [StartedEquippingFishing]);
     }
 
     /// A shore along x: dry land west of [`SHORE_X`], a lake east of it.
@@ -2568,11 +2681,112 @@ pub(in crate::world) mod tests {
         );
     }
 
+    /// User, 2026-12-29: 30, 20 and 10 fish, back after 20-30, 30-45 and 45-90 minutes.
+    #[test]
+    fn every_hotspot_has_its_count_and_its_time() {
+        let fish: Vec<_> = HOTSPOT_RULES
+            .iter()
+            .map(|rule| (rule.fish, rule.back_min))
+            .collect();
+        assert_eq!(fish, [(30, (20, 30)), (20, (30, 45)), (10, (45, 90))]);
+    }
+
+    /// Report 2026-12-28: no hotspot was ever recognised, so no splash showed on a hit; and a
+    /// hotspot is empty after its catches, its card in the controller's slot 2 alone.
+    #[test]
+    fn a_hotspot_is_hit_runs_empty_and_comes_back() {
+        use nw_content::Tables;
+        use nw_content::fishing::FishingRules;
+        use nw_content::gathering::{Gatherable, Gatherables};
+        use nw_content::generated::FishingHotspotsData;
+        use nw_content::table::Table;
+
+        use crate::placed_points::PlacedPoints;
+        use crate::world::tests::world_with_spawns;
+        const RANK: u16 = 200;
+        /// The user's 45 to 90 minutes.
+        const SOONEST_MS: u64 = 45 * 60_000;
+        const LATEST_MS: u64 = 90 * 60_000;
+        const KIND: &str = "FishingHotspot_Secret";
+        const PLACE: [f32; 3] = [100.0, 200.0, 40.0];
+        let row: FishingHotspotsData = serde_json::from_value(serde_json::json!({
+            "id": "Hotspot_Secret_87", "display_name": "", "fish_rarity_roll_modifier": 7.66,
+            "fish_size_roll_modifier": 0, "summer_fish_rarity_roll_modifier": 0,
+            "loot_table_id": "FishingHotspotLoot", "loot_tag": "Secret", "required_level": 12,
+            "time_to_bite_seconds_range": "1-1.5", "time_to_nibble_seconds_range": "3-6",
+        }))
+        .expect("hotspot row");
+        let mut world = world_with_spawns(Vec::new());
+        let mut content = (*world.content).clone();
+        let tables = Tables {
+            fishing_hotspots_data: vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: vec![row],
+            }],
+            ..Tables::default()
+        };
+        // This file's own number names another kind than its row (build 25810808).
+        let slice = "coatgen/4043e4d4/fishing_hotspot_broad_2389167326.dynamicslice";
+        content.fishing = FishingRules::from_tables(&tables).with_hotspots([(77, slice, PLACE)]);
+        let [x, y, z] = PLACE;
+        let at = Position { x, y, z };
+        content.gather_points = PlacedPoints::of([(lowercase_crc32(KIND), at)]);
+        content.gatherables = Gatherables::build([Gatherable {
+            id: KIND.to_owned(),
+            gather_ms: 0,
+            respawn_ms: (1, 1),
+            loot_table: None,
+            loot_container: false,
+            tradeskill: Some(FISHING_TRADESKILL.to_owned()),
+            tool_required: false,
+            gathering_type: None,
+            game_event: None,
+            action: None,
+            fragment: None,
+        }]);
+        world.content = Arc::new(content);
+        let hit = |world: &SimWorld| {
+            let rules = &world.content.fishing;
+            let found = rules.hotspot_at(x + 1.0, y, RANK, |number| world.hotspot_open(number));
+            found.map(|(number, hotspot)| (number, hotspot.crc))
+        };
+        assert_eq!(hit(&world), Some((0, lowercase_crc32("Hotspot_Secret_87"))));
+        for _ in 0..9 {
+            world.hotspot_caught(0, NOW);
+        }
+        assert!(hit(&world).is_some(), "one fish left");
+        world.hotspot_caught(0, NOW);
+        assert_eq!(hit(&world), None, "empty");
+        let group = |world: &SimWorld| {
+            let number = world.nodes.numbers_near(at, 50.0).next().expect("its card");
+            let slot = super::super::slots::Slot {
+                interest: 9,
+                new: true,
+            };
+            let mut sent = HashMap::new();
+            let group = world.nodes.group(number, slot, &mut sent).expect("group");
+            let slots = group.members.iter().map(|member| member.component);
+            slots.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            group(&world),
+            [0, 2],
+            "its card and its controller, nothing else"
+        );
+        world.nodes.tick(NOW + SOONEST_MS - 1);
+        assert_eq!(hit(&world), None, "not before 45 minutes");
+        world.nodes.tick(NOW + LATEST_MS);
+        assert!(hit(&world).is_some(), "back");
+        world.hotspot_caught(0, NOW + LATEST_MS);
+        assert!(hit(&world).is_some(), "full again");
+    }
+
     /// A musket in weapon option 1, then the fishing key (retail `Fishing`: the pole in the
     /// gather hand at `FishingEquipped`, 1782652225355, and back in its slot at
     /// `FishingUnequipped`, 1782652274088): the musket goes away, the pole is in slot 9 and in
-    /// the hand while it is out, the attack key fishes (no shot: the server reads no attack
-    /// key and holds no drawn weapon), and the put-away takes the pole out of the hand.
+    /// the hand while it is out with no weapon drawn, and the put-away takes the pole out of the
+    /// hand.
     #[test]
     fn the_pole_is_in_the_gather_hand_while_it_is_out_and_the_musket_stays_away() {
         use nw_content::fishing::FishingRules;
@@ -2646,6 +2860,10 @@ pub(in crate::world) mod tests {
                 .map(|item| item.item_index);
             (shown, gear.hands().drawn, gear.drawn())
         };
+        let pole_out = |world: &SimWorld| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.fishing.pole_out()
+        };
         let toggle = FishingKeys {
             toggle: true,
             ..FishingKeys::default()
@@ -2667,10 +2885,7 @@ pub(in crate::world) mod tests {
             (Some(pole.item_index), Some(slot::GATHERABLE_HAND), None),
             "the pole is in the gather hand"
         );
-        assert!(
-            world.fishing_holds_attack(&player_connection),
-            "the attack key casts"
-        );
+        assert!(pole_out(&world), "the attack key casts");
         press(&mut world, 2, NOW + EQUIP_MS);
         world.tick_fishing(NOW + EQUIP_MS + UNEQUIP_MS);
         assert_eq!(
@@ -2678,7 +2893,7 @@ pub(in crate::world) mod tests {
             (None, None, None),
             "the pole is back in its slot; the musket stays away"
         );
-        assert!(!world.fishing_holds_attack(&player_connection));
+        assert!(!pole_out(&world));
         assert!(world.wears_pole(entity));
     }
 

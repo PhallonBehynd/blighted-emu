@@ -12,11 +12,12 @@ use std::time::SystemTime;
 
 use nw_capture::{CLIENT_TO_SERVER, SERVER_TO_CLIENT};
 use nw_carrier::{
-    CarrierError, Connection, ConnectionState, Event, MESSAGE_CHANNEL, Message, ReceiveLimits,
+    CarrierError, Connection, ConnectionState, Event, LinkCounts, MESSAGE_CHANNEL, Message,
+    ReceiveLimits, SendCounts,
 };
 use nw_dtls::{DtlsError, DtlsSession};
 use nw_reflect::{
-    Envelope, EnvelopeError, FramingError, PING_MSG_TYPE_INDEX,
+    Envelope, EnvelopeError, EnvelopeView, FramingError, PING_MSG_TYPE_INDEX,
     REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX, REGISTRATION_RESPONSE_MSG_TYPE_INDEX,
     REGISTRATION_STATUS_AUTHORIZED, REGISTRATION_STATUS_REFUSED, RegistrationError,
     RegistrationRequestV3Msg, TypeId, decode_client_message, encode_server_messages,
@@ -66,6 +67,13 @@ pub enum PeerEvent {
     RoundTrip {
         /// Milliseconds.
         ms: u64,
+    },
+    /// The client raised a connection warning: what the client's pop-up counts.
+    ConnectionWarning {
+        /// Warnings the client raised on this connection, this one included.
+        count: u32,
+        /// The link as the gateway saw it up to now.
+        link: LinkCounts,
     },
 }
 
@@ -153,6 +161,8 @@ pub struct Peer {
     settings: PeerSettings,
     dtls: DtlsSession,
     carrier: Connection,
+    /// The link counts of the last [`Peer::take_link_change`].
+    reported_link: LinkCounts,
     phase: Phase,
     created_ms: u64,
     last_received_ms: u64,
@@ -177,6 +187,7 @@ impl Peer {
             settings,
             dtls,
             carrier: Connection::server(now_ms),
+            reported_link: LinkCounts::default(),
             phase: Phase::AwaitingRegistration,
             created_ms: now_ms,
             last_received_ms: now_ms,
@@ -200,7 +211,8 @@ impl Peer {
 
     /// Whether the connection still writes its ledger (a write error stops it; the connection
     /// goes on).
-    pub fn records_ledger(&self) -> bool {
+    #[cfg(test)]
+    fn records_ledger(&self) -> bool {
         self.ledger.is_some()
     }
 
@@ -247,6 +259,21 @@ impl Peer {
             .map(|measured| measured.max(waiting))
     }
 
+    /// What the link counts grew by since the last call.
+    pub fn take_link_change(&mut self) -> LinkCounts {
+        let now = self.carrier.link_counts();
+        let before = std::mem::replace(&mut self.reported_link, now);
+        LinkCounts {
+            send: SendCounts {
+                sent: now.send.sent - before.send.sent,
+                lost: now.send.lost - before.send.lost,
+                resent: now.send.resent - before.send.resent,
+            },
+            skipped: now.skipped - before.skipped,
+            late: now.late - before.late,
+        }
+    }
+
     /// Whether the connection is over and its last datagrams are sent.
     pub fn is_finished(&self) -> bool {
         self.carrier.state() == ConnectionState::Closed
@@ -279,7 +306,10 @@ impl Peer {
                         }
                     }
                     Event::ConnectionWarning { count } => {
-                        tracing::debug!(count, "client raised a connection warning");
+                        events.push(PeerEvent::ConnectionWarning {
+                            count,
+                            link: self.carrier.link_counts(),
+                        });
                     }
                     Event::Connected | Event::Closed { .. } => {}
                 }
@@ -304,17 +334,17 @@ impl Peer {
 
     fn message(&mut self, now_ms: u64, message: &Message) -> Result<Option<PeerEvent>, PeerError> {
         let client = decode_client_message(&message.payload)?;
-        let envelope = Envelope::decode(client.envelope)?;
-        match (self.phase, envelope.type_index()) {
+        let envelope = EnvelopeView::read(client.envelope)?;
+        match (self.phase, envelope.type_id.file_slot()) {
             (Phase::AwaitingRegistration, Some(REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX)) => {
-                let request = RegistrationRequestV3Msg::decode(&envelope.body)?;
+                let request = RegistrationRequestV3Msg::decode(envelope.body)?;
                 self.phase = Phase::Checking;
                 Ok(Some(PeerEvent::RegistrationRequested(
                     TicketClaims::from_token(&request.login_token()),
                 )))
             }
             (Phase::Registered, Some(PING_MSG_TYPE_INDEX)) => {
-                Ok(self.ping_echo(now_ms, &envelope.body))
+                Ok(self.ping_echo(now_ms, envelope.body))
             }
             (Phase::Registered, Some(index)) if index != REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX => {
                 Ok(Some(PeerEvent::ClientMessage {
@@ -477,14 +507,18 @@ impl Peer {
             self.remember_ping(now_ms);
             self.send_message(PING_MSG_TYPE_INDEX, now_ms.to_be_bytes().to_vec())?;
         }
+        // The DTLS pipe holds at most `nw_dtls::MAX_QUEUED_DATAGRAMS` records: each one is taken
+        // out as soon as it is sealed, so a poll of any size never fills it.
+        let mut transmit = self.dtls.take_transmit();
         if self.dtls.is_established() {
             for datagram in self.carrier.poll(now_ms)? {
                 self.write_ledger(|ledger| ledger.record(SERVER_TO_CLIENT, &datagram));
                 self.dtls.send(&datagram)?;
+                transmit.append(&mut self.dtls.take_transmit());
             }
         }
         self.write_ledger(ConnectionLedger::flush);
-        Ok(self.dtls.take_transmit())
+        Ok(transmit)
     }
 }
 
@@ -788,7 +822,9 @@ mod tests {
                     assert!(!reliable, "sent unreliable");
                     Some(Envelope::decode(envelope).expect("envelope").type_index())
                 }
-                PeerEvent::RegistrationRequested(_) | PeerEvent::RoundTrip { .. } => None,
+                PeerEvent::RegistrationRequested(_)
+                | PeerEvent::RoundTrip { .. }
+                | PeerEvent::ConnectionWarning { .. } => None,
             })
             .collect();
         assert_eq!(forwarded, vec![Some(INPUT_TYPE_INDEX)]);
@@ -873,6 +909,56 @@ mod tests {
         assert_eq!(peer.ping_echo(now, &first.to_be_bytes()), None);
         assert!(peer.ping_echo(now, &now.to_be_bytes()).is_some());
         assert!(peer.unanswered_pings.is_empty());
+    }
+
+    #[test]
+    fn a_poll_of_more_datagrams_than_the_dtls_pipe_holds_keeps_the_peer() {
+        /// A body that fills most of one carrier datagram, so each message takes its own.
+        const LARGE_BODY_LEN: usize = 1000;
+        /// More messages in one poll than the DTLS pipe holds records.
+        const BURST: usize = nw_dtls::MAX_QUEUED_DATAGRAMS + 44;
+        /// Steps for the acks of the client to come in: longer than its ack delay, shorter than
+        /// the ping interval.
+        const SETTLE_STEPS: usize = 10;
+        let (mut client, mut peer) = sides(SETTINGS);
+        let entry = record();
+        let (_, _, mut now) = run(&mut client, &mut peer, START_MS, Ok(entry), |events| {
+            events.contains(&RepEvent::Pinged)
+        });
+        // The client's acks reach the peer, so no datagram waits for one and the send window of
+        // the carrier is open for the whole burst.
+        for _ in 0..SETTLE_STEPS {
+            now += STEP_MS;
+            for datagram in client.poll(now).expect("client poll") {
+                peer.receive(now, &datagram).expect("peer receive");
+            }
+            for datagram in peer.poll(now).expect("peer poll") {
+                client.receive(now, &datagram).expect("client receive");
+            }
+        }
+        let large = Envelope::message(TypeId::FileSlot(BUNDLE_TYPE_INDEX), vec![0; LARGE_BODY_LEN])
+            .encode()
+            .expect("envelope");
+        // One unreliable message each: one datagram each, none of which waits for an ack.
+        for _ in 0..BURST {
+            peer.send_envelopes(INPUT_CHANNEL, false, std::slice::from_ref(&large))
+                .expect("queued");
+        }
+        let datagrams = peer.poll(now + STEP_MS).expect("one poll keeps the peer");
+        assert!(
+            datagrams.len() > nw_dtls::MAX_QUEUED_DATAGRAMS,
+            "{}",
+            datagrams.len()
+        );
+        let mut events = Vec::new();
+        for datagram in &datagrams {
+            events.extend(client.receive(now + STEP_MS, datagram).expect("client"));
+        }
+        let bundles = messages(&events)
+            .into_iter()
+            .filter(|message| *message == (INPUT_CHANNEL, Some(BUNDLE_TYPE_INDEX)))
+            .count();
+        assert_eq!(bundles, BURST);
     }
 
     #[test]

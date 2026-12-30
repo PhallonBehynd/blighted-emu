@@ -22,6 +22,16 @@ use crate::Tables;
 /// `TitleType` of a title every character of the account may use.
 const ACCOUNT_TYPE: &str = "Account";
 
+/// PhallonWorld's titles of the veteran levels 1, 25 and 50 ("Phallon Veteran", "Phallon Captain",
+/// "Phallon General", user 2026-12-29): three titles of the game that nobody can earn any more,
+/// whose texts the launcher's copy of the title sheet changes, and the zero-based level each asks
+/// for, the veteran levels counted past the top level 69.
+const VETERAN_TITLES: [(&str, u32); 3] = [
+    ("PlayerTitle_LeaderboardPTR_Victorious", 70),
+    ("PlayerTitle_LeaderboardPTR_Welp", 94),
+    ("PlayerTitle_AlphaTester", 119),
+];
+
 /// Whose title it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitleScope {
@@ -89,8 +99,12 @@ impl TitleRules {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .filter_map(|row| {
+                    let veteran = VETERAN_TITLES
+                        .iter()
+                        .find(|(id, _)| row.title_id.eq_ignore_ascii_case(id))
+                        .map(|(_, level)| i64::from(*level));
                     let requirement = requirement_of(
-                        row.required_player_level,
+                        veteran.or(row.required_player_level),
                         row.categorical_progression_id.as_deref(),
                         row.required_categorical_progression_level,
                         row.achievement_id.as_deref(),

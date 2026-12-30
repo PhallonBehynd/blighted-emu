@@ -25,40 +25,65 @@
 //! A GM mob (admin studio spec section 8.2) is spawned by a game master at any point: every player
 //! sees and fights it, and it respawns at its spawn until the GM removes it. It sleeps and wakes
 //! as a world mob does; one with design overrides of its own (a script mob with waypoints) stays
-//! awake.
+//! awake. One that a script, a boss fight, a match or an invasion wave holds ([`Mobs::hold_gm`])
+//! does not respawn.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use nw_ai::data::SliceTriggerRef;
+use nw_ai::data::{Beam, Launcher, SliceTriggerRef};
+use nw_ai::rng::Rng48;
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
-use nw_content::combat::{CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
-use nw_content::creature_animations::HitVolume;
+use nw_content::buff_buckets::SpawnerBuckets;
+use nw_content::combat::{CardVitals, CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
+use nw_content::creature_animations::{HitVolume, Repulsor};
+use nw_content::creature_poses::CreaturePose;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::sight_levels::SightLevels;
+use nw_content::slice_signals::SpawnRow;
+use nw_formats::mannequin::DeathActivity;
+use nw_messages::stat_multipliers::stat_multiplier;
+use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
     MobState, Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health,
-    walk_within, weighted,
+    mob_start_health, step_toward, weighted,
 };
 use nw_world::alias_spawners::SpawnLooks;
+use nw_world::collision_index::Bounds;
+use nw_world::records::SpawnerRespawn;
 pub use nw_world::records::VitalsSpawn;
+use nw_world::refresh_zones::RefreshZone;
+use nw_world::spawner_buckets::SpawnBuckets;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::combat::CombatSettings;
 use crate::mob_ai::{
-    COMBAT_LEASH_KEY, FIRST_MARK, GritHit, GuardHit, HeldEffects, MobAi, PATH_ASK_LIFE, RemoteFact,
-    Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TaggedMob, TreeMind,
+    BeamOrder, COMBAT_LEASH_KEY, DeathDeed, EffectChange, GritHit, GuardHit, HeldEffects, MobAi,
+    NearMob, PATH_ASK_LIFE, Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
+    placed, placed_below, stood_on,
 };
 use crate::objectives::KillTypes;
+use crate::random_encounters::throw_succeeds;
 use crate::tail_trace::{JoinSite, MobPart, PartClock};
+use comeback::{Comeback, Waiting, ZoneVisits};
+use hung::{Hang, Perch};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
+pub use objects::{LetGo, OwnThing, PlacedObject, RemoteSignal, SpawnMark, ThingOrder, turned_off};
+use objects::{ObjectMind, Sent};
 
+mod comeback;
+mod companions;
+mod handover;
+mod hung;
 mod live;
 pub mod nests;
-use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
+mod objects;
+use nw_sim_core::way_search::{
+    MAX_STEP_DOWN_M, PathPool, floor_line, height_after_move, stand_after_move,
+};
 
 /// How far apart the points a knockback checks on its way are (our choice: a lunge's floor step).
 const KNOCKBACK_STEP_M: f32 = 0.5;
@@ -89,17 +114,20 @@ const RESET_GAP_MS: u64 = 5_000;
 /// A mob in its reset that came this far walks; one that bounces off a wall moves up to 2.5 m
 /// in one step of its mind.
 const RESET_STEP_M: f32 = 3.0;
+/// how far back [`Mobs::comes_from`] follows who made whom: a bound, should the owners of reused
+/// indexes form a ring
+const MAKERS_MOST: usize = 8;
 /// A player scans for mobs to wake again after moving this far (about 2 s of running); far less
 /// than the wake radius, so a mob wakes before the player can reach it.
 pub const WAKE_RESCAN_M: f32 = 10.0;
 /// The starts of the vitals categories of the encounter spawns that do not stand as spawns
 /// ([`is_unrun`]): the invasion's mobs (`VitalsCategoryData` `Invasion_Bomber`,
-/// `Invasion_Grunt`, `Invasion_Sniper`, ...), which the open map does not run, and the corrupted
-/// breaches' (`Darkness`, `DarknessAI`), which the encounter runner spawns.
-const UNRUN_ENCOUNTER_CATEGORIES: [&str; 2] = ["Invasion_", "Darkness"];
+/// `Invasion_Grunt`, `Invasion_Sniper`, ...) and the season 1 and 2 events'
+/// (`Season_02_Event_Sulfur_Elemental_Soldier_Wave_4`, ...), which the open map does not run,
+/// and the corrupted breaches' (`Darkness`, `DarknessAI`), which the encounter runner spawns.
+const UNRUN_ENCOUNTER_CATEGORIES: [&str; 4] = ["Invasion_", "Darkness", "Season_01_", "Season_02_"];
 /// The starts of the vitals ids of the season events' mobs, which do not stand as spawns either
-/// ([`is_season_event`]): season 2's egg defense, which nothing here runs, and the dryads of
-/// season 1's event, which its own script spawns.
+/// ([`is_season_event`]).
 const SEASON_EVENT_MOBS: [&str; 5] = [
     "Season_01_Event_",
     "Season_02_Event_",
@@ -120,8 +148,6 @@ const POOL_SIEGE_BOSS: &str = "Swamp_Dryad_Beast_Named_ELITE_05WC10";
 /// mob (`MOB_ENTITY_BASE` itself, the tutorial's sailor 1) stayed invisible while it fought,
 /// and the mobs after it, with the same card bytes, showed (2026-09-14).
 const FIRST_MOB_OFFSET: u64 = 1;
-/// The category CRC of a spawn whose spawner names none (the CRC-32 of the empty id).
-const NO_SPAWN_CATEGORY: u32 = 0;
 
 /// Mobs per thread below which the minds run on fewer threads (our engineering limit: a thread
 /// costs about as much to start as a few hundred mind steps on flat ground, but on the level's
@@ -129,15 +155,27 @@ const NO_SPAWN_CATEGORY: u32 = 0;
 /// awake mobs ran on one thread at 512, with a mob tick of 33 to 100 ms).
 pub const MIN_MOBS_PER_THREAD: usize = 128;
 
-/// The sight change of a player in Stealth: no distance is left, so a mob notices them only in
-/// its immediate vicinity, and hears no steps (client text: "harder for enemies to see you"; the
-/// retail distance is Unknown).
-pub(crate) const HIDDEN_SHIFT_M: f32 = f32::NEG_INFINITY;
+/// The parts that the steps of `minds` minds are cut into on `threads` threads: a part for each
+/// of the `fighting` minds that step now ([`TreeMind::fights_now`]), for the idle threads to
+/// share. The first look at the way to a target checks up to 13 floor lines of up to 90 m. Play
+/// of 2026-12-26: one shot hurt 34 mobs, and their looks, 1 to 8 ms each, ran on one thread in a
+/// tick of 90 ms.
+fn think_parts(minds: usize, fighting: usize, threads: usize) -> usize {
+    if threads <= 1 {
+        return 1;
+    }
+    threads
+        .min(minds / MIN_MOBS_PER_THREAD)
+        .max(fighting)
+        .max(1)
+}
 
 /// How long the grid of the awake mobs for the group aggro serves before it is made again (our
 /// engineering limit), and how far a mob may have moved since (a run of 7 m/s for a second,
 /// with room).
 const AGGRO_GRID_MS: u64 = 1_000;
+/// how often the dead mobs are looked at for their return: no retail time fits finer
+pub(crate) const RESPAWN_LOOK_MS: u64 = 1_000;
 const AGGRO_GRID_DRIFT_M: f32 = 10.0;
 
 /// The attack factor of a mob that hits with its damage windows: the window's damage table row
@@ -149,6 +187,15 @@ const AGGRO_GRID_DRIFT_M: f32 = 10.0;
 pub const ROW_CARRIES_ATTACK: f64 = 1.0;
 /// The multiple of a mob's base hit before any mutation changes it.
 const PLAIN_DAMAGE_MOD: f64 = 1.0;
+
+/// the attack of base damage `base_damage` whose multiple the row of its hit carries
+pub(crate) const fn row_attack(base_damage: f64) -> MobAttack {
+    MobAttack {
+        base_damage,
+        damage_mod: PLAIN_DAMAGE_MOD,
+        factor: ROW_CARRIES_ATTACK,
+    }
+}
 
 /// The first index of the mobs a sim makes beside its level spawns (summons, personal, event and
 /// GM mobs): above the spawns of every level (our engineering limit; the open world has about
@@ -225,17 +272,22 @@ const WAYPOINT_TASK_ACTIONS: [&str; 2] = ["POI_Waypoint_Loop", "POI_Waypoint"];
 /// One mob.
 #[derive(Debug, Clone)]
 pub struct Mob {
+    /// Its level.
+    level: u32,
     /// Where it is.
     pub position: Position,
-    /// The level of its spawn.
-    level: u32,
     /// Its health.
     pub health: Health,
     /// Its attack.
     pub attack: MobAttack,
+    /// The share that the run's mutation adds to its max health; `None` before that one looked at
+    /// it.
+    mutated_health: Option<f64>,
     mind: Mind,
     /// When it died, while it waits for its respawn.
     dead_since_ms: Option<u64>,
+    /// when a player was last near its place while it is dead, at first its death
+    visited_ms: u64,
     /// It thinks: it is in the awake set (a flag beside the ordered set, so that the tick finds
     /// the awake mobs in one walk over the live ones).
     awake: bool,
@@ -261,7 +313,7 @@ impl Mob {
     /// ([`Mob::grounded`], [`crate::mob_ai::placed`]).
     fn land(&mut self, ground: &dyn Ground) {
         if !self.grounded {
-            self.position = crate::mob_ai::placed(ground, self.position);
+            self.position = placed(ground, self.position);
             self.grounded = true;
         }
     }
@@ -422,7 +474,7 @@ impl Capsule {
 
 /// The body of a mob whose creature the creature table has no capsule of: the legionnaire's,
 /// risen's and swarmer's `CharacterComponent` capsule (collision note, section 2); its height
-/// for every mob (the creature table keeps the radius only).
+/// for every mob but in the contact with a player ([`MobBody::heights_m`]).
 pub const DEFAULT_MOB_CAPSULE: Capsule = Capsule {
     radius_m: 0.5,
     height_m: 1.8,
@@ -442,6 +494,9 @@ pub struct MobBody {
     /// Half its capsule's middle line on the ground plane: right, forward ([`UPRIGHT`] for an
     /// upright capsule).
     pub half_line_m: [f32; 2],
+    /// its lowest and its highest point above its place, for the contact with a player. `None`: not
+    /// in the creature table, it goes from its place to the height of [`DEFAULT_MOB_CAPSULE`]
+    pub heights_m: Option<[f32; 2]>,
 }
 
 /// The body of a creature without one in the creature table: [`DEFAULT_MOB_CAPSULE`]'s radius at
@@ -450,6 +505,62 @@ pub const DEFAULT_MOB_BODY: MobBody = MobBody {
     radius_m: DEFAULT_MOB_CAPSULE.radius_m,
     offset_m: [0.0; 2],
     half_line_m: UPRIGHT,
+    heights_m: None,
+};
+
+/// The bodies of a creature: its own, and those that its `ChangeCharacterCollider` clips put in
+/// its place ([`nw_content::creature_animations::CreatureRow::named_bodies`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatureBody {
+    /// Its slice's own.
+    pub own: MobBody,
+    /// Those that a clip names.
+    pub named: Vec<(String, MobBody)>,
+    /// a player walks through it
+    /// ([`nw_content::creature_animations::CreatureRow::passes_players`])
+    pub passes_players: bool,
+}
+
+/// Which body of a creature counts: the place of a named one, or its own.
+pub type WornBody = Option<usize>;
+
+/// The name by which a clip gives a creature its own body back. Observed: the client adds a config
+/// of this name with the component's own shape (`FUN_14172ff40`).
+const OWN_BODY_NAME: &str = "Default";
+
+impl From<MobBody> for CreatureBody {
+    fn from(own: MobBody) -> Self {
+        Self {
+            own,
+            named: Vec::new(),
+            passes_players: false,
+        }
+    }
+}
+
+impl CreatureBody {
+    /// The one that counts while it wears `worn`.
+    pub fn worn(&self, worn: WornBody) -> MobBody {
+        worn.and_then(|place| self.named.get(place))
+            .map_or(self.own, |(_, body)| *body)
+    }
+
+    /// What it wears after a clip that names `name`; `None` for a name it has no body of.
+    /// Observed: the client leaves the body as it is then (`FUN_141682930`).
+    pub fn called(&self, name: &str) -> Option<WornBody> {
+        self.named
+            .iter()
+            .position(|(known, _)| known == name)
+            .map(Some)
+            .or_else(|| (name == OWN_BODY_NAME).then_some(None))
+    }
+}
+
+/// The bodies of a creature without one in the creature table.
+static DEFAULT_CREATURE_BODY: CreatureBody = CreatureBody {
+    own: DEFAULT_MOB_BODY,
+    named: Vec::new(),
+    passes_players: false,
 };
 
 /// The vector `local` (right, forward) of a creature facing `yaw`, on the ground plane (east,
@@ -482,38 +593,83 @@ pub fn body_centre(place: Position, yaw: f32, offset_m: [f32; 2]) -> Position {
 /// for the big ones.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MobBodies {
-    by_asset: FxHashMap<[u8; ASSET_ID_LEN], MobBody>,
-    by_vitals: FxHashMap<u32, MobBody>,
-    volumes_by_asset: FxHashMap<[u8; ASSET_ID_LEN], Arc<[HitVolume]>>,
-    volumes_by_vitals: FxHashMap<u32, Arc<[HitVolume]>>,
+    bodies: ByLook<CreatureBody>,
+    volumes: ByLook<Arc<[HitVolume]>>,
+    repulsors: ByLook<Arc<[Repulsor]>>,
+    poses: ByLook<Arc<CreaturePose>>,
 }
 
-impl MobBodies {
-    /// The bodies of the creatures `by_asset` and of the vitals ids `by_vitals`.
+/// What a mob has by the slice asset it shows, else by its vitals id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ByLook<T> {
+    by_asset: FxHashMap<[u8; ASSET_ID_LEN], T>,
+    by_vitals: FxHashMap<u32, T>,
+}
+
+impl<T> Default for ByLook<T> {
+    fn default() -> Self {
+        Self::new([], [])
+    }
+}
+
+impl<T> ByLook<T> {
+    /// Those of the creatures `by_asset` and of the vitals ids `by_vitals`.
     pub fn new(
-        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], MobBody)>,
-        by_vitals: impl IntoIterator<Item = (u32, MobBody)>,
+        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], T)>,
+        by_vitals: impl IntoIterator<Item = (u32, T)>,
     ) -> Self {
         Self {
             by_asset: by_asset.into_iter().collect(),
             by_vitals: by_vitals.into_iter().collect(),
+        }
+    }
+
+    /// That of a mob of vitals id `vitals_id` that shows slice asset `asset`.
+    fn get(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> Option<&T> {
+        asset
+            .and_then(|asset| self.by_asset.get(&asset))
+            .or_else(|| self.by_vitals.get(&vitals_id?))
+    }
+}
+
+impl MobBodies {
+    /// The bodies of the creatures `by_asset` and of the vitals ids `by_vitals`.
+    pub fn new<B: Into<CreatureBody>>(
+        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], B)>,
+        by_vitals: impl IntoIterator<Item = (u32, B)>,
+    ) -> Self {
+        Self {
+            bodies: ByLook::new(
+                by_asset
+                    .into_iter()
+                    .map(|(asset, body)| (asset, body.into())),
+                by_vitals
+                    .into_iter()
+                    .map(|(vitals_id, body)| (vitals_id, body.into())),
+            ),
             ..Self::default()
         }
     }
 
-    /// These bodies with the hit volumes of the creatures `by_asset` and of the vitals ids
-    /// `by_vitals` ([`nw_content::creature_animations::CreatureRow::hit_volumes`]).
+    /// These bodies with the hit volumes `volumes`
+    /// ([`nw_content::creature_animations::CreatureRow::hit_volumes`]).
     #[must_use]
-    pub fn with_hit_volumes(
-        self,
-        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], Arc<[HitVolume]>)>,
-        by_vitals: impl IntoIterator<Item = (u32, Arc<[HitVolume]>)>,
-    ) -> Self {
-        Self {
-            volumes_by_asset: by_asset.into_iter().collect(),
-            volumes_by_vitals: by_vitals.into_iter().collect(),
-            ..self
-        }
+    pub fn with_hit_volumes(self, volumes: ByLook<Arc<[HitVolume]>>) -> Self {
+        Self { volumes, ..self }
+    }
+
+    /// These bodies with the balls `repulsors` that push a player off
+    /// ([`nw_content::creature_animations::CreatureRow::repulsors`]).
+    #[must_use]
+    pub fn with_repulsors(self, repulsors: ByLook<Arc<[Repulsor]>>) -> Self {
+        Self { repulsors, ..self }
+    }
+
+    /// These bodies with the poses `poses` of their hit volumes
+    /// ([`nw_content::creature_poses`]).
+    #[must_use]
+    pub fn with_poses(self, poses: ByLook<Arc<CreaturePose>>) -> Self {
+        Self { poses, ..self }
     }
 
     /// The hit volumes of a mob of vitals id `vitals_id` that shows slice asset `asset`, in the
@@ -523,20 +679,33 @@ impl MobBodies {
         vitals_id: Option<u32>,
         asset: Option<[u8; ASSET_ID_LEN]>,
     ) -> &[HitVolume] {
-        asset
-            .and_then(|asset| self.volumes_by_asset.get(&asset))
-            .or_else(|| self.volumes_by_vitals.get(&vitals_id?))
+        self.volumes
+            .get(vitals_id, asset)
             .map_or(&[], |volumes| volumes)
     }
 
-    /// The body of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
+    /// The bodies of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
     /// creature's, else [`DEFAULT_MOB_CAPSULE`]'s radius at its place.
-    fn body(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> MobBody {
-        asset
-            .and_then(|asset| self.by_asset.get(&asset))
-            .or_else(|| self.by_vitals.get(&vitals_id?))
-            .copied()
-            .unwrap_or(DEFAULT_MOB_BODY)
+    fn of(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> &CreatureBody {
+        self.bodies
+            .get(vitals_id, asset)
+            .unwrap_or(&DEFAULT_CREATURE_BODY)
+    }
+
+    /// The balls that push a player off a mob of vitals id `vitals_id` that shows slice asset
+    /// `asset`, and whether its capsule stops a player too: a creature with balls and no capsule
+    /// in the creature table has the balls only
+    fn repulsors(
+        &self,
+        vitals_id: Option<u32>,
+        asset: Option<[u8; ASSET_ID_LEN]>,
+    ) -> (&[Repulsor], bool) {
+        let balls = self
+            .repulsors
+            .get(vitals_id, asset)
+            .map_or(&[][..], |balls| balls);
+        let with_capsule = balls.is_empty() || self.bodies.get(vitals_id, asset).is_some();
+        (balls, with_capsule)
     }
 }
 
@@ -548,11 +717,23 @@ const SAME_SPAWN_M: f32 = 1.0;
 const MIN_LOOK_WEIGHT: u32 = 1;
 /// Milliseconds per second.
 const MS_PER_S: f32 = 1_000.0;
+/// the time of a body as it is now ([`Mobs::body`])
+const NOW_MS: u64 = u64::MAX;
 /// The radius of the body that stands for a hit box ([`HitBox::stand_in`]): a point, with a
 /// millimetre for the rounding of a point that lies on a shot's line (our engineering limit).
 const STAND_IN_RADIUS_M: f32 = 0.001;
 /// Half of a whole.
 const HALF: f32 = 0.5;
+
+/// `seconds` of the game data in ms
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "ms"
+)]
+pub(crate) fn ms_of_s(seconds: f32) -> u64 {
+    (seconds * MS_PER_S).round() as u64
+}
 
 /// The hit box of a damageable structure spawn ([`nw_world::structure_boxes`]): the box its rigid
 /// body of filter `DamageableStructure` takes hits on. Its spawn point is not inside it (the
@@ -837,96 +1018,13 @@ struct Personal {
     leash_m: f32,
 }
 
-/// The mobs of one sim.
-pub struct Mobs {
-    spawns: Arc<[VitalsSpawn]>,
-    /// Personal mobs by index; their indexes are of this sim's block ([`ExtraIndexes`]).
-    personal: FxHashMap<u32, Personal>,
-    /// GM mobs by index, with their spawns; their indexes are of this sim's block too.
-    gm: BTreeMap<u32, VitalsSpawn>,
-    /// The design overrides of the GM mobs that have any, by spawn index.
-    gm_ai: BTreeMap<u32, SpawnAi>,
-    /// The slice assets of the GM mobs shown with their own slice (an invasion's cow launcher
-    /// grunt), by spawn index; the others show their vitals id's most seen look.
-    gm_assets: BTreeMap<u32, [u8; ASSET_ID_LEN]>,
-    /// The looks of the world spawns of the alias spawners ([`Mobs::set_spawn_looks`]).
-    spawn_looks: Arc<SpawnLooks>,
-    /// The slice asset each world mob of an alias spawner was last made with, by spawn index.
-    rolled_looks: FxHashMap<u32, [u8; ASSET_ID_LEN]>,
-    /// The capital places of the area spawn groups ([`Mobs::set_area_groups`]).
-    area_groups: Vec<Position>,
-    /// The vitals ids of the objects of the area spawn groups ([`Mobs::set_area_groups`]).
-    area_group_vitals: Vec<u32>,
-    /// Mobs a tree spawned (`ExecuteSpawn`) by index; their indexes are of this sim's block
-    /// ([`ExtraIndexes`]).
-    summoned: FxHashMap<u32, Summoned>,
-    /// The nests that keep enemies around them.
-    nests: nests::Nests,
-    /// The design overrides of each spawn of the spawn list (empty: none).
-    overrides: Arc<[Option<SpawnAi>]>,
-    /// The creatures' capsules ([`Mobs::capsule`]).
-    bodies: Arc<MobBodies>,
-    /// The indexes of the personal, GM and summoned mobs.
-    extra: ExtraIndexes,
-    data: Arc<CombatData>,
-    ai: Arc<MobAi>,
-    wake_radius_m: f32,
-    /// The level of each player whose level counts for the mobs' sight, and the changes
-    /// ([`Mobs::set_player_levels`]).
-    player_levels: FxHashMap<u64, u32>,
-    sight_levels: SightLevels,
-    /// The players in Stealth ([`Mobs::set_hidden_players`]).
-    hidden: Vec<u64>,
-    sleep_after_ms: u64,
-    respawn_ms: u64,
-    /// Whether a dead world mob comes back ([`CombatSettings::world_mobs_respawn`]).
-    world_mobs_respawn: bool,
-    /// Looked up many times per awake mob on every tick, so with a fast hash.
-    live: LiveMobs,
-    owned: FxHashSet<u32>,
-    /// The owned spawns that got no mob, each logged once with why ([`Mobs::set_cells`]).
-    rejected: FxHashSet<u32>,
-    awake: BTreeSet<u32>,
-    spawn_grid: Option<SpatialGrid<u32>>,
-    /// The awake mobs by place for the group aggro, and when it was made.
-    aggro_grid: Option<(u64, SpatialGrid<u32>)>,
-    dice: Dice,
-    brain_runs: u64,
-    /// Where each player last scanned for mobs to wake.
-    scanned: HashMap<u64, Position>,
-    wake_scans: u64,
-    /// Mobs that left since the last [`Mobs::take_left`]: removed, or gone with their cell.
-    left: Vec<u64>,
-    /// Mobs that respawned since the last [`Mobs::take_respawned`].
-    respawned: Vec<u64>,
-    /// Mobs that fell asleep since the last [`Mobs::take_slept`].
-    slept: Vec<u64>,
-    /// The encounter events the mobs' trees sent since the last
-    /// [`Mobs::take_encounter_events`]: (mob, event id).
-    encounter_events: Vec<(u64, String)>,
-    /// The slice triggers the mobs ran since the last [`Mobs::take_triggers`]: (mob, trigger).
-    triggers: Vec<(u64, SliceTriggerRef)>,
-    /// The mobs whose trees took them out of the world since the last [`Mobs::take_leaving`].
-    leaving: Vec<u64>,
-    /// The status effects the sim holds on each mob ([`Mobs::set_held_effects`]).
-    held: FxHashMap<u64, HeldEffects>,
-    /// The status effects the mobs' trees put on them (`true`) or took off since the last
-    /// [`Mobs::take_status_changes`]: (mob, effect id, put on).
-    status_changes: Vec<(u64, String, bool)>,
-    /// The spells the mobs' clips cast since the last [`Mobs::take_casts`]: (mob, cast).
-    casts: Vec<(u64, SpellCast)>,
-    /// The way searches off the tick ([`Mobs::search_paths_off_tick`]); `None`: in the tick.
-    paths: Option<PathPool>,
-    /// The mobs that take no hits now, by spawn index ([`Mobs::set_invulnerable`]).
-    invulnerable: FxHashMap<u32, Invulnerable>,
-    /// The leash resets that run, by spawn index ([`Mobs::end_stuck_resets`]).
-    resets: FxHashMap<u32, ResetWalk>,
-    /// The tagged points of the level that trees look for ([`Mobs::set_marks`]).
-    marks: Vec<TaggedMob>,
-    /// The mobs whose mind waits now ([`Mobs::set_standing_by`]).
-    standing_by: BTreeSet<u64>,
-    /// The damageable structure spawns, by spawn index ([`Mobs::set_structure_boxes`]).
-    structures: FxHashMap<u32, StructureSpawn>,
+/// what the death of a mob does later
+#[derive(Debug, Clone, Copy)]
+struct DeathRun {
+    mob: u64,
+    died_ms: u64,
+    at_ms: u64,
+    deed: DeathDeed,
 }
 
 /// The walk home of a mob in its leash reset.
@@ -942,6 +1040,152 @@ struct ResetWalk {
     place: Position,
 }
 
+/// The mobs of one sim.
+pub struct Mobs {
+    spawns: Arc<[VitalsSpawn]>,
+    /// Personal mobs by index; their indexes are of this sim's block ([`ExtraIndexes`]).
+    personal: FxHashMap<u32, Personal>,
+    /// GM mobs by index, with their spawns; their indexes are of this sim's block too.
+    gm: BTreeMap<u32, VitalsSpawn>,
+    /// The design overrides of the GM mobs that have any, by spawn index.
+    gm_ai: BTreeMap<u32, SpawnAi>,
+    /// The slice assets of the GM mobs shown with their own slice (an invasion's cow launcher
+    /// grunt), by spawn index; the others show their vitals id's default look.
+    gm_assets: BTreeMap<u32, [u8; ASSET_ID_LEN]>,
+    /// The buff buckets the spawners of the GM mobs give them, by spawn index
+    /// ([`Mobs::set_gm_buckets`]).
+    gm_buckets: BTreeMap<u32, SpawnerBuckets>,
+    /// The GM mobs that stay dead, by spawn index ([`Mobs::hold_gm`]).
+    gm_held: BTreeSet<u32>,
+    /// The buff buckets the spawners of the world spawns give their mobs.
+    spawn_buckets: Arc<SpawnBuckets>,
+    /// Mobs made since the last [`Mobs::take_made`].
+    made: Vec<u64>,
+    /// picks the entry of each new mob's spawn move ([`TreeMind::spawn`])
+    spawn_draws: Rng48,
+    /// The looks of the world spawns of the alias spawners ([`Mobs::set_spawn_looks`]).
+    spawn_looks: Arc<SpawnLooks>,
+    /// The slice asset each world mob of an alias spawner was last made with, by spawn index.
+    rolled_looks: FxHashMap<u32, [u8; ASSET_ID_LEN]>,
+    /// The capital places of the area spawn groups ([`Mobs::set_area_groups`]).
+    area_groups: Vec<Position>,
+    /// The vitals ids of the objects of the area spawn groups ([`Mobs::set_area_groups`]).
+    area_group_vitals: Vec<u32>,
+    /// Mobs a tree spawned (`ExecuteSpawn`) by index; their indexes are of this sim's block
+    /// ([`ExtraIndexes`]).
+    summoned: FxHashMap<u32, Summoned>,
+    /// The levels of the personal, GM and summoned mobs that left, by spawn index: their poison,
+    /// shots and ground go on ([`Mobs::level`])
+    left_levels: FxHashMap<u32, u32>,
+    /// The design overrides of each spawn of the spawn list (empty: none).
+    overrides: Arc<[Option<SpawnAi>]>,
+    /// The creatures' capsules ([`Mobs::capsule`]).
+    bodies: Arc<MobBodies>,
+    /// The indexes of the personal, GM and summoned mobs.
+    extra: ExtraIndexes,
+    data: Arc<CombatData>,
+    ai: Arc<MobAi>,
+    wake_radius_m: f32,
+    sleep_after_ms: u64,
+    respawn_ms: u64,
+    /// the last [`RESPAWN_LOOK_MS`] in which the dead mobs were looked at
+    respawn_look: Option<u64>,
+    /// the refresh zones of the level ([`Mobs::set_refresh_zones`])
+    refresh_zones: Arc<[RefreshZone]>,
+    zone_visits: ZoneVisits,
+    /// Whether a dead world mob comes back ([`CombatSettings::world_mobs_respawn`]).
+    world_mobs_respawn: bool,
+    /// Looked up many times per awake mob on every tick, so with a fast hash.
+    live: LiveMobs,
+    owned: FxHashSet<u32>,
+    /// The owned spawns that got no mob, each logged once with why ([`Mobs::set_cells`]).
+    rejected: FxHashSet<u32>,
+    awake: BTreeSet<u32>,
+    /// The leash resets that run, by spawn index ([`Mobs::end_stuck_resets`]).
+    resets: FxHashMap<u32, ResetWalk>,
+    spawn_grid: Option<SpatialGrid<u32>>,
+    /// The awake mobs by place for the group aggro, and when it was made.
+    aggro_grid: Option<(u64, SpatialGrid<u32>)>,
+    dice: Dice,
+    brain_runs: u64,
+    /// Where each player last scanned for mobs to wake.
+    scanned: HashMap<u64, Position>,
+    wake_scans: u64,
+    /// Mobs that left since the last [`Mobs::take_left`]: removed, or gone with their cell.
+    left: Vec<u64>,
+    /// Mobs that died or left since the last [`Mobs::take_ended`].
+    ended: Vec<u64>,
+    /// the mobs that died since the last [`Mobs::take_deaths`], with the server ms
+    deaths: Vec<(u64, u64)>,
+    /// Mobs that respawned since the last [`Mobs::take_respawned`].
+    respawned: Vec<u64>,
+    /// Mobs that fell asleep since the last [`Mobs::take_slept`].
+    slept: Vec<u64>,
+    /// The encounter events the mobs' trees sent since the last
+    /// [`Mobs::take_encounter_events`]: (mob, event id).
+    encounter_events: Vec<(u64, String)>,
+    /// The slice triggers the mobs ran since the last [`Mobs::take_triggers`]: (mob, trigger).
+    triggers: Vec<(u64, SliceTriggerRef)>,
+    /// the signals that trees sent since the last [`Mobs::take_signals`]
+    signals: Vec<RemoteSignal>,
+    /// what the deaths still run in the slices of the dead
+    death_runs: Vec<DeathRun>,
+    /// The status effects the sim holds on each mob ([`Mobs::set_held_effects`]).
+    held: FxHashMap<u64, HeldEffects>,
+    /// The enemies of the nests ([`nests`]).
+    nests: nests::Nests,
+    /// The level of each player, for how far a mob sees it ([`Self::set_player_levels`]).
+    player_levels: FxHashMap<u64, u32>,
+    sight_levels: SightLevels,
+    /// The mobs whose tree ended their part ([`Self::take_leaving`]).
+    leaving: Vec<u64>,
+    /// The players that are stealthed now ([`Mobs::set_stealthed`]).
+    stealthed: Vec<u64>,
+    /// the players at death's door now ([`Mobs::set_fallen`])
+    downed: Vec<u64>,
+    /// the dead players ([`Mobs::set_fallen`])
+    dead: Vec<Seen>,
+    /// The status effects the mobs' trees put on them (`true`) or took off since the last
+    /// [`Mobs::take_status_changes`]: (mob, effect id, its change).
+    status_changes: Vec<(u64, String, EffectChange)>,
+    /// The spells the mobs' clips cast since the last [`Mobs::take_casts`]: (mob, cast).
+    casts: Vec<(u64, SpellCast)>,
+    /// The mobs that a move of theirs killed since the last [`Mobs::take_own_deaths`].
+    own_deaths: Vec<(u64, DeathActivity)>,
+    /// The dead mobs whose fall waits for the move that plays ([`TreeMind::plays_last_move`]).
+    dying: Vec<u32>,
+    /// the hits of mobs on themselves since the last [`Mobs::take_self_hits`]: (mob, (damage
+    /// table, row))
+    self_hits: Vec<(u64, (String, String))>,
+    /// The beams the trees of the mobs and the objects switched since the last
+    /// [`Mobs::take_beam_orders`].
+    beam_orders: Vec<(u64, BeamOrder)>,
+    /// The places the mobs' trees shot at since the last [`Mobs::take_launch_orders`].
+    launch_orders: Vec<(u64, Position)>,
+    /// the things that the trees made since the last [`Mobs::take_thing_orders`]
+    thing_orders: Vec<ThingOrder>,
+    /// each thing that goes with a clip that ended since the last [`Mobs::take_let_go`]
+    let_go: Vec<LetGo>,
+    /// the mobs whose reset ended since the last [`Mobs::take_reset`]
+    reset: Vec<u64>,
+    /// The way searches off the tick ([`Mobs::search_paths_off_tick`]); `None`: in the tick.
+    paths: Option<PathPool>,
+    /// The mobs that take no hits now, by spawn index ([`Mobs::set_invulnerable`]).
+    invulnerable: FxHashMap<u32, Invulnerable>,
+    /// The mobs at death's door, by spawn index, with when the door's time is over.
+    doors: FxHashMap<u32, u64>,
+    /// the mobs that stood up from the door since the last [`Mobs::take_risen`]
+    risen: Vec<u64>,
+    /// The mobs whose mind waits now ([`Mobs::set_standing_by`]).
+    standing_by: BTreeSet<u64>,
+    /// The damageable structure spawns, by spawn index ([`Mobs::set_structure_boxes`]).
+    structures: FxHashMap<u32, StructureSpawn>,
+    /// The groups that go and come back with a creature ([`Mobs::set_creature_groups`]).
+    creature_groups: companions::CreatureGroups,
+    /// The objects that take part in the trees ([`Mobs::add_object`]), by entity number.
+    objects: BTreeMap<u64, ObjectMind>,
+}
+
 /// How a mob that takes no hits shows it: its vitals send `invulnerability` 1, and
 /// `displayImmuneWhenInvulnerable` 1 when `display_immune` (Observed: Isabella's intro sent
 /// both, `99g_msq_sm_destroyenemy` 119.447 s; her floors sent `invulnerability` alone, 155.045 s).
@@ -949,6 +1193,27 @@ struct ResetWalk {
 pub struct Invulnerable {
     /// The client shows "Immune" on its hits.
     pub display_immune: bool,
+}
+
+/// How a mob that stands up shows it: its `Invulnerability` clip has `ShowImmuneOnHit` false, and
+/// the retail beetles sent `invulnerability` alone.
+const STANDS_UP: Invulnerable = Invulnerable {
+    display_immune: false,
+};
+
+/// `slices/characters/swamp_dryad_archer_upyr_minion.dynamicslice`
+const MEMORY_ARCHER: [u8; ASSET_ID_LEN] = [
+    0x53, 0x6c, 0x81, 0x1d, 0x58, 0x58, 0x54, 0x23, 0xab, 0xd5, 0x61, 0x60, 0x2d, 0x5f, 0x0f, 0xaf,
+];
+/// how long the archer of the baroness's memory stands. Observed (recordings 818 and 938, all five):
+/// it shoots once and goes with full health and no `Death` 3.12, 3.15, 3.35, 3.40 and 3.45 s after
+/// its card; the clip that brings it ends without it (`DespawnOnExit` false). its tree is not in
+/// `Server.pak`
+const MEMORY_ARCHER_LIFE_MS: u64 = 3_290;
+
+/// how long a called mob of slice asset `asset` stands before it goes by itself
+fn called_life_ms(asset: &[u8; ASSET_ID_LEN]) -> Option<u64> {
+    (*asset == MEMORY_ARCHER).then_some(MEMORY_ARCHER_LIFE_MS)
 }
 
 /// Metres between mobs spawned together (a GM command, a tree's summon), on a ring around the
@@ -1000,8 +1265,15 @@ pub struct SpawnFilter<'a> {
 
 /// How far from its group's place the level file puts an encounter spawn of a spawn group
 /// (Observed: 0 to 0.62 m at the storm priest's group, his minion spawn points; the script
-/// spawns the priest 5 m from there).
-const SPAWN_GROUP_M: f32 = 2.0;
+/// spawns the priest 5 m from there; 3.0 m for `Naga_Fire` at the five world boss groups. Live
+/// 2026-12-26 06:26 UTC two of them stood there with no world boss, could not walk to the player
+/// and wiped the place with their `Victory` as their tree says).
+const SPAWN_GROUP_M: f32 = 3.5;
+
+/// How far from its capital a level spawn of an area spawn group stands. Observed (level file):
+/// all ten stand on the five capitals; a corpse of the place itself lies 3.13 m from one of them
+/// (`CK_Undead_Bloated_Corpse_10WS03d`, 7647.1 1547.1) and stays.
+const AREA_GROUP_M: f32 = 2.0;
 
 /// Whether the encounter spawn `spawn` belongs to a spawn group at one of `places`.
 pub(crate) fn in_scripted_group(spawn: &VitalsSpawn, places: &[[f32; 3]]) -> bool {
@@ -1037,6 +1309,46 @@ pub fn sim_spawns(
         .map(|(index, spawn)| (spawn.clone(), ai.get(index).cloned().flatten()))
         .unzip();
     (kept.into(), overrides.into())
+}
+
+/// Whether `spawn` is an encounter spawn of an encounter that the open map does not run (a
+/// vitals row in an `UNRUN_ENCOUNTER_CATEGORIES` category). Observed (data, build 25810808),
+/// each an encounter spawn and named by no task:
+/// - the invasion's 29,235: the forts' siege encounters (`Siege_Fort_BrimstoneSands`, ...), up
+///   to 2,226 at one point; the open map runs no invasion (Inferred: a war game mode of its own).
+/// - the breaches' 29,664: the export lists, at each breach spawn group's place, the mob of every
+///   difficulty of every breach kind the group may spawn (`corruption_swarmer_dt1` to `_dt6`,
+///   `_dt1` twice in the aliases); the encounter runner spawns a breach's mobs of its own
+///   difficulty itself (`world::dungeon_script`, breaches note 2026-11-11), so none of these
+///   stands as a spawn.
+/// - the season 1 and 2 events' (`Season_01_Event`, `Season_02_Event_Sulfur_Elemental_*`), up to
+///   83 at one point. Retail players passed within 40 m of these spawns and of the world bosses'
+///   357 times and no recording has one of the mobs. Live 2026-12-26 06:22 UTC: all the waves of
+///   one event stood at (12940, 6766).
+///
+/// With the categories that start so, 59,214 of the open map's 115,965 spawns are left out (sim
+/// log 2026-10-31). Awake, one fort's 2,226 ran the sim's mob tick to 175 ms (live hunt). Retail
+/// showed no mob of an encounter spawn either: general-other-01, 711 to 732 s, the player within
+/// 25 m of the `loot_goblin` of `Enc_WorldEvent_LootGoblin_00` and no goblin in the capture.
+fn is_unrun(spawn: &VitalsSpawn, kill_types: &KillTypes) -> bool {
+    spawn.is_encounter
+        && kill_types
+            .of(spawn.vitals_id)
+            .is_some_and(|(_, categories)| {
+                categories
+                    .iter()
+                    .any(|category| is_unrun_encounter(category))
+            })
+}
+
+/// Whether vitals category `category` starts with one of `UNRUN_ENCOUNTER_CATEGORIES` (case
+/// aside).
+fn is_unrun_encounter(category: &str) -> bool {
+    UNRUN_ENCOUNTER_CATEGORIES.iter().any(|start| {
+        category
+            .get(..start.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(start))
+    })
 }
 
 /// The indexes of the encounter spawns of `spawns` that share their exact place with an encounter
@@ -1080,38 +1392,10 @@ fn replaced_by_own_kind(
     replaced
 }
 
-/// Whether `spawn` is an encounter spawn of an encounter that the open map does not run (a
-/// vitals row in an `UNRUN_ENCOUNTER_CATEGORIES` category). Observed (data, build 25810808),
-/// each an encounter spawn and named by no task:
-/// - the invasion's 29,235: the forts' siege encounters (`Siege_Fort_BrimstoneSands`, ...), up
-///   to 2,226 at one point; the open map runs no invasion (Inferred: a war game mode of its own).
-/// - the breaches' 29,664: the export lists, at each breach spawn group's place, the mob of every
-///   difficulty of every breach kind the group may spawn (`corruption_swarmer_dt1` to `_dt6`,
-///   `_dt1` twice in the aliases); the encounter runner spawns a breach's mobs of its own
-///   difficulty itself (`world::dungeon_script`, breaches note 2026-11-11), so none of these
-///   stands as a spawn.
-///
-/// With the categories that start so, 59,214 of the open map's 115,965 spawns are left out (sim
-/// log 2026-10-31). Awake, one fort's 2,226 ran the sim's mob tick to 175 ms (live hunt). Retail
-/// showed no mob of an encounter spawn either: general-other-01, 711 to 732 s, the player within
-/// 25 m of the `loot_goblin` of `Enc_WorldEvent_LootGoblin_00` and no goblin in the capture.
-fn is_unrun(spawn: &VitalsSpawn, kill_types: &KillTypes) -> bool {
-    spawn.is_encounter
-        && kill_types
-            .of(spawn.vitals_id)
-            .is_some_and(|(_, categories)| {
-                categories
-                    .iter()
-                    .any(|category| is_unrun_encounter(category))
-            })
-}
-
 /// Whether `spawn` is a mob of a season event ([`SEASON_EVENT_MOBS`]), its eggs that the level
-/// lists as plain spawns too. Observed (data, build 25810808): each of the four sites of the
-/// event, which are world boss sites as well, lists the mobs of all its waves (levels 63 to 66)
-/// within 60 m. Live 2026-12-27 21:39 UTC they stood all at once 25 m from the Lakeshore Shrine
-/// of Brightwood, crowded on a few points, and killed two players nine times as they came back
-/// there.
+/// lists as plain spawns too ([`is_unrun`] takes the encounter spawns only). Live 2026-12-27
+/// 21:39 UTC they stood all at once 25 m from the Lakeshore Shrine of Brightwood and killed two
+/// players nine times as they came back there.
 fn is_season_event(spawn: &VitalsSpawn, kill_types: &KillTypes) -> bool {
     kill_types.of(spawn.vitals_id).is_some_and(|(id, _)| {
         SEASON_EVENT_MOBS.iter().any(|start| {
@@ -1135,16 +1419,6 @@ fn is_pool_siege(spawn: &VitalsSpawn, kill_types: &KillTypes) -> bool {
         })
 }
 
-/// Whether vitals category `category` starts with one of `UNRUN_ENCOUNTER_CATEGORIES` (case
-/// aside).
-fn is_unrun_encounter(category: &str) -> bool {
-    UNRUN_ENCOUNTER_CATEGORIES.iter().any(|start| {
-        category
-            .get(..start.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(start))
-    })
-}
-
 fn position_of(spawn: &VitalsSpawn) -> Position {
     let [x, y, z] = spawn.position;
     Position { x, y, z }
@@ -1163,59 +1437,107 @@ impl MobChanges {
 struct Step {
     index: u32,
     hits: Vec<MobAttackIntent>,
+    /// its hits on itself: (damage table, row)
+    self_hits: Vec<(String, String)>,
+    /// The death that its move gave it.
+    death: Option<DeathActivity>,
+    /// It stood up from death's door: by a revive or a reset.
+    stood_up: bool,
     acquired: Option<u64>,
     sleeps: bool,
+    /// Its tree ended its part: it goes.
+    leaves: bool,
     /// Its tree ran.
     ticked: bool,
     /// The encounter events its tree sent.
     encounter_events: Vec<NameId>,
-    /// The mobs its tree spawned.
-    summons: Vec<Summon>,
-    /// The slice triggers it ran.
-    triggers: Vec<SliceTriggerRef>,
-    /// Its tree took it out of the world.
-    leaves: bool,
-    /// The triggers it ran on other mobs: (mob, trigger name).
-    remote_triggers: Vec<(u64, NameId)>,
-    /// The facts it set on other mobs.
-    remote_facts: Vec<RemoteFact>,
-    /// The orders it gave other mobs: (mob, order).
-    orders: Vec<(u64, u32)>,
+    /// What it did to others and to its own slice.
+    sent: Sent,
     /// The status effects its tree put on it or took off.
-    status_changes: Vec<(NameId, bool)>,
+    status_changes: Vec<(NameId, EffectChange)>,
     /// The spells its clips cast.
     casts: Vec<SpellCast>,
+    /// its reset ended
+    reset: bool,
 }
 
 /// A mob that a tree spawned.
 #[derive(Debug, Clone, PartialEq)]
 struct Summoned {
+    /// The mob whose tree spawned it.
+    owner: u64,
     spawn: VitalsSpawn,
     /// The creature slice it shows (its tree's `ExecuteSpawn` slice).
     asset: [u8; ASSET_ID_LEN],
-    /// The index of the mob whose tree or action spawned it; `None`: a nest's enemy.
-    owner: Option<u32>,
+    /// Until when it stands up; `None` once it stands.
+    stands_up_until_ms: Option<u64>,
+    /// when it goes by itself ([`called_life_ms`])
+    goes_ms: Option<u64>,
+    /// It stood up after it was summoned.
+    stood_up: bool,
+    /// It is a player's kill ([`Mobs::note_killed`]).
+    killed: bool,
+    /// how it hangs on its owner, for one that does ([`hung`])
+    hang: Option<Hang>,
+}
+
+/// A living creature that the tree of a mob brought out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BroughtCreature {
+    /// The mob that brought it.
+    pub(super) owner: u64,
+    pub(super) entity: u64,
+    /// The creature slice it shows.
+    pub(super) asset: [u8; ASSET_ID_LEN],
+    pub(super) vitals_id: u32,
 }
 
 /// What every mind reads in a tick.
 struct TickView<'a> {
     ai: &'a MobAi,
-    players: &'a SpatialGrid<u64>,
+    players: &'a PlayerGrid,
     personal: &'a FxHashMap<u32, Personal>,
     ground: &'a (dyn Ground + Sync),
     wake_m: f32,
     now_ms: u64,
-    /// The mobs with networked tags.
-    tagged: &'a [TaggedMob],
+    /// The living mobs that are awake.
+    near: &'a [NearMob],
+    /// How many of the mobs it called still live, by mob.
+    minions: &'a FxHashMap<u64, u32>,
     /// The status effects on the mobs.
     held: &'a FxHashMap<u64, HeldEffects>,
-    /// The way searches off the tick.
-    paths: Option<&'a PathPool>,
-    /// The levels of the players and what a level gap does to a mob's sight.
     player_levels: &'a FxHashMap<u64, u32>,
     sight_levels: &'a SightLevels,
-    /// The players in Stealth.
-    hidden: &'a [u64],
+    /// The stealthed players.
+    stealthed: &'a [u64],
+    /// the players at death's door
+    downed: &'a [u64],
+    /// the dead players
+    dead: &'a [Seen],
+    /// The way searches off the tick.
+    paths: Option<&'a PathPool>,
+    /// where the hanging creatures are
+    perches: &'a FxHashMap<u32, Perch>,
+}
+
+/// The share of its health bar that `mob` has, 0 to 1.
+fn health_share(mob: &Mob) -> f32 {
+    // A share of a health bar.
+    #[allow(clippy::cast_precision_loss, reason = "a share of a health bar")]
+    let share = mob.health.current() as f32 / mob.health.max().max(1) as f32;
+    share
+}
+
+/// The players of a tick by place: entity number and facing.
+type PlayerGrid = SpatialGrid<(u64, Option<f32>)>;
+
+/// The player of an entry of a [`PlayerGrid`].
+fn seen_of(((entity, facing), position): ((u64, Option<f32>), Position)) -> Seen {
+    Seen {
+        entity,
+        position,
+        facing,
+    }
 }
 
 impl TickView<'_> {
@@ -1226,8 +1548,8 @@ impl TickView<'_> {
         self.players
             .near(at)
             .filter(|(_, position)| position.horizontal_distance(at) <= self.wake_m)
-            .filter(|(entity, _)| personal.is_none_or(|mob| !mob.held && mob.owner == *entity))
-            .map(|(entity, position)| Seen { entity, position })
+            .map(seen_of)
+            .filter(|seen| personal.is_none_or(|mob| !mob.held && mob.owner == seen.entity))
             .collect()
     }
 
@@ -1238,62 +1560,81 @@ impl TickView<'_> {
             hits: Vec::new(),
             acquired: None,
             sleeps: false,
+            leaves: false,
             ticked: false,
             encounter_events: Vec::new(),
-            summons: Vec::new(),
-            triggers: Vec::new(),
-            leaves: false,
-            remote_triggers: Vec::new(),
-            remote_facts: Vec::new(),
-            orders: Vec::new(),
+            sent: Sent::default(),
             status_changes: Vec::new(),
             casts: Vec::new(),
+            self_hits: Vec::new(),
+            death: None,
+            stood_up: false,
+            reset: false,
         };
         if let Mind::Tree(mind) = &mob.mind
             && !mind.due(self.now_ms)
         {
             return step;
         }
-        let seen = self.seen(index, mob.position);
+        let mut seen = self.seen(index, mob.position);
         step.sleeps = seen.is_empty();
         if !step.sleeps {
             mob.near_ms = self.now_ms;
         }
+        let perch = self.perches.get(&index);
+        // our choice: a hanging creature starts no fight by itself, its owner does
+        if perch.is_some_and(|perch| !perch.owner_fights) {
+            seen.clear();
+        }
         if matches!(mob.mind, Mind::Tree(_)) {
             mob.land(self.ground);
         }
+        let health_share = health_share(mob);
         let Mind::Tree(mind) = &mut mob.mind else {
             return step;
         };
         if mind.target().is_some() {
             mob.near_ms = self.now_ms;
         }
-        let level = mob.level;
-        let sight_shift: Vec<(u64, f32)> = seen
-            .iter()
-            .filter_map(|player| {
-                if self.hidden.contains(&player.entity) {
-                    return Some((player.entity, HIDDEN_SHIFT_M));
-                }
-                let of_player = *self.player_levels.get(&player.entity)?;
-                let shift = self.sight_levels.shift_m(level, of_player);
-                (shift != 0.0).then_some((player.entity, shift))
-            })
-            .collect();
+        let dead = mind.target().and_then(|target| {
+            let mut dead = self.dead.iter();
+            let player = dead.find(|player| player.entity == target)?;
+            (player.position.horizontal_distance(mob.position) <= self.wake_m).then_some(*player)
+        });
+        seen.extend(dead);
+        mind.set_dead_target(dead.map(|player| player.entity));
         let around = Surroundings {
             now_ms: self.now_ms,
             seen: &seen,
-            sight_shift: &sight_shift,
             ground: self.ground,
-            // A share of a health bar.
-            #[allow(clippy::cast_precision_loss, reason = "a share of a health bar")]
-            health_share: mob.health.current() as f32 / mob.health.max().max(1) as f32,
+            health_share,
             entity: mob_entity(index),
-            tagged: self.tagged,
+            mobs: self.near,
             held: self.held.get(&mob_entity(index)),
             paths: self.paths,
         };
-        let thought = mind.step(self.ai, &mut mob.position, &around);
+        let near_of = |players: &[u64]| {
+            seen.iter()
+                .map(|player| player.entity)
+                .filter(|player| players.contains(player))
+                .collect()
+        };
+        let level = mob.level;
+        let shifts = seen.iter().filter_map(|player| {
+            let of_player = *self.player_levels.get(&player.entity)?;
+            let shift = self.sight_levels.shift_m(level, of_player);
+            (shift != 0.0).then_some((player.entity, shift))
+        });
+        mind.set_sight_shifts(shifts.collect());
+        mind.set_stealthed(near_of(self.stealthed));
+        mind.set_downed(near_of(self.downed));
+        mind.count_minions(self.minions.get(&mob_entity(index)).copied().unwrap_or(0));
+        let mut at = perch.map_or(mob.position, |perch| perch.foot);
+        let mut thought = mind.step(self.ai, &mut at, &around);
+        thought.calls.extend(mind.take_orders());
+        if perch.is_none() {
+            mob.position = at;
+        }
         step.sleeps &= mind.target().is_none();
         if thought.healed {
             mob.health.refill();
@@ -1302,17 +1643,31 @@ impl TickView<'_> {
                 "mob healed at the end of its reset"
             );
         }
+        step.reset = thought.healed;
+        let revive = mind.take_revive().filter(|_| mob.health.is_dead());
+        if let Some(share) = revive {
+            // A share of a health of millions at most.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a share of the max health"
+            )]
+            let health = (f64::from(mob.health.max()) * f64::from(share)).round() as u32;
+            mob.health.heal(health);
+        }
+        step.stood_up = thought.healed || revive.is_some();
+        if step.stood_up {
+            mind.leave_door(self.ai);
+        }
+        step.sent = Sent::of(&mut thought);
         step.acquired = thought.acquired;
+        step.leaves = thought.leaves;
         step.ticked = thought.ticked;
         step.encounter_events = thought.encounter_events;
-        step.summons = thought.summons;
-        step.triggers = thought.triggers;
-        step.leaves = thought.leaves;
-        step.remote_triggers = thought.remote_triggers;
-        step.remote_facts = thought.remote_facts;
-        step.orders = thought.orders;
         step.status_changes = mind.take_status_changes();
         step.casts = thought.casts;
+        step.self_hits = thought.self_hits;
+        step.death = mind.take_death();
         step.hits = thought
             .hits
             .into_iter()
@@ -1337,28 +1692,34 @@ impl Mobs {
             gm: BTreeMap::new(),
             gm_ai: BTreeMap::new(),
             gm_assets: BTreeMap::new(),
+            gm_buckets: BTreeMap::new(),
+            gm_held: BTreeSet::new(),
+            spawn_buckets: Arc::default(),
+            made: Vec::new(),
+            spawn_draws: Rng48::new(u64::from(combat.mob_id_block)),
             spawn_looks: Arc::default(),
             rolled_looks: FxHashMap::default(),
             area_groups: Vec::new(),
             area_group_vitals: Vec::new(),
             summoned: FxHashMap::default(),
-            nests: nests::Nests::default(),
+            left_levels: FxHashMap::default(),
             overrides: Arc::from([]),
             bodies: Arc::default(),
             extra: ExtraIndexes::of_block(combat.mob_id_block),
             data: Arc::clone(&combat.data),
             ai: Arc::clone(&combat.ai),
             wake_radius_m: combat.wake_radius_m,
-            player_levels: FxHashMap::default(),
-            sight_levels: SightLevels::default(),
-            hidden: Vec::new(),
             sleep_after_ms: combat.sleep_after_ms,
             respawn_ms: combat.mob_respawn_ms,
+            respawn_look: None,
+            refresh_zones: Arc::from([]),
+            zone_visits: ZoneVisits::default(),
             world_mobs_respawn: combat.world_mobs_respawn,
             live: LiveMobs::new(),
             owned: FxHashSet::default(),
             rejected: FxHashSet::default(),
             awake: BTreeSet::new(),
+            resets: FxHashMap::default(),
             spawn_grid: None,
             aggro_grid: None,
             dice: Dice::new(combat.seed),
@@ -1366,21 +1727,48 @@ impl Mobs {
             scanned: HashMap::new(),
             wake_scans: 0,
             left: Vec::new(),
+            ended: Vec::new(),
+            deaths: Vec::new(),
             respawned: Vec::new(),
             slept: Vec::new(),
             encounter_events: Vec::new(),
-            leaving: Vec::new(),
             triggers: Vec::new(),
+            signals: Vec::new(),
+            death_runs: Vec::new(),
             held: FxHashMap::default(),
+            nests: nests::Nests::default(),
+            player_levels: FxHashMap::default(),
+            sight_levels: SightLevels::default(),
+            leaving: Vec::new(),
+            stealthed: Vec::new(),
+            downed: Vec::new(),
+            dead: Vec::new(),
             status_changes: Vec::new(),
             casts: Vec::new(),
+            self_hits: Vec::new(),
+            own_deaths: Vec::new(),
+            dying: Vec::new(),
+            doors: FxHashMap::default(),
+            risen: Vec::new(),
+            beam_orders: Vec::new(),
+            launch_orders: Vec::new(),
+            thing_orders: Vec::new(),
+            let_go: Vec::new(),
+            reset: Vec::new(),
             paths: None,
             invulnerable: FxHashMap::default(),
-            resets: FxHashMap::default(),
-            marks: Vec::new(),
             standing_by: BTreeSet::new(),
             structures: FxHashMap::default(),
+            creature_groups: companions::CreatureGroups::default(),
+            objects: BTreeMap::new(),
         }
+    }
+
+    /// takes the refresh zones of the level, that the spawns name by index
+    /// ([`nw_world::records::SpawnerRespawn::zones`])
+    pub fn set_refresh_zones(&mut self, zones: Arc<[RefreshZone]>) {
+        self.zone_visits = ZoneVisits::of(&zones);
+        self.refresh_zones = zones;
     }
 
     /// Gives each spawn of `boxes` its hit box and its spawner's respawn time: the spawn of the
@@ -1402,15 +1790,10 @@ impl Mobs {
             let Some(index) = index.and_then(|index| u32::try_from(index).ok()) else {
                 continue;
             };
-            // The middle of the spawner's respawn range, seconds.
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "ms"
-            )]
+            // The middle of the spawner's respawn range.
             let respawn_ms = structure
                 .respawn_s
-                .map(|[min, max]| ((min + max) * HALF * MS_PER_S).round() as u64);
+                .map(|[min, max]| ms_of_s(f32::midpoint(min, max)));
             found.insert(
                 index,
                 StructureSpawn {
@@ -1452,14 +1835,21 @@ impl Mobs {
         }
     }
 
+    /// Whether mob `entity` was summoned and its stand-up is over.
+    pub fn stood_up(&self, entity: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.summoned.get(&index))
+            .is_some_and(|summoned| summoned.stood_up)
+    }
+
     /// How mob `entity` shows that it takes no hits; `None` while it takes them.
     pub fn invulnerable(&self, entity: u64) -> Option<Invulnerable> {
         self.invulnerable.get(&spawn_index(entity)?).copied()
     }
 
-    /// The mobs' way searches run off the tick, on threads of their own over `ground` (the ground
-    /// of [`Mobs::tick`]; [`nw_sim_core::way_search::pool_threads`] of the tick's `threads`): a
-    /// mob asks, and walks the way from the tick its answer comes in.
+    /// The mobs' way searches run off the tick, on `threads` threads of their own over `ground`
+    /// (the ground of [`Mobs::tick`]): a mob asks, and walks the way from the tick its answer
+    /// comes in.
     ///
     /// # Errors
     ///
@@ -1469,13 +1859,12 @@ impl Mobs {
         ground: Arc<dyn Ground + Send + Sync>,
         threads: usize,
     ) -> std::io::Result<()> {
-        let threads = nw_sim_core::way_search::pool_threads(threads);
         self.paths = Some(PathPool::new(ground, threads, PATH_ASK_LIFE)?);
         Ok(())
     }
 
     /// Gives each tree mob the answers of its way searches off the tick.
-    fn take_path_answers(&mut self) {
+    fn take_path_answers(&mut self, ground: &dyn Ground) {
         let Some(paths) = &self.paths else {
             return;
         };
@@ -1486,7 +1875,7 @@ impl Mobs {
                 continue;
             };
             if let Mind::Tree(mind) = &mut mob.mind {
-                mind.path_answered(&self.ai, answer);
+                mind.path_answered(&self.ai, ground, answer);
                 given += 1;
             }
         }
@@ -1502,6 +1891,61 @@ impl Mobs {
     /// number; their ids end with them.
     pub fn take_left(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.left)
+    }
+
+    /// The mobs that died or left since the last call, by entity number: their effects go.
+    pub fn take_ended(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.ended)
+    }
+
+    /// the mobs that died since the last call, by entity number, with the server ms: what the death
+    /// event of their slices does starts
+    pub fn take_deaths(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.deaths)
+    }
+
+    /// Notes that mob `entity` is no longer here.
+    fn leaves(&mut self, entity: u64) {
+        self.left.push(entity);
+        self.ended.push(entity);
+    }
+
+    /// The mobs made since the last call (first spawns and respawns), by entity number: each
+    /// rolls its buff buckets.
+    pub fn take_made(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.made)
+    }
+
+    /// Lets the new mob `mob` of index `index` live.
+    fn enter(&mut self, index: u32, mut mob: Mob) {
+        if let Mind::Tree(mind) = &mut mob.mind {
+            mind.spawn(&self.ai, self.spawn_draws.unit());
+        }
+        // a new mob has no door of the one before it
+        self.doors.remove(&index);
+        self.live.insert(index, mob);
+        self.made.push(mob_entity(index));
+    }
+
+    /// Gives the world spawns the buff buckets of their spawners.
+    pub fn set_spawn_buckets(&mut self, buckets: Arc<SpawnBuckets>) {
+        self.spawn_buckets = buckets;
+    }
+
+    /// Gives GM mob `entity` the buff buckets of its spawner, for each of its lives.
+    pub fn set_gm_buckets(&mut self, entity: u64, buckets: SpawnerBuckets) {
+        if let Some(index) = spawn_index(entity).filter(|index| self.gm.contains_key(index)) {
+            self.gm_buckets.insert(index, buckets);
+        }
+    }
+
+    /// The buff buckets the spawner of mob `entity` gives it.
+    pub fn spawner_buckets(&self, entity: u64) -> Option<&SpawnerBuckets> {
+        let index = spawn_index(entity)?;
+        self.gm_buckets.get(&index).or_else(|| {
+            let spawn = self.spawns.get(index as usize)?;
+            self.spawn_buckets.get(spawn)
+        })
     }
 
     /// The mobs that respawned since the last call, by entity number: each is a new spawn with a
@@ -1523,18 +1967,24 @@ impl Mobs {
         std::mem::take(&mut self.encounter_events)
     }
 
-    /// The mobs whose trees took them out of the world since the last call.
-    pub fn take_leaving(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.leaving)
-    }
-
     /// The slice triggers the mobs ran since the last call: (mob, trigger).
     pub fn take_triggers(&mut self) -> Vec<(u64, SliceTriggerRef)> {
         std::mem::take(&mut self.triggers)
     }
 
+    /// a tree sends `signal`
+    #[cfg(test)]
+    pub fn send_signal(&mut self, signal: RemoteSignal) {
+        self.signals.push(signal);
+    }
+
+    /// the signals that trees sent to others since the last call
+    pub fn take_signals(&mut self) -> Vec<RemoteSignal> {
+        std::mem::take(&mut self.signals)
+    }
+
     /// The archetype of a mob of `spawn` shown with slice asset `asset` (else its vitals id's
-    /// most seen look).
+    /// default look).
     fn archetype(&self, spawn: &VitalsSpawn, asset: Option<[u8; ASSET_ID_LEN]>) -> Option<u32> {
         self.ai.archetype_for(spawn.vitals_id, asset)
     }
@@ -1547,15 +1997,37 @@ impl Mobs {
         Ok((kind, level))
     }
 
+    /// The full health of a thing of vitals id `vitals_id` at level `level`, or `None` without
+    /// its rows.
+    pub fn full_health_of(&self, vitals_id: u32, level: u32) -> Option<u32> {
+        let (kind, level) = self.rows_of(vitals_id, level).ok()?;
+        Some(mob_max_health(
+            level.base_max_health,
+            kind.health_mod,
+            kind.category_health_mod,
+        ))
+    }
+
+    /// the health that a mob of vitals id `vitals_id` at level `level` comes out with, or `None`
+    /// without its rows
+    fn first_health_of(&self, vitals_id: u32, level: u32) -> Option<Health> {
+        let max = self.full_health_of(vitals_id, level)?;
+        let (kind, level) = self.rows_of(vitals_id, level).ok()?;
+        let start = mob_start_health(
+            level.base_max_health,
+            kind.health_mod,
+            kind.category_health_mod,
+            self.data.start_share(vitals_id),
+        );
+        Some(Health::at(start, max))
+    }
+
     /// The attack of a thing of vitals id `vitals_id` at level `level` (a mob, or a start object
     /// that hits: an explosive barrel), or `None` without its rows.
     pub fn attack_of(&self, vitals_id: u32, level: u32) -> Option<MobAttack> {
         let (kind, level) = self.rows_of(vitals_id, level).ok()?;
-        Some(MobAttack {
-            base_damage: mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod),
-            damage_mod: PLAIN_DAMAGE_MOD,
-            factor: ROW_CARRIES_ATTACK,
-        })
+        let damage = mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod);
+        Some(row_attack(damage))
     }
 
     /// The attack of a gimmick/structure object (such as an explosive barrel) at `level`:
@@ -1566,11 +2038,7 @@ impl Mobs {
         let (kind, level) = self.rows_of(vitals_id, level).ok()?;
         let typed = mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod);
         let plain = mob_base_hit(level.base_damage, PLAIN_DAMAGE_MOD, PLAIN_DAMAGE_MOD);
-        Some(MobAttack {
-            base_damage: typed.max(plain),
-            damage_mod: PLAIN_DAMAGE_MOD,
-            factor: ROW_CARRIES_ATTACK,
-        })
+        Some(row_attack(typed.max(plain)))
     }
 
     /// The mob of spawn `index` (`spawn`, shown with `asset`), or `None` without its rows.
@@ -1580,7 +2048,7 @@ impl Mobs {
         spawn: &VitalsSpawn,
         asset: Option<[u8; ASSET_ID_LEN]>,
     ) -> Option<Mob> {
-        let (kind, level) = self.rows_of(spawn.vitals_id, spawn.level).ok()?;
+        let (kind, _) = self.rows_of(spawn.vitals_id, spawn.level).ok()?;
         let at = position_of(spawn);
         let overrides = self
             .overrides
@@ -1590,15 +2058,24 @@ impl Mobs {
         let mind = self
             .archetype(spawn, asset)
             .and_then(|archetype| {
-                // Spawn facing: the world file keeps no spawn rotation (Unknown): north.
-                TreeMind::new(&self.ai, archetype, at, 0.0, u64::from(index), overrides)
+                // Observed (retail): 28,362 of 28,362 cards of mobs that spawned face the way of
+                // their spawner.
+                TreeMind::new(
+                    &self.ai,
+                    archetype,
+                    at,
+                    spawn.yaw_rad,
+                    u64::from(index),
+                    overrides,
+                )
             })
             .map_or(Mind::Still, |mut mind| {
                 mind.set_scale(kind.scale);
-                mind.set_body(self.bodies.body(Some(spawn.vitals_id), asset));
+                mind.set_body(self.bodies.of(Some(spawn.vitals_id), asset).clone());
                 if let Some(guard) = kind.guard {
                     mind.set_guard(guard);
                 }
+                mind.set_stealth_senses(self.data.stealth_senses(kind.creature_type.as_deref()));
                 if let Some(tier) = kind.difficulty_tier {
                     mind.set_difficulty_tier(tier);
                 }
@@ -1611,17 +2088,15 @@ impl Mobs {
                 Mind::Tree(Box::new(mind))
             });
         Some(Mob {
+            level: spawn.level,
             position: at,
-            health: Health::full(mob_max_health(
-                level.base_max_health,
-                kind.health_mod,
-                kind.category_health_mod,
-            )),
+            health: self.first_health_of(spawn.vitals_id, spawn.level)?,
             attack: self.attack_of(spawn.vitals_id, spawn.level)?,
+            mutated_health: None,
             mind,
             dead_since_ms: None,
+            visited_ms: 0,
             awake: false,
-            level: spawn.level,
             near_ms: 0,
             grounded: false,
             buried: false,
@@ -1654,7 +2129,7 @@ impl Mobs {
         }
         let swing_gap_ms = pace.map_or(0, |pace| pace.swing_gap_ms.0);
         self.extra.next = self.extra.after(index);
-        self.live.insert(index, mob);
+        self.enter(index, mob);
         self.wake_index(index);
         self.personal.insert(
             index,
@@ -1734,7 +2209,7 @@ impl Mobs {
         for (index, spawn) in (0_u32..).zip(spawns.iter()) {
             if self.in_area_group(spawn) && self.live.remove(&index).is_some() {
                 self.awake.remove(&index);
-                self.left.push(mob_entity(index));
+                self.leaves(mob_entity(index));
             }
         }
     }
@@ -1746,7 +2221,7 @@ impl Mobs {
             || self
                 .area_groups
                 .iter()
-                .any(|capital| capital.horizontal_distance(position_of(spawn)) <= SPAWN_GROUP_M)
+                .any(|capital| capital.horizontal_distance(position_of(spawn)) <= AREA_GROUP_M)
     }
 
     /// Spawns a GM mob of `spawn` with the design overrides `ai` (a script mob's waypoints),
@@ -1770,7 +2245,7 @@ impl Mobs {
         if let Some(asset) = asset {
             self.gm_assets.insert(index, asset);
         }
-        self.live.insert(index, mob);
+        self.enter(index, mob);
         self.wake_index(index);
         self.gm.insert(index, spawn);
         Some(mob_entity(index))
@@ -1793,19 +2268,70 @@ impl Mobs {
         None
     }
 
+    /// GM mob `entity` is a script's, a boss fight's, a match's or an invasion wave's: once dead
+    /// it stays dead. Without this its respawn time brought it back while its holder still
+    /// counted on its death (live 2026-11-23: mob 17179922627 of an invasion died at 08:34:36Z
+    /// and stood again at 29,680 health at 08:37:15Z, the wave's Brute had no health at
+    /// 08:37:09Z and 545,000 at 08:39:35Z; no wave after the first started in 25 minutes).
+    pub fn hold_gm(&mut self, entity: u64) {
+        if let Some(index) = spawn_index(entity).filter(|index| self.gm.contains_key(index)) {
+            self.gm_held.insert(index);
+        }
+    }
+
+    /// The held mobs ([`Mobs::hold_gm`]) whose body went ([`Mobs::bury`]).
+    pub fn held_buried(&self) -> impl Iterator<Item = u64> + '_ {
+        self.gm_held
+            .iter()
+            .filter(|index| self.live.get(index).is_some_and(|mob| mob.buried))
+            .map(|index| mob_entity(*index))
+    }
+
     /// Removes the GM mob `entity`; `false` when it is not one.
     pub fn remove_gm(&mut self, entity: u64) -> bool {
-        let Some(index) = spawn_index(entity).filter(|index| self.gm.remove(index).is_some())
+        let Some((index, spawn)) =
+            spawn_index(entity).and_then(|index| Some((index, self.gm.remove(&index)?)))
         else {
             return false;
         };
+        self.left_levels.insert(index, spawn.level);
         self.gm_ai.remove(&index);
         self.gm_assets.remove(&index);
+        self.gm_buckets.remove(&index);
+        self.gm_held.remove(&index);
         self.invulnerable.remove(&index);
+        self.doors.remove(&index);
         self.live.remove(&index);
         self.awake.remove(&index);
-        self.left.push(entity);
+        self.dismiss_called(entity);
+        self.leaves(entity);
         true
+    }
+
+    /// the creatures that mob `caller` or one of its own objects called go with it: it was taken
+    /// away. one that dies or walks home ends them by the moves of its action list
+    fn dismiss_called(&mut self, caller: u64) {
+        let mut callers = self.objects_of(caller);
+        callers.push(caller);
+        let called = self.summoned.iter();
+        let called: Vec<u32> = called
+            .filter(|(_, summoned)| callers.contains(&summoned.owner))
+            .map(|(index, _)| *index)
+            .collect();
+        for index in called {
+            self.dismiss_called(mob_entity(index));
+            self.unsummon(index);
+        }
+    }
+
+    /// mob `entity` goes for good, when it is a GM mob or a summoned one
+    pub fn dismiss(&mut self, entity: u64) {
+        if !self.remove_gm(entity)
+            && let Some(index) = spawn_index(entity)
+        {
+            self.dismiss_called(entity);
+            self.unsummon(index);
+        }
     }
 
     /// Every live mob (spawned, alive or waiting for its respawn), by entity number.
@@ -1849,11 +2375,13 @@ impl Mobs {
     /// Removes the personal mob `entity`.
     pub fn remove_personal(&mut self, entity: u64) {
         if let Some(index) = spawn_index(entity)
-            && self.personal.remove(&index).is_some()
+            && let Some(personal) = self.personal.remove(&index)
         {
+            self.left_levels.insert(index, personal.spawn.level);
             self.live.remove(&index);
             self.awake.remove(&index);
-            self.left.push(entity);
+            self.dismiss_called(entity);
+            self.leaves(entity);
         }
     }
 
@@ -1862,11 +2390,6 @@ impl Mobs {
         self.personal
             .get(&spawn_index(entity)?)
             .map(|personal| personal.owner)
-    }
-
-    /// Whether mob `entity` was spawned by the tree of another mob.
-    pub fn is_summoned(&self, entity: u64) -> bool {
-        spawn_index(entity).is_some_and(|index| self.summoned.contains_key(&index))
     }
 
     /// The slice asset of mob `entity`'s retail card, when it has its own (a personal, summoned
@@ -1903,6 +2426,38 @@ impl Mobs {
         self.live.get(&spawn_index(entity)?)?.tree()
     }
 
+    /// whether the collision of mob `entity` is of category `class` (`AI`, `AngryEarth`)
+    pub fn is_of_class(&self, entity: u64, class: &str) -> bool {
+        let own = self
+            .tree(entity)
+            .and_then(|mind| self.ai.arch(mind.archetype()));
+        own.zip(self.ai.data().name_id(class))
+            .is_some_and(|(own, class)| own.classes.contains(&class))
+    }
+
+    /// The abilities the slice of mob `entity` gives it (`m_initialAbilities`), when it runs a
+    /// tree.
+    pub fn own_abilities(&self, entity: u64) -> impl Iterator<Item = &str> {
+        self.tree(entity)
+            .and_then(|mind| self.ai.arch(mind.archetype()))
+            .into_iter()
+            .flat_map(|arch| &arch.abilities)
+            .map(|ability| self.ai.name(*ability))
+    }
+
+    /// the effects that a creature of slice `asset` starts with
+    pub fn start_effects_of(&self, asset: &[u8; 16]) -> impl Iterator<Item = &str> {
+        let archetype = self.ai.archetype_of(asset);
+        let arch = archetype.and_then(|archetype| self.ai.arch(archetype));
+        let effects = arch.into_iter().flat_map(|arch| &arch.initial_effects);
+        effects.map(|effect| self.ai.name(*effect))
+    }
+
+    /// which start of a move of mob `entity` it plays now
+    pub fn move_start_of(&self, entity: u64) -> Option<u32> {
+        Some(self.tree(entity)?.shown()?.serial)
+    }
+
     /// What mob `entity` plays, with the names of its action and fragment, when it runs a tree
     /// and plays an action.
     pub fn shown(&self, entity: u64) -> Option<(Shown, &str, &str)> {
@@ -1911,7 +2466,7 @@ impl Mobs {
         let action = self.ai.cage_action(shown.action)?;
         let action_name = self.ai.name(action.action);
         let fragment = mind
-            .stagger_fragment()
+            .engine_fragment()
             .or_else(|| {
                 mind.waypoint_task()
                     .filter(|_| WAYPOINT_TASK_ACTIONS.contains(&action_name))
@@ -1972,8 +2527,21 @@ impl Mobs {
         personal.pace?.phase_two.filter(|_| personal.in_phase_two)
     }
 
+    /// The body of mob `entity`'s creature that counts at `at_ms`, now ([`NOW_MS`]) or a moment
+    /// ago: the one that its clips gave it last ([`TreeMind::worn_body`]), its own for a mob
+    /// without a tree and for a ghost. every user of a body asks here: what a player's body and a
+    /// mob's swing meet, what a player's swing and a spell hit. The mob's own steps ask the same
+    /// of its tree ([`CreatureBody::worn`]). not the walk map: its radius is one measured number
+    /// for the kind ([`nw_content::measured::mob_body_radius_m`]), and a change in the middle of a
+    /// way would leave the mob on a closed cell
+    fn body(&self, entity: u64, at_ms: u64) -> MobBody {
+        self.bodies
+            .of(self.vitals_of(entity), self.asset(entity))
+            .worn(self.tree(entity).and_then(|mind| mind.worn_body(at_ms)))
+    }
+
     /// The body of mob `entity`, here or a ghost of a level spawn: its pace's, else its
-    /// creature's ([`MobBodies`]) at its model's scale, its line turned to its facing, else
+    /// creature's ([`Self::body`]) at its model's scale, its line turned to its facing, else
     /// [`DEFAULT_MOB_CAPSULE`]. Its centre is [`Self::body_centre`]. The player's
     /// body stops at it, the player's swings and the mob's own swings reach from it. Observed for
     /// the scale: in 1,221 retail ledgers the own player stood inside the circle of the young
@@ -1987,11 +2555,16 @@ impl Mobs {
     /// [`Self::capsule`] of mob `entity` facing `yaw` (`None`: Unknown, a ghost of another sim:
     /// its circle only, as its centre is its place, [`Self::centre_facing`]).
     pub fn capsule_facing(&self, entity: u64, yaw: Option<f32>) -> Capsule {
+        self.capsule_at(entity, yaw, NOW_MS)
+    }
+
+    /// [`Self::capsule_facing`] at `at_ms` ([`Self::body`]).
+    fn capsule_at(&self, entity: u64, yaw: Option<f32>, at_ms: u64) -> Capsule {
         spawn_index(entity)
             .and_then(|index| self.personal.get(&index)?.pace)
             .map_or_else(
                 || {
-                    let body = self.bodies.body(self.vitals_of(entity), self.asset(entity));
+                    let body = self.body(entity, at_ms);
                     let scale = self.model_scale(entity);
                     let half_line_m = yaw.map_or(UPRIGHT, |yaw| {
                         to_world(yaw, body.half_line_m.map(|metres| metres * scale))
@@ -2008,7 +2581,7 @@ impl Mobs {
 
     /// The scale of the model of mob `entity` ([`TreeMind::set_scale`]); [`PLAIN_SCALE`] for a
     /// mob without a tree.
-    fn model_scale(&self, entity: u64) -> f32 {
+    pub fn model_scale(&self, entity: u64) -> f32 {
         self.tree(entity).map_or(PLAIN_SCALE, TreeMind::scale)
     }
 
@@ -2025,6 +2598,14 @@ impl Mobs {
         Some((volumes, self.facing(entity)?, self.model_scale(entity)))
     }
 
+    /// Where the hit volumes of mob `entity` go in its clips; `None` without poses.
+    pub fn pose(&self, entity: u64) -> Option<&CreaturePose> {
+        self.bodies
+            .poses
+            .get(self.vitals_of(entity), self.asset(entity))
+            .map(Arc::as_ref)
+    }
+
     /// The middle of the body of mob `entity` at `place` on the ground plane: its creature's
     /// offset at its model's scale, turned by its facing ([`body_centre`]); `place` for a mob
     /// whose facing is Unknown (a ghost of another sim).
@@ -2035,16 +2616,92 @@ impl Mobs {
     /// [`Self::body_centre`] of mob `entity` at `place` facing `yaw` (`None`: Unknown, its
     /// place).
     pub fn centre_facing(&self, entity: u64, place: Position, yaw: Option<f32>) -> Position {
-        let Some(yaw) = yaw else {
-            return place;
-        };
+        self.centre_at(entity, place, yaw, NOW_MS)
+    }
+
+    /// [`Self::centre_facing`] at `at_ms` ([`Self::body`]).
+    fn centre_at(&self, entity: u64, place: Position, yaw: Option<f32>, at_ms: u64) -> Position {
+        yaw.map_or(place, |yaw| {
+            body_centre(place, yaw, self.centre_offset_m(entity, at_ms))
+        })
+    }
+
+    /// The place of mob `entity`, its creature's root, whose body has its middle at `centre`: the
+    /// inverse of [`Self::body_centre`].
+    pub fn root_of_centre(&self, entity: u64, centre: Position) -> Position {
+        self.facing(entity).map_or(centre, |yaw| {
+            body_centre(
+                centre,
+                yaw,
+                self.centre_offset_m(entity, NOW_MS).map(|metres| -metres),
+            )
+        })
+    }
+
+    /// How far (right, forward) the middle of the body of mob `entity` at `at_ms` is from its
+    /// place, at its model's scale.
+    fn centre_offset_m(&self, entity: u64, at_ms: u64) -> [f32; 2] {
         let scale = self.model_scale(entity);
-        let offset_m = self
-            .bodies
-            .body(self.vitals_of(entity), self.asset(entity))
+        self.body(entity, at_ms)
             .offset_m
-            .map(|metres| metres * scale);
-        body_centre(place, yaw, offset_m)
+            .map(|metres| metres * scale)
+    }
+
+    /// The bodies of mob `entity` at `place` facing `yaw` that a player meets who sees it as it
+    /// was at `at_ms`: its capsule at its heights ([`MobBody::heights_m`]: a player walks free under
+    /// an echidna in its pounce), and the balls that push a player off
+    /// ([`MobBodies::repulsors`]). A mob of an Unknown `yaw` has each ball at its place, as its capsule ([`Self::centre_facing`]).
+    /// what hangs on a mob pushes nobody (our choice): the body of the mob does.
+    pub fn bodies_facing(
+        &self,
+        entity: u64,
+        place: Position,
+        yaw: Option<f32>,
+        at_ms: u64,
+    ) -> impl Iterator<Item = CharacterBody> + '_ {
+        let hangs = spawn_index(entity).is_some_and(|index| self.owner_of_hung(index).is_some());
+        let (balls, with_capsule) = if hangs {
+            (&[][..], false)
+        } else {
+            self.bodies
+                .repulsors(self.vitals_of(entity), self.asset(entity))
+        };
+        let capsule = with_capsule.then(|| {
+            let body = self
+                .capsule_at(entity, yaw, at_ms)
+                .body_at(self.centre_at(entity, place, yaw, at_ms));
+            let paced = spawn_index(entity)
+                .and_then(|index| self.personal.get(&index)?.pace)
+                .is_some();
+            let Some(heights_m) = self.body(entity, at_ms).heights_m.filter(|_| !paced) else {
+                return body;
+            };
+            let scale = self.model_scale(entity);
+            let [low_m, high_m] = heights_m.map(|metres| metres * scale);
+            CharacterBody {
+                feet_m: place.z + low_m,
+                height_m: high_m - low_m,
+                ..body
+            }
+        });
+        let scale = if balls.is_empty() {
+            PLAIN_SCALE
+        } else {
+            self.model_scale(entity)
+        };
+        capsule.into_iter().chain(balls.iter().map(move |ball| {
+            let [right, forward, up] = ball.middle_m(scale);
+            let radius_m = ball.radius_m(scale);
+            let middle = yaw.map_or(place, |yaw| body_centre(place, yaw, [right, forward]));
+            CharacterBody {
+                x: middle.x,
+                y: middle.y,
+                feet_m: place.z + up - radius_m,
+                radius_m,
+                height_m: 2.0 * radius_m,
+                half_line_m: UPRIGHT,
+            }
+        }))
     }
 
     /// How the swing of mob `entity` reaches, when its pace says.
@@ -2054,20 +2711,13 @@ impl Mobs {
             .and_then(|pace| pace.reach)
     }
 
-    /// Mob `entity` lunges up to `max_m` toward `to` in its swing, inside its leash; where it is
-    /// then.
+    /// Mob `entity` lunges up to `max_m` toward `to` in its swing; where it is then. Its leash
+    /// does not hold it: its tree walks it home once it is too far out. Held in the leash circle,
+    /// even a lunge of 0 m put an alligator that fought 100 m from its spawn 30 m back in one
+    /// step (live 2026-12-26 05:55).
     pub fn lunge(&mut self, entity: u64, to: Position, max_m: f32) -> Option<Position> {
-        let index = spawn_index(entity)?;
-        let (spawn, leash_m) = match self.personal.get(&index) {
-            Some(personal) => (position_of(&personal.spawn), personal.leash_m),
-            None => {
-                let spawn = self.spawn_of(index)?;
-                let leash = self.leash_of(spawn, None);
-                (position_of(spawn), leash)
-            }
-        };
-        let mob = self.live.get_mut(&index)?;
-        mob.position = walk_within(mob.position, to, max_m, spawn, leash_m);
+        let mob = self.live.get_mut(&spawn_index(entity)?)?;
+        mob.position = step_toward(mob.position, to, max_m);
         Some(mob.position)
     }
 
@@ -2196,9 +2846,20 @@ impl Mobs {
             .map_or(default_scale, |pace| pace.hit_scale)
     }
 
-    /// The level of mob `entity`, when it lives here.
+    /// The level of mob `entity`, when it lives here or did. Observed (retail 3601): 75 poisons
+    /// went on after their mob died or left, with the same armor share (`0.7428` before and after)
     pub fn level(&self, entity: u64) -> Option<u32> {
-        self.spawn_of(spawn_index(entity)?).map(|spawn| spawn.level)
+        let index = spawn_index(entity)?;
+        self.spawn_of(index)
+            .map(|spawn| spawn.level)
+            .or_else(|| self.left_levels.get(&index).copied())
+    }
+
+    /// the level of mob `entity` when it stands above the one its own row gives
+    pub fn raised_level(&self, entity: u64) -> Option<u32> {
+        let spawn = self.spawn_of(spawn_index(entity)?)?;
+        let own = self.data.own_level(spawn.vitals_id)?;
+        (spawn.level > own).then_some(spawn.level)
     }
 
     /// The `vitals_id` (CRC-32 of the lowercase `VitalsID`) of mob `entity`, when it lives here.
@@ -2207,26 +2868,43 @@ impl Mobs {
             .map(|spawn| spawn.vitals_id)
     }
 
+    /// The ids of the effects that the slice of mob `entity` starts with.
+    pub fn start_effects(&self, entity: u64) -> Vec<&str> {
+        let mob = spawn_index(entity).and_then(|index| self.live.get(&index));
+        let Some(Mind::Tree(mind)) = mob.map(|mob| &mob.mind) else {
+            return Vec::new();
+        };
+        let names = &self.ai.data().names;
+        let arch = self.ai.arch(mind.archetype());
+        arch.map_or_else(Vec::new, |arch| {
+            let ids = arch.initial_effects.iter();
+            ids.filter_map(|id| names.get(*id as usize).map(String::as_str))
+                .collect()
+        })
+    }
+
     /// The spawn category of mob `entity` (CRC-32 of the lowercase id its spawner names,
     /// `Barbary_Lion_16BS12`); `None` for a spawn with none.
     pub fn category_of(&self, entity: u64) -> Option<u32> {
         self.spawn_of(spawn_index(entity)?)
             .map(|spawn| spawn.category_id)
-            .filter(|category| *category != NO_SPAWN_CATEGORY)
-    }
-
-    /// Each awake living mob with a target, and the target.
-    pub fn targets(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.awake.iter().filter_map(|index| {
-            let mob = self.live.get(index)?;
-            let alive = mob.dead_since_ms.is_none() && !mob.health.is_dead();
-            Some((mob_entity(*index), mob.target().filter(|_| alive)?))
-        })
+            .filter(|category| *category != NO_CATEGORY_ID)
     }
 
     /// The entity mob `entity` chases or hits, when it lives here.
     pub fn target(&self, entity: u64) -> Option<u64> {
         self.live.get(&spawn_index(entity)?)?.target()
+    }
+
+    /// The living awake mobs that have a target, with it.
+    pub fn targets(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.awake.iter().filter_map(|index| {
+            let mob = self
+                .live
+                .get(index)
+                .filter(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())?;
+            Some((mob_entity(*index), mob.target()?))
+        })
     }
 
     /// The health of mob `entity`, when it lives here.
@@ -2252,78 +2930,234 @@ impl Mobs {
             .or_else(|| self.summoned.get(&index).map(|summoned| &summoned.spawn))
     }
 
-    /// Mob `owner`'s tree spawned `summon`: its mobs, of the summoner's level, stand at the
-    /// summon's place (else the summoner's) on a ring, awake. A slice without a vitals id in the
-    /// mob prefab table (no retail card of it) spawns nothing: the client could not show it.
-    /// A summoned mob never respawns; it goes with its corpse, or when it is left alone
-    /// (Inferred: no retail capture shows what becomes of the adds of a boss that resets).
-    fn summon(&mut self, owner: u32, summon: Summon) {
-        let Some(vitals_id) = self.ai.summoned_vitals(&summon.asset) else {
-            tracing::debug!(
-                owner = mob_entity(owner),
-                "summon of a slice without a card"
-            );
+    /// The tree of mob or object `owner` spawned `summon`: its mobs, of the level and minion row of
+    /// the summoner (of an object: the mob that spawned it)
+    /// ([`SliceVitals`](crate::mob_ai::SliceVitals)), stand at
+    /// their places ([`Mobs::summon_places`]), awake. A slice without a vitals id in the mob prefab
+    /// table is no creature: the world makes it ([`Mobs::take_thing_orders`]).
+    /// A summoned mob never respawns; it goes with its corpse, or when it is left alone. Observed:
+    /// a summoner that resets or dies gives its adds the order `Despawn`
+    /// ([`CageAction::orders`](nw_ai::data::CageAction::orders)). It waits and takes no hits while
+    /// it stands up ([`TreeMind::stands_up_ms`]).
+    fn summon(&mut self, owner: u64, summon: Summon, now_ms: u64) {
+        let object = self.objects.get(&owner);
+        let Some(home) = object
+            .map(ObjectMind::at)
+            .or_else(|| Some(self.live.get(&spawn_index(owner)?)?.position))
+        else {
             return;
         };
-        let (Some(level), Some(home)) = (
-            self.spawn_of(owner).map(|spawn| spawn.level),
-            self.live.get(&owner).map(|mob| mob.position),
-        ) else {
+        let places = self.summon_places(owner, &summon, home);
+        self.bring_out(owner, summon.asset, places, now_ms);
+    }
+
+    /// what mob or object `owner` spawns, of slice asset `asset`, comes out at `places`, each with
+    /// its turn ([`Self::summon`])
+    pub fn bring_out(
+        &mut self,
+        owner: u64,
+        asset: [u8; ASSET_ID_LEN],
+        places: Vec<(Position, f32)>,
+        now_ms: u64,
+    ) {
+        self.bring_out_as(owner, (asset, None), places, now_ms);
+    }
+
+    /// [`Self::bring_out`] of a creature that its spawner makes a `row`. with a summoner above the
+    /// level of its own row it is no lower than that (Inferred: as its other helpers).
+    pub fn bring_out_as(
+        &mut self,
+        owner: u64,
+        (asset, row): ([u8; ASSET_ID_LEN], Option<SpawnRow>),
+        places: Vec<(Position, f32)>,
+        now_ms: u64,
+    ) {
+        let summoner = self.master_of(owner);
+        let Some((caster, level)) = spawn_index(summoner)
+            .and_then(|index| self.spawn_of(index))
+            .map(|spawn| (spawn.vitals_id, spawn.level))
+        else {
+            // the creatures of a stage come by the dungeon script, not by the signals of its root
+            let asset = hex::encode(asset);
+            tracing::warn!(owner, asset, "creature not brought: its bringer is no mob");
             return;
         };
-        let at = summon.at.unwrap_or(home);
-        // Helpers with a limit take the free places of a ring of that many.
-        let living = summon.most.map_or(0, |_| {
-            let mine =
-                |other: &&Summoned| other.owner == Some(owner) && other.asset == summon.asset;
-            let alive = |index: &u32| {
-                self.live
-                    .get(index)
-                    .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
-            };
-            self.summoned
-                .iter()
-                .filter(|(index, other)| mine(other) && alive(index))
-                .count()
+        let raised = self.raised_level(summoner).unwrap_or_default();
+        let given = row.map(|row| {
+            let of_row = || self.data.own_level(row.vitals_id).unwrap_or(level);
+            let own = Some(row.level)
+                .filter(|own| *own > 0)
+                .unwrap_or_else(of_row);
+            let level = own.max(raised);
+            SpawnRow { level, ..row }
         });
-        let places = ring(at.x, at.y, summon.most.unwrap_or(summon.count));
-        for (x, y) in places.into_iter().skip(living).take(summon.count as usize) {
-            let spawn = VitalsSpawn {
-                vitals_id,
+        let summoned = || {
+            Some(SpawnRow {
+                vitals_id: self.ai.summoned_vitals(&asset, caster)?,
+                category_id: 0,
                 level,
-                position: [x, y, at.z],
+            })
+        };
+        let row = given
+            .filter(|row| self.rows_of(row.vitals_id, row.level).is_ok())
+            .or_else(summoned);
+        let Some(row) = row else {
+            let thing = |(at, yaw_rad)| ThingOrder {
+                mob: summoner,
+                by: owner,
+                asset,
+                at,
+                yaw_rad,
+                alone: false,
+            };
+            self.thing_orders.extend(places.into_iter().map(thing));
+            return;
+        };
+        for (at, yaw_rad) in places {
+            let spawn = VitalsSpawn {
+                vitals_id: row.vitals_id,
+                category_id: row.category_id,
+                level: row.level,
+                position: [at.x, at.y, at.z],
+                yaw_rad,
                 ..VitalsSpawn::default()
             };
-            let Some(index) = self.free_extra_index() else {
-                tracing::warn!(
-                    owner = mob_entity(owner),
-                    "no free mob index in this sim's block"
-                );
+            if self
+                .bring_one(owner, spawn, (asset, None), now_ms)
+                .is_none()
+            {
                 return;
-            };
-            let Some(mob) = self.make(index, &spawn, Some(summon.asset)) else {
-                return;
-            };
-            self.extra.next = self.extra.after(index);
-            self.live.insert(index, mob);
-            self.wake_index(index);
-            self.summoned.insert(
-                index,
-                Summoned {
-                    spawn,
-                    asset: summon.asset,
-                    owner: Some(owner),
-                },
-            );
+            }
         }
+    }
+
+    /// `owner` brings the mob of `spawn` that shows slice asset `asset`, awake; it hangs on the
+    /// owner by `hang`: its number
+    fn bring_one(
+        &mut self,
+        owner: u64,
+        spawn: VitalsSpawn,
+        (asset, hang): ([u8; ASSET_ID_LEN], Option<Hang>),
+        now_ms: u64,
+    ) -> Option<u64> {
+        let Some(index) = self.free_extra_index() else {
+            tracing::warn!(owner, "no free mob index in this sim's block");
+            return None;
+        };
+        let mut mob = self.make(index, &spawn, Some(asset))?;
+        // what hangs on a joint is never put on the floor
+        mob.grounded |= hang.is_some();
+        self.extra.next = self.extra.after(index);
+        let stands_up_ms = mob.tree().and_then(|mind| mind.stands_up_ms(&self.ai));
+        if stands_up_ms.is_some() {
+            self.invulnerable.insert(index, STANDS_UP);
+        }
+        self.enter(index, mob);
+        self.wake_index(index);
+        self.summoned.insert(
+            index,
+            Summoned {
+                owner,
+                spawn,
+                asset,
+                stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
+                goes_ms: called_life_ms(&asset).map(|life_ms| now_ms + life_ms),
+                stood_up: false,
+                killed: false,
+                hang,
+            },
+        );
+        Some(mob_entity(index))
+    }
+
+    /// The summoned mobs whose stand-up is over by `now_ms` go on, and those that kill themselves
+    /// go.
+    fn age_summoned(&mut self, now_ms: u64) {
+        let mut gone = Vec::new();
+        for (index, summoned) in &mut self.summoned {
+            if summoned
+                .stands_up_until_ms
+                .take_if(|until| *until <= now_ms)
+                .is_some()
+            {
+                self.invulnerable.remove(index);
+                summoned.stood_up = true;
+            }
+            let mind = self.live.get(index).and_then(Mob::tree);
+            if summoned.goes_ms.is_some_and(|goes_ms| goes_ms <= now_ms)
+                || mind.is_some_and(|mind| mind.kills_itself(&self.ai, now_ms))
+            {
+                gone.push(*index);
+            }
+        }
+        for index in gone {
+            self.unsummon(index);
+        }
+    }
+
+    /// whether mob `index` lives, at death's door too
+    fn is_alive(&self, index: u32) -> bool {
+        self.live.get(&index).is_some_and(|mob| {
+            mob.dead_since_ms.is_none()
+                && (!mob.health.is_dead() || self.doors.contains_key(&index))
+        })
+    }
+
+    /// Whether mob `entity` is here and lives. One at death's door does: it acts, holds its
+    /// effects and can stand up again.
+    pub fn lives(&self, entity: u64) -> bool {
+        spawn_index(entity).is_some_and(|index| self.is_alive(index))
+    }
+
+    /// summoned mob `entity` died as the kill of a player, not by an order or a move of its own
+    pub fn note_killed(&mut self, entity: u64) {
+        if let Some(summoned) = spawn_index(entity).and_then(|index| self.summoned.get_mut(&index))
+        {
+            summoned.killed = true;
+        }
+    }
+
+    /// whether summoned mob `entity` is a kill of a player
+    pub fn was_killed(&self, entity: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.summoned.get(&index))
+            .is_some_and(|summoned| summoned.killed)
+    }
+
+    /// The living creatures that trees brought out; what hangs on a mob is a part of it.
+    pub(super) fn brought_creatures(&self) -> Vec<BroughtCreature> {
+        self.summoned
+            .iter()
+            .filter(|(index, summoned)| summoned.hang.is_none() && self.is_alive(**index))
+            .map(|(index, summoned)| BroughtCreature {
+                owner: summoned.owner,
+                entity: mob_entity(*index),
+                asset: summoned.asset,
+                vitals_id: summoned.spawn.vitals_id,
+            })
+            .collect()
+    }
+
+    /// How many of the mobs that each tree spawned still live, by summoner.
+    fn living_minions(&self) -> FxHashMap<u64, u32> {
+        let mut minions = FxHashMap::default();
+        for (index, summoned) in &self.summoned {
+            if summoned.hang.is_none() && self.is_alive(*index) {
+                *minions.entry(summoned.owner).or_insert(0) += 1;
+            }
+        }
+        minions
     }
 
     /// Removes summoned mob `index` for good.
     fn unsummon(&mut self, index: u32) {
-        if self.summoned.remove(&index).is_some() {
+        if let Some(summoned) = self.summoned.remove(&index) {
+            self.left_levels.insert(index, summoned.spawn.level);
             self.live.remove(&index);
             self.awake.remove(&index);
-            self.left.push(mob_entity(index));
+            self.invulnerable.remove(&index);
+            self.doors.remove(&index);
+            self.leaves(mob_entity(index));
         }
     }
 
@@ -2337,14 +3171,15 @@ impl Mobs {
                 if !self.owned.insert(index) {
                     continue;
                 }
-                if self.in_area_group(spawn) {
+                // A spawn with a luck comes by its throw (`SimWorld::hold_timed_spawns`).
+                if self.in_area_group(spawn) || spawn.luck.is_some() {
                     continue;
                 }
                 match self.make_world(index, spawn) {
                     Some(mob) => {
                         // A patrolling mob walks away from its spawn, where the wake scan looks:
                         // it stays awake.
-                        self.live.insert(index, mob);
+                        self.enter(index, mob);
                         if self.patrols(index) {
                             self.wake_index(index);
                         }
@@ -2359,7 +3194,8 @@ impl Mobs {
                 self.awake.remove(&index);
                 if self.live.remove(&index).is_some() {
                     changes.removed += 1;
-                    self.left.push(mob_entity(index));
+                    self.dismiss_called(mob_entity(index));
+                    self.leaves(mob_entity(index));
                 }
             }
         }
@@ -2401,13 +3237,19 @@ impl Mobs {
         }
     }
 
-    /// Takes each owned spawn's mob out while `holds` (the spawn, whether its mob is in the
-    /// world) says no, and brings it back as a new spawn when it says yes: the spawns that exist
-    /// only at some times of day ([`crate::world::day_night::TimedPlaces`]). Observed (ledger
+    /// The level's vitals spawns this sim's mobs come from, by spawn index.
+    pub fn spawns(&self) -> &[VitalsSpawn] {
+        &self.spawns
+    }
+
+    /// Takes each owned spawn's mob out while `holds` (the spawn's index, whether its mob is in
+    /// the world) says no, and brings it back as a new spawn when it says yes: the spawns that exist
+    /// only at some times of day ([`crate::world::day_night::TimedPlaces`]) and those of a scene
+    /// that waits for a player. Observed (ledger
     /// `Playthrough_Part_18`, night at 2,040,836 ms): the mobs of day-only spawners sent their
     /// last groups 15 to 284 ms before the night's `SyncDayPhase`, and the mobs of night-only
     /// spawners came 18 and 35 ms after it.
-    pub fn hold_time_of_day(&mut self, holds: impl Fn(&VitalsSpawn, bool) -> bool) {
+    pub fn hold_spawns(&mut self, holds: impl Fn(u32, bool) -> bool) {
         let spawns = Arc::clone(&self.spawns);
         for index in self.owned.iter().copied().collect::<Vec<u32>>() {
             let Some(spawn) = spawns.get(index as usize) else {
@@ -2415,7 +3257,7 @@ impl Mobs {
             };
             let live = self.live.contains_key(&index);
             let [x, y, _] = spawn.position;
-            if live && !holds(spawn, true) {
+            if live && !holds(index, true) {
                 // live 2026-12-13: a night haven boss left at dawn with no line
                 tracing::info!(
                     mob = mob_entity(index),
@@ -2423,13 +3265,14 @@ impl Mobs {
                     level = spawn.level,
                     x,
                     y,
-                    "time of day spawn left"
+                    "held spawn left"
                 );
                 self.live.remove(&index);
                 self.awake.remove(&index);
-                self.left.push(mob_entity(index));
+                self.dismiss_called(mob_entity(index));
+                self.leaves(mob_entity(index));
             } else if !live
-                && holds(spawn, false)
+                && holds(index, false)
                 && !self.in_area_group(spawn)
                 && let Some(mob) = self.make_world(index, spawn)
             {
@@ -2445,9 +3288,9 @@ impl Mobs {
                     level = spawn.level,
                     x,
                     y,
-                    "time of day spawn came"
+                    "held spawn came"
                 );
-                self.live.insert(index, mob);
+                self.enter(index, mob);
                 self.respawned.push(mob_entity(index));
             }
         }
@@ -2465,26 +3308,6 @@ impl Mobs {
             .is_some_and(|route| route.tasks.is_empty())
     }
 
-    /// The players whose level changes how far a mob sees them, with their levels, and the
-    /// changes; a player left out is seen as far as the mob's own sight goes.
-    pub fn set_player_levels(
-        &mut self,
-        levels: impl IntoIterator<Item = (u64, u32)>,
-        changes: &SightLevels,
-    ) {
-        self.player_levels.clear();
-        self.player_levels.extend(levels);
-        if self.sight_levels != *changes {
-            self.sight_levels.clone_from(changes);
-        }
-    }
-
-    /// The players in Stealth: a mob without a target notices them only beside it
-    /// ([`HIDDEN_SHIFT_M`]).
-    pub fn set_hidden_players(&mut self, hidden: Vec<u64>) {
-        self.hidden = hidden;
-    }
-
     /// One tick at `now_ms` with the living players and player ghosts near this sim's mobs, on
     /// up to `threads` threads. Returns the hits the mobs make.
     pub fn tick(
@@ -2499,23 +3322,35 @@ impl Mobs {
             return Vec::new();
         };
         for player in players {
-            player_grid.insert(player.entity, player.position);
+            player_grid.insert((player.entity, player.facing), player.position);
         }
         let mut clock = PartClock::new();
-        self.respawn_due(now_ms);
+        self.respawn_due(players, &player_grid, now_ms);
+        self.age_summoned(now_ms);
         self.tick_nests(now_ms);
+        self.run_deaths(ground, now_ms);
         clock.mob(MobPart::Respawn);
         self.wake_near(players);
         crate::tail_trace::awake(self.awake.len());
         clock.mob(MobPart::Wake);
-        self.take_path_answers();
+        self.take_path_answers(ground);
         clock.mob(MobPart::Answers);
-        let tagged = self.tagged_mobs();
+        let near = self.near_mobs();
+        let minions = self.living_minions();
+        let perches = self.perches();
         let mut chasers: Vec<u32> = Vec::new();
         let steps: Vec<Step> = {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
             for (index, mob) in self.live.awake_mut() {
-                if !mob.awake || mob.dead_since_ms.is_some() || mob.health.is_dead() {
+                let gone = mob.health.is_dead() && !self.doors.contains_key(index);
+                if !mob.awake || mob.dead_since_ms.is_some() || gone {
+                    continue;
+                }
+                if self
+                    .summoned
+                    .get(index)
+                    .is_some_and(|summoned| summoned.stands_up_until_ms.is_some())
+                {
                     continue;
                 }
                 // A stunned paced mob waits as a frozen one (a tree mob's own step holds it,
@@ -2552,16 +3387,24 @@ impl Mobs {
                 ground,
                 wake_m,
                 now_ms,
-                tagged: &tagged,
+                near: &near,
+                minions: &minions,
                 held: &self.held,
-                paths: self.paths.as_ref(),
                 player_levels: &self.player_levels,
                 sight_levels: &self.sight_levels,
-                hidden: &self.hidden,
+                stealthed: &self.stealthed,
+                downed: &self.downed,
+                dead: &self.dead,
+                paths: self.paths.as_ref(),
+                perches: &perches,
             };
-            let threads = threads.min(trees.len() / MIN_MOBS_PER_THREAD).max(1);
+            let fighting = trees
+                .iter()
+                .filter(|(_, mob)| mob.tree().is_some_and(|mind| mind.fights_now(now_ms)))
+                .count();
+            let parts = think_parts(trees.len(), fighting, threads);
             clock.mob(MobPart::Select);
-            crate::tick_pool::map_parts(&mut trees, threads, JoinSite::Think, |part| {
+            crate::tick_pool::map_parts(&mut trees, parts, JoinSite::Think, |part| {
                 part.iter_mut()
                     .map(|(index, mob)| view.think(*index, mob))
                     .collect::<Vec<Step>>()
@@ -2579,31 +3422,30 @@ impl Mobs {
                 let name = self.ai.name(event).to_owned();
                 self.encounter_events.push((mob_entity(step.index), name));
             }
-            for summon in step.summons {
-                self.summon(step.index, summon);
-            }
             let mob = mob_entity(step.index);
+            if step.reset {
+                self.end_reset(mob);
+            }
             if step.leaves {
                 self.leaving.push(mob);
             }
-            self.triggers
-                .extend(step.triggers.into_iter().map(|trigger| (mob, trigger)));
-            for (target, trigger) in step.remote_triggers {
-                self.trigger_remote(target, trigger);
+            if step.stood_up && self.doors.remove(&step.index).is_some() {
+                self.risen.push(mob);
             }
-            for fact in step.remote_facts {
-                if let Some(mind) = self.tree_mut(fact.mob) {
-                    mind.set_remote_fact(&fact);
-                }
-            }
-            for (target, order) in step.orders {
-                if let Some(mind) = self.tree_mut(target) {
-                    mind.assign_order(order);
-                }
-            }
-            for (effect, on) in step.status_changes {
+            self.reach_others(mob, step.sent, ground, now_ms);
+            for (effect, change) in step.status_changes {
                 let effect = self.ai.name(effect).to_owned();
-                self.status_changes.push((mob, effect, on));
+                self.status_changes.push((mob, effect, change));
+            }
+            self.self_hits
+                .extend(step.self_hits.into_iter().map(|hit| (mob, hit)));
+            if let Some(death) = step.death {
+                if death.clears_credit && self.fails_way_home(step.index) {
+                    self.died(mob, now_ms);
+                    self.make_anew(step.index);
+                } else {
+                    self.own_deaths.push((mob, death));
+                }
             }
             self.casts
                 .extend(step.casts.into_iter().map(|cast| (mob, cast)));
@@ -2615,7 +3457,10 @@ impl Mobs {
                 self.sleep_if_alone(step.index, now_ms);
             }
         }
+        self.step_objects(&player_grid, &near, ground, (wake_m, now_ms));
+        self.step_dying(ground, now_ms);
         self.end_stuck_resets(now_ms);
+        self.end_doors(now_ms);
         clock.mob(MobPart::Apply);
         self.share_aggro(&acquired, now_ms);
         clock.mob(MobPart::Aggro);
@@ -2623,82 +3468,314 @@ impl Mobs {
             intents.extend(self.chase(index, &player_grid, wake_m, now_ms, ground));
         }
         clock.mob(MobPart::Chase);
+        self.carry_hung(now_ms);
         intents
     }
 
-    /// The awake living tree mobs whose trees gave them networked tags.
-    fn tagged_mobs(&self) -> Vec<TaggedMob> {
+    /// The moves that the falls of dead mobs wait for go on ([`TreeMind::step_last_move`]), at most
+    /// until the body goes.
+    fn step_dying(&mut self, ground: &(dyn Ground + Sync), now_ms: u64) {
+        let ai = Arc::clone(&self.ai);
+        let mut dying = std::mem::take(&mut self.dying);
+        dying.retain(|index| {
+            let mob = self.live.get_mut(index);
+            let Some(mob) = mob.filter(|mob| mob.dead_since_ms.is_some() && !mob.buried) else {
+                return false;
+            };
+            let Mind::Tree(mind) = &mut mob.mind else {
+                return false;
+            };
+            let entity = mob_entity(*index);
+            let casts = mind.step_last_move(&ai, (entity, &mut mob.position), ground, now_ms);
+            self.casts
+                .extend(casts.into_iter().map(|cast| (entity, cast)));
+            mind.plays_last_move()
+        });
+        self.dying = dying;
+    }
+
+    /// Whether mob `entity` is dead and its fall waits for the move that plays.
+    pub fn plays_last_move(&self, entity: u64) -> bool {
+        self.tree(entity).is_some_and(TreeMind::plays_last_move)
+    }
+
+    /// The awake living tree mobs, and the tagged objects.
+    fn near_mobs(&self) -> Vec<NearMob> {
         self.awake
             .iter()
             .filter_map(|index| {
                 let mob = self.live.get(index)?;
-                let mind = mob.tree().filter(|mind| !mind.nw_tags().is_empty())?;
-                (mob.dead_since_ms.is_none() && !mob.health.is_dead()).then(|| TaggedMob {
+                let mind = mob.tree()?;
+                (mob.dead_since_ms.is_none() && !mob.health.is_dead()).then(|| NearMob {
                     entity: mob_entity(*index),
                     position: mob.position,
                     tags: mind.nw_tags().to_vec(),
+                    is_object: false,
+                    in_combat: mind.target().is_some(),
+                    health_share: health_share(mob),
                 })
             })
-            .chain(self.marks.iter().cloned())
+            .chain(self.near_objects())
             .collect()
     }
 
-    /// The level has the tagged points `marks` (tag, place): objects without a body that a
-    /// boss's tree looks for by their tag and walks to. A tag no tree names is left out.
-    pub fn set_marks(&mut self, marks: &[(&str, Position)]) {
-        self.marks = (FIRST_MARK..)
-            .zip(marks)
-            .filter_map(|(entity, (tag, position))| {
-                Some(TaggedMob {
-                    entity,
-                    position: *position,
-                    tags: vec![self.ai.data().name_id(tag)?],
-                })
-            })
-            .collect();
-    }
-
-    /// The tree of living mob `entity`.
+    /// The tree of living mob `entity`, at death's door too.
     pub fn tree_mut(&mut self, entity: u64) -> Option<&mut TreeMind> {
-        let mob = self.live.get_mut(&spawn_index(entity)?)?;
-        if mob.dead_since_ms.is_some() || mob.health.is_dead() {
-            return None;
-        }
-        match &mut mob.mind {
+        let index = spawn_index(entity).filter(|index| self.is_alive(*index))?;
+        match &mut self.live.get_mut(&index)?.mind {
             Mind::Tree(mind) => Some(mind),
             Mind::Chase(_) | Mind::Still => None,
         }
     }
 
     /// Another mob's tree runs the slice triggers named `trigger` on mob `target`
-    /// (`TriggerRemoteEntity`): each goes to the clients that show `target` as a 3135.
-    fn trigger_remote(&mut self, target: u64, trigger: NameId) {
+    /// (`TriggerRemoteEntity`): each goes to the clients that show `target` as a 3135, and the
+    /// signal goes to the slice of `target` ([`Mobs::take_signals`]).
+    fn trigger_remote(&mut self, sender: u64, target: u64, trigger: NameId) {
         let name = self.ai.name(trigger);
-        let found: Vec<SliceTriggerRef> = self
-            .live
-            .get(&spawn_index(target).unwrap_or(u32::MAX))
-            .and_then(Mob::tree)
+        let found = self.slice_triggers_of(target, name);
+        self.signals.push(RemoteSignal {
+            sender,
+            target,
+            name: name.to_owned(),
+            told: !found.is_empty(),
+            dying: false,
+        });
+        self.triggers
+            .extend(found.into_iter().map(|trigger| (target, trigger)));
+    }
+
+    /// the triggers `name` of the slice of mob `mob`
+    fn slice_triggers_of(&self, mob: u64, name: &str) -> Vec<SliceTriggerRef> {
+        self.mind(mob)
             .and_then(|mind| self.ai.arch(mind.archetype()))
             .map(|arch| {
                 arch.triggers_named(name, |id| self.ai.name(id))
                     .copied()
                     .collect()
             })
-            .unwrap_or_default();
-        if found.is_empty() {
-            tracing::debug!(
-                target,
-                trigger = name,
-                "remote trigger of no slice component"
-            );
-        }
-        self.triggers
-            .extend(found.into_iter().map(|trigger| (target, trigger)));
+            .unwrap_or_default()
     }
 
-    /// The status effects the sim holds on each mob, for the mobs' next tick.
-    pub fn set_held_effects(&mut self, held: FxHashMap<u64, HeldEffects>) {
-        self.held = held;
+    /// the script of a fight runs the triggers `name` of the slice of mob `mob`, as its missing tree
+    /// does
+    pub fn run_slice_triggers(&mut self, mob: u64, name: &str) {
+        let found = self.slice_triggers_of(mob, name);
+        self.run_own_triggers(mob, found, false);
+    }
+
+    /// `from` ran `triggers` of its own slice (`TriggerEntity`): each goes to the clients that show
+    /// it as a 3135, and each name goes one time to its slice ([`Mobs::take_signals`]); `dying`: its
+    /// death did it
+    fn run_own_triggers(&mut self, from: u64, triggers: Vec<SliceTriggerRef>, dying: bool) {
+        let first = self.signals.len();
+        for trigger in &triggers {
+            let name = self.ai.name(trigger.name);
+            let mut sent = self.signals[first..].iter();
+            if !sent.any(|signal| signal.name.eq_ignore_ascii_case(name)) {
+                self.signals.push(RemoteSignal {
+                    sender: from,
+                    target: from,
+                    name: name.to_owned(),
+                    told: true,
+                    dying,
+                });
+            }
+        }
+        self.triggers
+            .extend(triggers.into_iter().map(|trigger| (from, trigger)));
+    }
+
+    /// what the deaths do that is due by `now_ms` happens, while the body is there
+    fn run_deaths(&mut self, ground: &(dyn Ground + Sync), now_ms: u64) {
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.death_runs)
+            .into_iter()
+            .partition(|own| own.at_ms <= now_ms);
+        self.death_runs = later;
+        for own in due {
+            if self.died_ms(own.mob) != Some(own.died_ms) {
+                continue;
+            }
+            match own.deed {
+                DeathDeed::Trigger(trigger) => self.run_own_triggers(own.mob, vec![trigger], true),
+                DeathDeed::Thing(thing) => {
+                    let order = ThingOrder::of(thing, (own.mob, own.mob), true);
+                    self.thing_orders.push(order);
+                }
+                DeathDeed::Creature(creature) => {
+                    self.bring_creature(own.mob, creature, ground, now_ms);
+                }
+            }
+        }
+    }
+
+    /// Solids in `area` of `ground` turned (a gate, a bridge, a wall, a door): the mobs whose ways
+    /// they may change look again ([`TreeMind::look_at_way_again`]), and none stays in the air
+    /// where its floor went ([`Self::land_again`]). Every other mob keeps what it knows.
+    pub fn solids_turned(&mut self, ground: &dyn Ground, area: &Bounds) {
+        let near: Vec<u32> = self
+            .live
+            .iter()
+            .filter(|(_, mob)| {
+                mob.grounded
+                    && mob.tree().map_or_else(
+                        || stood_on(mob.position, area),
+                        |mind| mind.is_near_turn(mob.position, area),
+                    )
+            })
+            .map(|(index, _)| *index)
+            .collect();
+        for index in near {
+            if let Some(Mob {
+                mind: Mind::Tree(mind),
+                ..
+            }) = self.live.get_mut(&index)
+            {
+                mind.look_at_way_again(area);
+            }
+            self.land_again(index, ground, area);
+        }
+    }
+
+    /// Mob `index` stands on the floor when the solid of `area` under it went. A body falls at most
+    /// [`MAX_STEP_DOWN_M`] on its way: under a deeper drop there is no way back, so a mob out of a
+    /// fight stands at its home again, as after its reset, and so does one with no floor at all
+    /// under it. Our choice: about 390 times a bridge, a platform or a stair went in 1,473 retail
+    /// recordings, and no mob stood on one of them.
+    fn land_again(&mut self, index: u32, ground: &dyn Ground, area: &Bounds) {
+        let home = self.spawn_of(index).map(position_of);
+        let Some(mob) = self.live.get_mut(&index) else {
+            return;
+        };
+        let feet = mob.position;
+        if !stood_on(feet, area) {
+            return;
+        }
+        let floor = ground.floor_at(feet.x, feet.y, feet.z);
+        if floor.is_some_and(|floor| floor >= feet.z) {
+            return;
+        }
+        let is_deep = floor.is_none_or(|floor| feet.z - floor > MAX_STEP_DOWN_M);
+        let goes_home =
+            is_deep && mob.dead_since_ms.is_none() && (floor.is_none() || mob.target().is_none());
+        mob.position = match home.filter(|_| goes_home) {
+            Some(home) => placed(ground, home),
+            None if is_deep => placed_below(ground, feet),
+            None => Position {
+                z: height_after_move(ground, feet),
+                ..feet
+            },
+        };
+        if let Mind::Tree(mind) = &mut mob.mind {
+            mind.leave_way();
+        }
+    }
+
+    /// steps `mind`, the mind of the walking thing `number` at `at` that is no mob of this list: it
+    /// goes its way over `ground` and sees the players of `seen`
+    pub fn step_apart(
+        &self,
+        mind: &mut TreeMind,
+        (number, at): (u64, &mut Position),
+        (ground, seen): (&(dyn Ground + Sync), &[Seen]),
+        now_ms: u64,
+    ) {
+        mind.set_stealthed(self.stealthed.clone());
+        mind.set_downed(self.downed.clone());
+        let around = Surroundings {
+            now_ms,
+            seen,
+            ground,
+            health_share: 1.0,
+            entity: number,
+            mobs: &[],
+            held: None,
+            paths: None,
+        };
+        mind.step(&self.ai, at, &around);
+    }
+
+    /// The players whose level changes how far a mob sees them, with their levels, and the
+    /// changes; a player left out is seen as far as the mob's own sight goes.
+    pub fn set_player_levels(
+        &mut self,
+        levels: impl IntoIterator<Item = (u64, u32)>,
+        changes: &SightLevels,
+    ) {
+        self.player_levels.clear();
+        self.player_levels.extend(levels);
+        if self.sight_levels != *changes {
+            self.sight_levels.clone_from(changes);
+        }
+    }
+
+    /// The mobs whose trees took them out of the world since the last call.
+    pub fn take_leaving(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.leaving)
+    }
+
+    /// Whether mob `entity` was spawned by the tree of another mob.
+    pub fn is_summoned(&self, entity: u64) -> bool {
+        spawn_index(entity).is_some_and(|index| self.summoned.contains_key(&index))
+    }
+
+    /// The players that are stealthed now: a mob notices them from nearer
+    /// ([`TreeMind::set_stealthed`]).
+    pub fn set_stealthed(&mut self, players: Vec<u64>) {
+        self.stealthed = players;
+    }
+
+    /// the players at death's door now, and the dead ones: a mob ends a player who is down when
+    /// nobody else is there, a boss whose foes are all down wins ([`TreeMind::set_downed`], [`TreeMind::set_dead_target`])
+    pub fn set_fallen(&mut self, downed: Vec<u64>, dead: Vec<Seen>) {
+        self.downed = downed;
+        self.dead = dead;
+    }
+
+    /// The status effects the sim holds on each mob whose effects changed, for the mobs' next
+    /// tick; `None` for a mob that holds none any more.
+    pub fn set_held_effects(
+        &mut self,
+        changed: impl IntoIterator<Item = (u64, Option<HeldEffects>)>,
+    ) {
+        for (mob, held) in changed {
+            match held {
+                Some(held) => self.held.insert(mob, held),
+                None => self.held.remove(&mob),
+            };
+            self.multiply_health(mob);
+        }
+    }
+
+    /// Whether the run's mutation looked at mob `entity` in this life.
+    pub fn is_mutated(&self, entity: u64) -> bool {
+        self.get(entity)
+            .is_some_and(|mob| mob.mutated_health.is_some())
+    }
+
+    /// The run's mutation adds `health` times its plain max health to mob `entity`, and its hits do
+    /// `damage` times as much.
+    pub fn mutate(&mut self, entity: u64, health: f64, damage: f64) {
+        if let Some(mob) = self.get_mut(entity) {
+            mob.mutated_health = Some(health);
+            mob.attack.damage_mod *= damage;
+            self.multiply_health(entity);
+        }
+    }
+
+    /// The max health of mob `entity`: the shares of the mutation and of its effects add up
+    /// (Observed: 2.75 and 4.75 for a buff of 0.25 in runs of 2.5 and 4.5). A dead mob keeps its
+    /// last one.
+    fn multiply_health(&mut self, entity: u64) {
+        let of_effects = self
+            .held
+            .get(&entity)
+            .map_or(0.0, |held| held.max_health_mod);
+        if let Some(mob) = self.get_mut(entity).filter(|mob| !mob.health.is_dead()) {
+            let of_mutation = mob.mutated_health.unwrap_or_default();
+            mob.health
+                .set_multiplier(stat_multiplier(1.0 + of_mutation + of_effects));
+        }
     }
 
     /// The mobs whose mind waits from the next tick on, in place of the last set: each stands
@@ -2707,10 +3784,151 @@ impl Mobs {
         self.standing_by = mobs;
     }
 
-    /// The status effects the mobs' trees put on them (`true`) or took off since the last call:
-    /// (mob, effect id, put on).
-    pub fn take_status_changes(&mut self) -> Vec<(u64, String, bool)> {
+    /// The status effects the mobs' trees put on them or took off since the last call: (mob,
+    /// effect id, its change).
+    pub fn take_status_changes(&mut self) -> Vec<(u64, String, EffectChange)> {
         std::mem::take(&mut self.status_changes)
+    }
+
+    /// The beams the trees switched since the last call: (mob or object, order).
+    pub fn take_beam_orders(&mut self) -> Vec<(u64, BeamOrder)> {
+        std::mem::take(&mut self.beam_orders)
+    }
+
+    /// The places the mobs' trees shot at since the last call: (mob, place).
+    pub fn take_launch_orders(&mut self) -> Vec<(u64, Position)> {
+        std::mem::take(&mut self.launch_orders)
+    }
+
+    /// the things that the trees made since the last call
+    pub fn take_thing_orders(&mut self) -> Vec<ThingOrder> {
+        std::mem::take(&mut self.thing_orders)
+    }
+
+    /// the things whose clip ended since the last call: the mob, and the asset of the slice
+    pub fn take_let_go(&mut self) -> Vec<LetGo> {
+        std::mem::take(&mut self.let_go)
+    }
+
+    /// the fight of mob `entity` is over without its death
+    pub fn end_reset(&mut self, entity: u64) {
+        self.reset.push(entity);
+    }
+
+    /// whether `entity` is `mob`, or a tree of `mob` made it, also through the ones it made
+    pub fn comes_from(&self, entity: u64, mob: u64) -> bool {
+        let maker = |&made: &u64| {
+            let summoned = spawn_index(made).and_then(|index| self.summoned.get(&index));
+            summoned
+                .map(|summoned| summoned.owner)
+                .or_else(|| self.objects.get(&made)?.owner)
+        };
+        std::iter::successors(Some(entity), maker)
+            .take(MAKERS_MOST)
+            .any(|one| one == mob)
+    }
+
+    /// a mob as the first of the spawn list, of index `index`, that the tree of `owner` made
+    #[cfg(test)]
+    pub fn make_helper(&mut self, index: u32, owner: u64) -> u64 {
+        let spawn = self.spawns.first().expect("a spawn").clone();
+        let mob = self.make(index, &spawn, None).expect("a mob");
+        self.enter(index, mob);
+        let summoned = Summoned {
+            owner,
+            spawn,
+            asset: [0; ASSET_ID_LEN],
+            stands_up_until_ms: None,
+            goes_ms: None,
+            stood_up: false,
+            killed: false,
+            hang: None,
+        };
+        self.summoned.insert(index, summoned);
+        mob_entity(index)
+    }
+
+    /// the mobs whose reset ended since the last call
+    pub fn take_reset(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.reset)
+    }
+
+    /// The launcher of the slice of mob or object `entity`, when it runs a tree.
+    pub fn launcher(&self, entity: u64) -> Option<&Launcher> {
+        self.ai
+            .arch(self.mind(entity)?.archetype())?
+            .launcher
+            .as_ref()
+    }
+
+    /// The beam `name` of the slice of mob or object `entity`, when it runs a tree.
+    pub fn beam(&self, entity: u64, name: NameId) -> Option<&Beam> {
+        self.beams(entity).iter().find(|beam| beam.name == name)
+    }
+
+    /// Mob `entity` has no health left at `now_ms`: whether it goes to death's door and does not
+    /// die yet. Only one does whose tree reads its vitals state and whose vitals row gives the
+    /// door a time.
+    pub fn knock_down(&mut self, entity: u64, now_ms: u64) -> bool {
+        let Some(index) = spawn_index(entity) else {
+            return false;
+        };
+        if self.doors.contains_key(&index) {
+            return false;
+        }
+        let door_ms = self
+            .vitals_of(entity)
+            .and_then(|vitals| self.data.mob_type(vitals))
+            .map_or(0, |kind| kind.door_ms);
+        let ai = Arc::clone(&self.ai);
+        let Some(mob) = self.live.get_mut(&index) else {
+            return false;
+        };
+        let at = mob.position;
+        let Mind::Tree(mind) = &mut mob.mind else {
+            return false;
+        };
+        if door_ms == 0 || !ai.asks_for_door(mind.archetype()) {
+            return false;
+        }
+        self.doors.insert(index, now_ms.saturating_add(door_ms));
+        mind.enter_door(&ai, at, now_ms);
+        true
+    }
+
+    /// Whether mob `entity` is at death's door.
+    pub fn at_door(&self, entity: u64) -> bool {
+        spawn_index(entity).is_some_and(|index| self.doors.contains_key(&index))
+    }
+
+    /// The doors whose time is over end in the death of their mob, asleep or not.
+    fn end_doors(&mut self, now_ms: u64) {
+        // a mob that left takes its door with it
+        let live = &self.live;
+        self.doors.retain(|index, _| live.get(index).is_some());
+        let over = self.doors.iter().filter(|(_, until)| now_ms >= **until);
+        let death = DeathActivity {
+            after_s: None,
+            clears_credit: false,
+        };
+        self.own_deaths
+            .extend(over.map(|(index, _)| (mob_entity(*index), death)));
+    }
+
+    /// the mobs that stood up from death's door since the last call
+    pub fn take_risen(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.risen)
+    }
+
+    /// The mobs that a move of theirs killed since the last call, but no held one that found no way
+    /// home.
+    pub fn take_own_deaths(&mut self) -> Vec<(u64, DeathActivity)> {
+        std::mem::take(&mut self.own_deaths)
+    }
+
+    /// the hits of mobs on themselves since the last call: (mob, (damage table, row))
+    pub fn take_self_hits(&mut self) -> Vec<(u64, (String, String))> {
+        std::mem::take(&mut self.self_hits)
     }
 
     /// The spells the mobs' `CAGE-CastSpell` clips cast since the last call: (mob, cast).
@@ -2718,43 +3936,109 @@ impl Mobs {
         std::mem::take(&mut self.casts)
     }
 
-    /// Respawns the dead world and GM mobs whose respawn time came; on a sim whose world mobs do
-    /// not respawn ([`CombatSettings::world_mobs_respawn`]) the GM mobs only.
-    fn respawn_due(&mut self, now_ms: u64) {
-        let due: Vec<u32> = self
+    /// Respawns the dead world and GM mobs whose time came ([`comeback`]) with the players
+    /// `players` (`player_grid` holds them by place), but no held one ([`Mobs::hold_gm`]); on a
+    /// sim whose world mobs do not respawn ([`CombatSettings::world_mobs_respawn`]) the GM mobs
+    /// only. Looks one time in each [`RESPAWN_LOOK_MS`].
+    fn respawn_due(&mut self, players: &[Seen], player_grid: &PlayerGrid, now_ms: u64) {
+        let look = Some(now_ms / RESPAWN_LOOK_MS);
+        if std::mem::replace(&mut self.respawn_look, look) == look {
+            return;
+        }
+        let dead: Vec<(u32, u64)> = self
             .live
             .iter()
-            .filter(|(index, mob)| {
+            .filter(|(index, _)| {
                 !self.personal.contains_key(index)
                     && !self.summoned.contains_key(index)
+                    && !self.gm_held.contains(index)
                     && (self.world_mobs_respawn || self.gm.contains_key(index))
-                    && mob.dead_since_ms.is_some_and(|since| {
-                        now_ms.saturating_sub(since) >= self.respawn_ms_of(**index)
-                    })
             })
-            .map(|(index, _)| *index)
+            .filter_map(|(index, mob)| Some((*index, mob.dead_since_ms?)))
             .collect();
+        let places: Vec<Position> = players.iter().map(|player| player.position).collect();
+        self.zone_visits.look(&self.refresh_zones, &places, now_ms);
+        let mut waiting = Vec::with_capacity(dead.len());
+        for (index, died_ms) in dead {
+            let Some(place) = self.spawn_of(index).map(position_of) else {
+                continue;
+            };
+            let comeback = self.comeback_of(index);
+            let zone_emptied = self.spawner_of(index).is_some_and(|spawner| {
+                self.zone_visits
+                    .emptied((spawner, died_ms), &self.refresh_zones, now_ms)
+            });
+            let Some(mob) = self.live.get_mut(&index) else {
+                continue;
+            };
+            if player_grid
+                .near(place)
+                .any(|(_, player)| player.distance(place) <= comeback::NEAR_M)
+            {
+                mob.visited_ms = now_ms;
+            }
+            waiting.push(Waiting {
+                index,
+                place,
+                died_ms,
+                visited_ms: mob.visited_ms,
+                zone_emptied,
+                comeback,
+            });
+        }
+        let due = comeback::due(&waiting, now_ms);
         for index in due {
             let Some(spawn) = self.spawn_of(index).cloned() else {
                 continue;
             };
+            if spawn
+                .luck
+                .is_some_and(|luck| !throw_succeeds(luck, index.into(), now_ms))
+            {
+                continue;
+            }
             if let Some(mut mob) = self.make_world(index, &spawn) {
                 mob.awake = self.awake.contains(&index);
-                self.live.insert(index, mob);
+                self.enter(index, mob);
                 self.respawned.push(mob_entity(index));
             }
         }
     }
 
-    /// The respawn time of spawn `index`: its design override's, else its structure spawner's
-    /// ([`Mobs::set_structure_boxes`]), else the sim's.
-    fn respawn_ms_of(&self, index: u32) -> u64 {
-        self.overrides
+    /// What spawn `index` waits for when it is dead: its design override's time, else its
+    /// structure spawner's ([`Mobs::set_structure_boxes`]), else the time to its next throw when it
+    /// has a luck, else the rule of its spawner.
+    ///
+    /// An emptied zone does not shorten the time to a throw: the mirage elk's spawner has
+    /// `m_ignoreCooldownOverride` (Observed, its slice; that it means this is Inferred from the name).
+    fn comeback_of(&self, index: u32) -> Comeback {
+        let own_ms = self
+            .overrides
             .get(index as usize)
             .and_then(Option::as_ref)
             .and_then(|overrides| overrides.respawn_ms)
-            .or_else(|| self.structures.get(&index)?.respawn_ms)
-            .unwrap_or(self.respawn_ms)
+            .or_else(|| self.structures.get(&index)?.respawn_ms);
+        if let Some(own_ms) = own_ms {
+            return Comeback::After(own_ms);
+        }
+        if let Some(luck) = self.spawn_of(index).and_then(|spawn| spawn.luck) {
+            return Comeback::After(ms_of_s(luck.again_s));
+        }
+        let creature_type = self
+            .spawn_of(index)
+            .and_then(|spawn| self.data.mob_type(spawn.vitals_id))
+            .and_then(|kind| kind.creature_type.as_deref());
+        Comeback::of(
+            creature_type,
+            self.spawner_of(index),
+            &self.refresh_zones,
+            self.respawn_ms,
+        )
+    }
+
+    /// The respawn times of the spawner of spawn `index`.
+    fn spawner_of(&self, index: u32) -> Option<&SpawnerRespawn> {
+        self.spawn_of(index)?.respawn.as_ref()
     }
 
     /// Wakes the mobs near the players that moved far enough since their last scan.
@@ -2808,6 +4092,12 @@ impl Mobs {
         {
             return;
         }
+        if let Some(owner) = self.owner_of_hung(index) {
+            if !self.is_awake(owner) {
+                self.doze(index);
+            }
+            return;
+        }
         let away = self.live.get(&index).is_some_and(|mob| {
             mob.dead_since_ms.is_none()
                 && self.spawn_of(index).is_some_and(|spawn| {
@@ -2824,15 +4114,26 @@ impl Mobs {
         if now_ms.saturating_sub(mob.near_ms) < self.sleep_after_ms {
             return;
         }
-        if mob.returning(&self.ai) {
+        // our choice, what retail does is Unknown: a mob left at a long door stands new, as one
+        // that walks home. nothing else ends a door of hours when the players are gone
+        let long_door = self
+            .doors
+            .get(&index)
+            .is_some_and(|until| until.saturating_sub(now_ms) > STRANDED_MS);
+        if long_door || mob.returning(&self.ai) {
             self.make_anew_at_home(index);
             return;
         }
+        self.doze(index);
+        self.unsummon(index);
+    }
+
+    /// Mob `index` thinks no more until it wakes.
+    fn doze(&mut self, index: u32) {
         if let Some(mob) = self.live.get_mut(&index) {
             mob.awake = false;
             self.awake.remove(&index);
             self.slept.push(mob_entity(index));
-            self.unsummon(index);
         }
     }
 
@@ -2846,6 +4147,20 @@ impl Mobs {
         if stranded {
             self.make_anew_at_home(index);
         }
+    }
+
+    /// Whether a move that kills mob `index` with its credit cleared is a held mob's
+    /// ([`Mobs::hold_gm`]) end after a failed way home (`Despawn`): it has no target. It then
+    /// comes anew at its spawn, as after a reset. Unknown: how a retail encounter takes such a
+    /// death (no recording shows it, and the client's `SliceDestroyedObjective` has no code that
+    /// counts). As a death it would end a stage as won after a wipe. A loot goblin at the end of
+    /// its life has a target: it dies.
+    fn fails_way_home(&self, index: u32) -> bool {
+        self.gm_held.contains(&index)
+            && self
+                .live
+                .get(&index)
+                .is_some_and(|mob| mob.target().is_none())
     }
 
     /// Makes the mobs whose leash reset does not get them home anew at their spawns
@@ -2894,24 +4209,37 @@ impl Mobs {
 
     /// Makes mob `index` anew at its spawn, asleep.
     fn make_anew_at_home(&mut self, index: u32) {
-        let Some(spawn) = self.spawn_of(index).cloned() else {
-            return;
-        };
-        // The same mob comes home: it keeps its look.
-        let look = self.asset(mob_entity(index));
-        if let Some(mob) = self.make(index, &spawn, look) {
-            tracing::debug!(mob = mob_entity(index), "mob made anew at its spawn");
-            self.live.insert(index, mob);
+        if self.make_anew(index) {
+            if let Some(mob) = self.live.get_mut(&index) {
+                mob.awake = false;
+            }
             self.awake.remove(&index);
-            self.respawned.push(mob_entity(index));
             self.unsummon(index);
         }
     }
 
+    /// Makes mob `index` anew at its spawn, awake as it was; `false` without its spawn or rows.
+    fn make_anew(&mut self, index: u32) -> bool {
+        let Some(spawn) = self.spawn_of(index).cloned() else {
+            return false;
+        };
+        // The same mob comes home: it keeps its look.
+        let look = self.asset(mob_entity(index));
+        let Some(mut mob) = self.make(index, &spawn, look) else {
+            return false;
+        };
+        tracing::debug!(mob = mob_entity(index), "mob made anew at its spawn");
+        mob.awake = self.awake.contains(&index);
+        self.enter(index, mob);
+        self.respawned.push(mob_entity(index));
+        self.end_reset(mob_entity(index));
+        true
+    }
+
     /// The mobs that took a target this tick share it with the mobs of their slice's group aggro
-    /// (the slice's `m_groupAggroDistance` and `m_groupAggroShareCap`: the boar's 20 m and 5;
-    /// Inferred: awake tree mobs without a target within that distance take the same target, up
-    /// to the cap).
+    /// (the slice's `m_groupAggroDistance` and `m_groupAggroShareCap`; Inferred: awake tree mobs
+    /// without a target within that distance take the same target, up to the cap), of the classes
+    /// that its call reaches ([`nw_ai::data::Archetype::calls`]).
     fn share_aggro(&mut self, acquired: &[(u32, u64)], now_ms: u64) {
         if acquired.is_empty() {
             return;
@@ -2942,10 +4270,11 @@ impl Mobs {
             return;
         };
         for &(index, target) in acquired {
-            let Some((at, distance_m, cap)) = self.live.get(&index).and_then(|mob| {
+            let Some((at, caller, distance_m, cap)) = self.live.get(&index).and_then(|mob| {
                 let arch = self.ai.arch(mob.tree()?.archetype())?;
                 Some((
                     mob.position,
+                    arch,
                     arch.group_aggro_distance?,
                     arch.group_aggro_cap?,
                 ))
@@ -2957,12 +4286,12 @@ impl Mobs {
                 .filter(|(other, _)| *other != index)
                 .filter_map(|(other, _)| {
                     let mob = self.live.get(&other).filter(|mob| mob.awake)?;
-                    // A mob on another floor is as far as it is.
-                    let distance = mob
-                        .position
-                        .horizontal_distance(at)
-                        .hypot(mob.position.z - at.z);
-                    (distance <= distance_m).then_some((other, distance))
+                    let distance = mob.position.horizontal_distance(at);
+                    let hears = || {
+                        let arch = self.ai.arch(mob.tree()?.archetype())?;
+                        Some(caller.calls(arch))
+                    };
+                    (distance <= distance_m && hears() == Some(true)).then_some((other, distance))
                 })
                 .collect();
             // The nearest first.
@@ -2989,7 +4318,7 @@ impl Mobs {
     fn chase(
         &mut self,
         index: u32,
-        players: &SpatialGrid<u64>,
+        players: &PlayerGrid,
         wake_m: f32,
         now_ms: u64,
         ground: &dyn Ground,
@@ -3008,8 +4337,8 @@ impl Mobs {
         let seen: Vec<Seen> = players
             .near(at)
             .filter(|(_, position)| position.horizontal_distance(at) <= wake_m)
-            .filter(|(entity, _)| !personal.held && personal.owner == *entity)
-            .map(|(entity, position)| Seen { entity, position })
+            .map(seen_of)
+            .filter(|seen| !personal.held && personal.owner == seen.entity)
             .collect();
         let Mind::Chase(brain) = &mut mob.mind else {
             return None;
@@ -3027,7 +4356,7 @@ impl Mobs {
                 };
             }
             BrainAction::Home => {
-                mob.position = position_of(&personal.spawn);
+                mob.position = placed(ground, position_of(&personal.spawn));
                 mob.health.refill();
             }
             BrainAction::None => {}
@@ -3062,6 +4391,19 @@ impl Mobs {
         None
     }
 
+    /// Whether a hit on mob `index` counts: none does on a dead one, on one that takes no hits now
+    /// ([`Mobs::set_invulnerable`]) or on one in a leash reset.
+    fn takes_hits(&self, index: u32) -> bool {
+        self.stands_to_hits(index) && !self.invulnerable.contains_key(&index)
+    }
+
+    /// whether mob `index` lives and is not in a leash reset
+    fn stands_to_hits(&self, index: u32) -> bool {
+        self.live.get(&index).is_some_and(|mob| {
+            mob.dead_since_ms.is_none() && !mob.health.is_dead() && !mob.returning(&self.ai)
+        })
+    }
+
     /// `attacker` at `from` hit mob `entity` with `threat` at `now_ms`: whether the hit counts
     /// (a mob in a leash reset or dead takes none). It wakes.
     pub fn hurt(
@@ -3072,19 +4414,30 @@ impl Mobs {
         threat: u64,
         now_ms: u64,
     ) -> bool {
+        self.invulnerable(entity).is_none()
+            && self.hurt_through_shield(entity, attacker, from, threat, now_ms)
+    }
+
+    /// [`Mobs::hurt`] by a hit that lands on a mob that takes no hits now too
+    /// ([`nw_content::combat::AttackRow::ignores_shields`])
+    pub fn hurt_through_shield(
+        &mut self,
+        entity: u64,
+        attacker: u64,
+        from: Position,
+        threat: u64,
+        now_ms: u64,
+    ) -> bool {
         let Some(index) = spawn_index(entity) else {
             return false;
         };
+        if !self.stands_to_hits(index) {
+            return false;
+        }
         let ai = Arc::clone(&self.ai);
         let Some(mob) = self.live.get_mut(&index) else {
             return false;
         };
-        if mob.dead_since_ms.is_some()
-            || mob.health.is_dead()
-            || self.invulnerable.contains_key(&index)
-        {
-            return false;
-        }
         let counts = match &mut mob.mind {
             Mind::Tree(mind) => mind.hurt(&ai, attacker, from, threat),
             Mind::Chase(brain) => brain.hurt(attacker, threat, now_ms),
@@ -3093,15 +4446,35 @@ impl Mobs {
         if counts {
             mob.awake = true;
             self.awake.insert(index);
+            // a hit on what hangs on a mob starts the fight of the mob
+            if let Some(owner) = self.owner_of_hung(index)
+                && self.target(owner).is_none()
+                && self.invulnerable(owner).is_none()
+            {
+                self.provoke(owner, attacker, now_ms);
+            }
         }
         counts
     }
 
-    /// The dead world and GM mobs whose corpse is still shown, with when they died.
+    /// `attacker` taunts mob `entity` until `until_ms` ([`nw_sim_core::Threat::taunt`]).
+    pub fn taunt(&mut self, entity: u64, attacker: u64, threat: (u64, f64), until_ms: u64) {
+        let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index));
+        match mob.map(|mob| &mut mob.mind) {
+            Some(Mind::Tree(mind)) => mind.taunt(attacker, threat, until_ms),
+            Some(Mind::Chase(brain)) => brain.taunt(attacker, threat, until_ms),
+            Some(Mind::Still) | None => {}
+        }
+    }
+
+    /// The dead world and GM mobs whose corpse is still shown, with when they died. what hangs on a
+    /// mob goes with the body of that.
     pub fn corpses(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.live.iter().filter_map(|(index, mob)| {
             let died_ms = mob.dead_since_ms.filter(|_| !mob.buried)?;
-            (!self.personal.contains_key(index)).then(|| (mob_entity(*index), died_ms))
+            let is_free =
+                !self.personal.contains_key(index) && self.owner_of_hung(*index).is_none();
+            is_free.then(|| (mob_entity(*index), died_ms))
         })
     }
 
@@ -3110,6 +4483,13 @@ impl Mobs {
         self.live
             .get(&spawn_index(entity)?)
             .and_then(|mob| mob.dead_since_ms)
+    }
+
+    /// whether mob `entity` lives or its body is still shown
+    pub fn has_body(&self, entity: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.live.get(&index))
+            .is_some_and(|mob| !mob.buried)
     }
 
     /// The corpse of dead mob `entity` goes: it is not shown again until its respawn.
@@ -3134,20 +4514,50 @@ impl Mobs {
             return;
         };
         let ai = Arc::clone(&self.ai);
+        let mut orders = Vec::new();
+        self.doors.remove(&index);
         if let Some(mob) = self.live.get_mut(&index) {
+            self.ended.push(entity);
+            self.deaths.push((entity, now_ms));
             mob.dead_since_ms = Some(now_ms);
+            mob.visited_ms = now_ms;
             let at = mob.position;
             match &mut mob.mind {
-                Mind::Tree(mind) => mind.died(&ai, at, now_ms),
+                Mind::Tree(mind) => {
+                    let deeds = mind.death_deeds(&ai, at, now_ms, self.held.get(&entity));
+                    self.death_runs
+                        .extend(deeds.into_iter().map(|(at_ms, deed)| DeathRun {
+                            mob: entity,
+                            died_ms: now_ms,
+                            at_ms,
+                            deed,
+                        }));
+                    mind.died(&ai, at, now_ms);
+                    orders = mind.take_orders();
+                    if mind.plays_last_move() {
+                        self.dying.push(index);
+                    }
+                }
                 Mind::Chase(brain) => brain.died(),
                 Mind::Still => {}
             }
+        }
+        for order in orders {
+            self.call(entity, order);
         }
     }
 
     /// Whether mob `entity` has its block up (its tree's mind, as of its last step).
     pub fn blocking(&self, entity: u64) -> bool {
         self.tree(entity).is_some_and(TreeMind::blocking)
+    }
+
+    /// The cells of vitals row `vitals_id` that a first vitals state carries.
+    pub fn card_vitals(&self, vitals_id: u32) -> CardVitals {
+        self.data
+            .mob_type(vitals_id)
+            .unwrap_or(&MobType::PLAIN)
+            .card_vitals
     }
 
     /// The guard of mob `entity`, when it can block.
@@ -3160,9 +4570,27 @@ impl Mobs {
         self.tree(entity).and_then(TreeMind::guard_stamina)
     }
 
+    /// Whether the action of swing `swing` of mob `entity` still plays
+    /// ([`TreeMind::plays_swing`]).
+    pub fn plays_swing(&self, entity: u64, swing: u32) -> bool {
+        self.tree(entity)
+            .is_some_and(|tree| tree.plays_swing(swing))
+    }
+
     /// Where mob `entity` faces (its tree's yaw: forward is `(-sin, cos)`).
     pub fn facing(&self, entity: u64) -> Option<f32> {
         self.tree(entity).map(TreeMind::yaw)
+    }
+
+    /// whether the collision of mob `entity` with characters was off at `at_ms`, a moment ago, or
+    /// is never on ([`CreatureBody::passes_players`])
+    pub fn passed_bodies(&self, entity: u64, at_ms: u64) -> bool {
+        self.tree(entity)
+            .is_some_and(|mind| mind.passed_bodies(at_ms))
+            || self
+                .bodies
+                .of(self.vitals_of(entity), self.asset(entity))
+                .passes_players
     }
 
     /// Mob `entity` can block with guard `guard` (a test's mob of a type without one).
@@ -3188,7 +4616,8 @@ impl Mobs {
 
     /// An unblocked hit of stagger `stagger` from `from` (the attacker's position, when known)
     /// lands on mob `entity` at `now_ms`, with the status effects the sim holds on it
-    /// ([`TreeMind::grit_hit`]).
+    /// ([`TreeMind::grit_hit`]). One that counts ([`Mobs::takes_hits`]) may start a move of the mob
+    /// ([`TreeMind::start_hit_move`]).
     pub fn grit_hit(
         &mut self,
         entity: u64,
@@ -3196,34 +4625,92 @@ impl Mobs {
         from: Option<Position>,
         now_ms: u64,
     ) -> Option<GritHit> {
+        let index = spawn_index(entity)?;
+        let starter = from.filter(|_| self.takes_hits(index));
         let ai = Arc::clone(&self.ai);
         let held = self.held.get(&entity);
-        let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index))?;
+        let mob = self.live.get_mut(&index)?;
         let Mind::Tree(mind) = &mut mob.mind else {
             return None;
         };
-        mind.grit_hit(&ai, (mob.position, from), now_ms, stagger, held)
+        let grit = mind.grit_hit(&ai, (mob.position, from), now_ms, stagger, held);
+        if let Some(from) = starter.filter(|_| grit.is_none()) {
+            mind.start_hit_move(&ai, (mob.position, from), now_ms, held);
+        }
+        grit
     }
 
-    /// Living mob `entity` goes from its stage tag `from` to `to` at `now_ms`
-    /// ([`TreeMind::change_tag`]).
-    pub fn change_tag(&mut self, entity: u64, tags: (NameId, NameId), now_ms: u64) {
+    /// Whether the grit of mob `entity` is on at `now_ms` ([`TreeMind::grit_on`]).
+    pub fn grit_on(&self, entity: u64, now_ms: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.live.get(&index))
+            .is_some_and(|mob| match &mob.mind {
+                Mind::Tree(mind) => mind.grit_on(&self.ai, now_ms, self.held.get(&entity)),
+                _ => false,
+            })
+    }
+
+    /// Whether no hit reels mob `entity` at `now_ms` for its stagger ([`TreeMind::holds_stagger`]).
+    pub fn holds_stagger(&self, entity: u64, now_ms: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.live.get(&index))
+            .is_some_and(|mob| match &mob.mind {
+                Mind::Tree(mind) => mind.holds_stagger(&self.ai, now_ms, self.held.get(&entity)),
+                _ => false,
+            })
+    }
+
+    /// A hit reaction of mob `entity` starts at `now_ms`: `reaction` has its length, ms, and the
+    /// power level of the hit.
+    pub fn react(&mut self, entity: u64, now_ms: u64, reaction: (u64, u32)) {
         let ai = Arc::clone(&self.ai);
         if let Some(mob) = spawn_index(entity).and_then(|index| self.live.get_mut(&index))
-            && !mob.health.is_dead()
             && let Mind::Tree(mind) = &mut mob.mind
         {
-            mind.change_tag(&ai, mob.position, now_ms, tags);
+            mind.react(&ai, mob.position, now_ms, reaction);
         }
     }
 
-    /// A hit reaction of `length_ms` of mob `entity` starts at `now_ms`.
-    pub fn react(&mut self, entity: u64, now_ms: u64, length_ms: u64) {
+    /// the script of a fight calls moves of mob `entity` ([`crate::mob_ai::TreeMind::call_moves`]).
+    /// `false`: it has no tree or a name is not in its grid
+    pub fn call_moves(
+        &mut self,
+        entity: u64,
+        names: &[&str],
+        at: Option<u64>,
+        waits_and_frees: (bool, bool),
+    ) -> bool {
+        let ai = Arc::clone(&self.ai);
+        let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index));
+        match mob.map(|mob| &mut mob.mind) {
+            Some(Mind::Tree(mind)) => mind.call_moves(&ai, names, at, waits_and_frees),
+            _ => false,
+        }
+    }
+
+    /// a hit broke the thing of slice asset `asset` of mob `entity`
+    /// ([`crate::mob_ai::TreeMind::thing_broke`])
+    pub fn thing_broke(&mut self, entity: u64, asset: &[u8; ASSET_ID_LEN]) {
+        let ai = Arc::clone(&self.ai);
+        let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index));
+        if let Some(Mind::Tree(mind)) = mob.map(|mob| &mut mob.mind) {
+            mind.thing_broke(&ai, asset);
+        }
+    }
+
+    /// whether the newest call of mob `entity` ([`Self::call_moves`]) has not started
+    pub fn call_waits(&self, entity: u64) -> bool {
+        let mob = spawn_index(entity).and_then(|index| self.live.get(&index));
+        matches!(mob.map(|mob| &mob.mind), Some(Mind::Tree(mind)) if mind.call_waits())
+    }
+
+    /// the script of a fight sets or takes off the tag `name` of mob `entity`
+    pub fn set_tag(&mut self, entity: u64, name: &str, on: bool) {
         let ai = Arc::clone(&self.ai);
         if let Some(mob) = spawn_index(entity).and_then(|index| self.live.get_mut(&index))
             && let Mind::Tree(mind) = &mut mob.mind
         {
-            mind.react(&ai, mob.position, now_ms, length_ms);
+            mind.set_tag(&ai, name, on);
         }
     }
 
@@ -3245,7 +4732,17 @@ impl Mobs {
         }
     }
 
-    /// Every mob forgets `player` (it left, died or handed off).
+    /// `player` died: a mob with a pace forgets it, one with a tree keeps it while there is nobody
+    /// else ([`TreeMind::set_dead_target`])
+    pub fn player_died(&mut self, player: u64) {
+        for index in &self.awake {
+            if let Some(Mind::Chase(brain)) = self.live.get_mut(index).map(|mob| &mut mob.mind) {
+                brain.forget(player);
+            }
+        }
+    }
+
+    /// Every mob forgets `player` (it left, came back to life or handed off).
     pub fn forget(&mut self, player: u64) {
         for index in &self.awake {
             if let Some(mob) = self.live.get_mut(index) {
@@ -3269,42 +4766,23 @@ impl Mobs {
                 mob.position,
                 MobGhost {
                     health: mob.health.current(),
-                    max_health: mob.health.max(),
+                    max_health: mob.health.plain_max(),
+                    health_multiplier: mob.health.multiplier(),
                     returning: mob.returning(&self.ai),
                     vitals_id: spawn.vitals_id,
                     category_id: spawn.category_id,
                     level: spawn.level,
                     asset: self.asset(mob_entity(*index)),
+                    target: mob.target(),
                 },
             ))
         })
     }
 
-    /// How many living awake mobs are within `reach_m` of `at` on the map.
-    pub fn living_within(&self, at: Position, reach_m: f32) -> usize {
-        self.awake
-            .iter()
-            .filter_map(|index| self.live.get(index))
-            .filter(|mob| {
-                !mob.buried
-                    && mob.health.current() > 0
-                    && mob.position.horizontal_distance(at) <= reach_m
-            })
-            .count()
-    }
-
-    /// Whether the grit of mob `entity` is on at `now_ms`.
-    pub fn grit_on(&self, entity: u64, now_ms: u64) -> bool {
-        self.get(entity).is_some_and(|mob| match &mob.mind {
-            Mind::Tree(mind) => mind.has_grit(&self.ai, now_ms, self.held.get(&entity)),
-            _ => false,
-        })
-    }
-
-    /// The living mobs of [`Self::awake_states`] near `at`, by entity number with their place,
-    /// in its order: every one within [`NEAR_REACH_M`] of `at` on the map, and some farther ones.
+    /// The mobs of [`Self::awake_states`] near `at`, by entity number with their place and whether
+    /// they live, in its order: every one within [`NEAR_REACH_M`] of `at` on the map, and some farther ones.
     /// It reads the place grid, not every awake mob.
-    pub fn living_awake_near(&mut self, at: Position) -> Vec<(u64, Position)> {
+    pub fn awake_near(&mut self, at: Position) -> Vec<(u64, Position, bool)> {
         let awake = &self.awake;
         let mut near: Vec<u32> = self
             .live
@@ -3317,7 +4795,7 @@ impl Mobs {
             .filter_map(|index| {
                 let mob = self.live.get(&index).filter(|mob| !mob.buried)?;
                 self.spawn_of(index)?;
-                (mob.health.current() > 0).then_some((mob_entity(index), mob.position))
+                Some((mob_entity(index), mob.position, mob.health.current() > 0))
             })
             .collect()
     }
@@ -3434,7 +4912,7 @@ fn state_index(state: MobState) -> u8 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
 
@@ -3442,6 +4920,7 @@ mod tests {
     use nw_formats::objectstream::lowercase_crc32;
     use nw_sim_core::{Ground, MobState};
     use nw_world::WorldFile;
+    use nw_world::level_script::SpawnLuck;
     use nw_world::records::{AiBehaviour, AiProfile, SpawnAi as DesignSpawn};
 
     use super::*;
@@ -3449,13 +4928,15 @@ mod tests {
     use crate::combat::tests::test_combat;
     use crate::mob_ai::test_support::{
         TEST_ATTACK_S, TEST_COOLDOWN_S, TEST_GROUP_AGGRO_M, TEST_HIT_S, TEST_LEASH_M, TEST_MOB_ROW,
-        TEST_MOB_TABLE, TEST_REACH_M, TEST_SIGHT_M,
+        TEST_MOB_TABLE, TEST_REACH_M, TEST_SIGHT_M, buried,
     };
     use crate::mob_ai::{SliceVitals, resolve_ai};
 
     pub(super) const HEIGHT: f32 = 37.5;
     pub(super) const PLAYER: u64 = 3;
     pub(super) const TICK_MS: u64 = 33;
+    /// The most a mob waits after a cooldown: it plans once a second.
+    const NEXT_PLAN_MS: u64 = 1_000 + 2 * TICK_MS;
     const FAR_M: f32 = 5000.0;
     const MS_PER_S: f32 = 1000.0;
     pub(super) const SPAWN_X: f32 = 100.0;
@@ -3485,6 +4966,17 @@ mod tests {
         Mobs::new(spawns.into(), &test_combat())
     }
 
+    /// [`test_combat`] whose data has the row of [`TEST_LEVEL`] for `level`, too
+    fn combat_with_level(level: u32) -> CombatSettings {
+        let mut source = crate::combat::test_support::test_source();
+        let (_, row) = source.levels[0];
+        source.levels.push((level, row));
+        let mut combat = test_combat();
+        let rows = nw_content::combat::CombatRows::default();
+        combat.data = Arc::new(CombatData::build(source, &rows).expect("rows"));
+        combat
+    }
+
     pub(super) fn player_at(x: f32) -> Seen {
         Seen {
             entity: PLAYER,
@@ -3493,6 +4985,7 @@ mod tests {
                 y: ROW_Y,
                 z: HEIGHT,
             },
+            facing: None,
         }
     }
 
@@ -3630,6 +5123,7 @@ mod tests {
     fn the_open_map_leaves_out_the_encounters_it_does_not_run() {
         const SNIPER: &str = "invasion_sniper";
         const SWARMER: &str = "corruption_swarmer_dt1";
+        const EVENT_SOLDIER: &str = "season_02_event_sulfur_elemental_soldier_wave_4";
         let kill_types = KillTypes::build([
             (
                 SNIPER.to_owned(),
@@ -3638,6 +5132,10 @@ mod tests {
             (
                 SWARMER.to_owned(),
                 "Corruption_Swarmer_DT1,Hostile,Corrupted,darkness".to_owned(),
+            ),
+            (
+                EVENT_SOLDIER.to_owned(),
+                "Season_02_Event_Sulfur_Elemental_Soldier_Wave_4,Hostile".to_owned(),
             ),
             (TEST_MOB.to_owned(), "Boar,Hostile".to_owned()),
         ]);
@@ -3652,12 +5150,14 @@ mod tests {
             encounter(1.0, SWARMER),
             standing_swarmer.clone(),
             quest_boar.clone(),
+            encounter(4.0, EVENT_SOLDIER),
         ];
         let ai = [
             marked_ai(0.0),
             marked_ai(1.0),
             marked_ai(2.0),
             marked_ai(3.0),
+            marked_ai(4.0),
         ];
         let filter = |open_map| SpawnFilter {
             scripted: false,
@@ -3685,37 +5185,400 @@ mod tests {
     }
 
     #[test]
-    fn the_open_map_leaves_out_the_mobs_of_the_season_events() {
-        const WAVE: &str = "Season_02_Event_Sulfur_Elemental_Soldier_Wave_1";
-        const EGG: &str = "Season_02_EggDefend";
-        const QUEST: &str = "Season_02_BabySandworm";
-        let kill_types =
-            KillTypes::build([WAVE, EGG, QUEST].map(|id| (id.to_owned(), "Hostile".to_owned())));
-        let wave = VitalsSpawn {
-            is_encounter: true,
-            ..spawn_at(0.0, WAVE, TEST_LEVEL)
+    fn the_encounter_spawns_of_a_scripted_group_are_left_to_its_script() {
+        // The storm priest's group: the level file puts him and his six swarmers at the
+        // group's place and within 0.62 m of it; the open world script spawns them.
+        const GROUP: [f32; 3] = [7346.13, 2921.85, 61.1];
+        let at = |x: f32, is_encounter: bool| VitalsSpawn {
+            position: [x, GROUP[1], GROUP[2]],
+            is_encounter,
+            ..VitalsSpawn::default()
         };
-        let quest = spawn_at(2.0, QUEST, TEST_LEVEL);
-        let spawns = [wave, spawn_at(1.0, EGG, TEST_LEVEL), quest.clone()];
-        let ai = [marked_ai(0.0), marked_ai(1.0), marked_ai(2.0)];
-        let (kept, kept_ai) = sim_spawns(
-            &spawns,
-            &ai,
-            SpawnFilter {
-                scripted: false,
-                open_map: true,
-                kill_types: &kill_types,
-                scripted_at: &[],
-            },
-        );
-        assert_eq!(
-            &*kept,
-            &[quest][..],
-            "a quest's own mob of the season stays"
-        );
-        assert_eq!(&*kept_ai, &[marked_ai(2.0)][..]);
+        let spawns = [
+            at(GROUP[0], true),
+            at(GROUP[0] + 0.6, true),
+            // `Naga_Fire` of a world boss group
+            at(GROUP[0] + 3.0, true),
+            at(GROUP[0] + 0.6, false),
+            at(GROUP[0] + 40.0, true),
+        ];
+        let kill_types = KillTypes::default();
+        let filter = SpawnFilter {
+            scripted: false,
+            open_map: true,
+            kill_types: &kill_types,
+            scripted_at: &[GROUP],
+        };
+        let (kept, _) = sim_spawns(&spawns, &[], filter);
+        assert_eq!(&*kept, &spawns[3..]);
     }
 
+    #[test]
+    fn spawns_without_overrides_get_none() {
+        let spawns = [spawn_at(0.0, TEST_MOB, TEST_LEVEL)];
+        let kill_types = KillTypes::default();
+        let filter = SpawnFilter {
+            scripted: false,
+            open_map: true,
+            kill_types: &kill_types,
+            scripted_at: &[],
+        };
+        let (_, ai) = sim_spawns(&spawns, &[], filter);
+        assert_eq!(&*ai, &[None][..], "a level whose spawns have no design AI");
+    }
+
+    #[test]
+    fn a_tree_mob_strikes_a_player_in_reach_with_its_window_and_cooldown() {
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let player = player_at(SPAWN_X + TEST_REACH_M - 1.0);
+        let strikes = run(&mut mobs, &[player], 0, 6_000);
+        assert!(strikes.len() >= 2, "{strikes:?}");
+        let (first_ms, first) = &strikes[0];
+        assert_eq!(first.target, PLAYER);
+        assert_eq!(first.mob_move, None);
+        let strike = first.strike.as_ref().expect("a damage window");
+        assert_eq!(
+            (strike.table.as_str(), strike.row.as_str()),
+            (TEST_MOB_TABLE, TEST_MOB_ROW)
+        );
+        assert!(*first_ms >= ms(TEST_HIT_S) && *first_ms <= ms(TEST_HIT_S) + TICK_MS);
+        let gap = strikes[1].0 - first_ms;
+        let expected = ms(TEST_ATTACK_S + TEST_COOLDOWN_S);
+        assert!(
+            gap >= expected && gap <= expected + NEXT_PLAN_MS,
+            "its attack, its cooldown, then its next plan: {gap} ms"
+        );
+        assert_eq!(
+            mobs.state(mob_entity(0)),
+            Some(MobState::Chase),
+            "between swings"
+        );
+    }
+
+    #[test]
+    fn a_tree_mob_runs_on_the_ground_to_its_target_at_its_config_speed() {
+        const START_M: f32 = 15.0;
+        let mut spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        spawn.position[2] = 0.0;
+        let mut mobs = mobs(vec![spawn]);
+        mobs.set_cells(every);
+        let player = player_at(SPAWN_X + START_M);
+        let mut last = at(&mobs, 0);
+        let mut top_mps: f32 = 0.0;
+        let mut struck = None;
+        for now in (0..10_000).step_by(TICK_MS as usize) {
+            if !tick(&mut mobs, &[player], now).is_empty() {
+                struck = Some(now);
+                break;
+            }
+            let here = at(&mobs, 0);
+            // The run, not the attack's homing lunge (`mob_homing`) once it is in reach.
+            if here.horizontal_distance(player.position) > TEST_REACH_M {
+                top_mps = top_mps.max(here.horizontal_distance(last) * MS_PER_S / TICK_MS as f32);
+            }
+            last = here;
+        }
+        assert!(struck.is_some(), "it reached and struck");
+        assert!(
+            top_mps <= RUN_MAX_MPS + NEAR_ZERO_M && top_mps > RUN_MAX_MPS / 2.0,
+            "{top_mps}"
+        );
+        assert_eq!(at(&mobs, 0).z, HEIGHT, "it stands on the ground");
+        assert!(at(&mobs, 0).horizontal_distance(player.position) <= TEST_REACH_M);
+    }
+
+    /// A stun the sim holds on a tree mob keeps it where it stands and its tree still; a root
+    /// keeps it in place while its tree runs; once they end it runs to its target.
+    #[test]
+    fn a_stunned_or_rooted_tree_mob_stays_where_it_stands() {
+        const START_M: f32 = 15.0;
+        const STEPS: u64 = 30;
+        let mut spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        spawn.position[2] = 0.0;
+        let mut mobs = mobs(vec![spawn]);
+        mobs.set_cells(every);
+        let player = player_at(SPAWN_X + START_M);
+        let held = |control| {
+            FxHashMap::from_iter([(
+                mob_entity(0),
+                Some(HeldEffects {
+                    control,
+                    ..HeldEffects::default()
+                }),
+            )])
+        };
+        let start = at(&mobs, 0);
+        let mut now = 0;
+        let mut steps = |mobs: &mut Mobs| {
+            for _ in 0..STEPS {
+                tick(mobs, &[player], now);
+                now += TICK_MS;
+            }
+        };
+        mobs.set_held_effects(held(Control {
+            stunned: true,
+            ..Control::default()
+        }));
+        steps(&mut mobs);
+        let moved = |mobs: &Mobs| at(mobs, 0).horizontal_distance(start);
+        assert!(moved(&mobs) < f32::EPSILON, "stunned");
+        assert_eq!(mobs.target(mob_entity(0)), None, "its tree waits");
+        mobs.set_held_effects(held(Control {
+            no_nav: true,
+            ..Control::default()
+        }));
+        steps(&mut mobs);
+        assert!(moved(&mobs) < f32::EPSILON, "rooted");
+        assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "it thinks");
+        mobs.set_held_effects([(mob_entity(0), None)]);
+        steps(&mut mobs);
+        assert!(moved(&mobs) > 0.0, "free, it runs");
+    }
+
+    #[test]
+    fn a_mob_stands_in_the_facing_of_its_spawner() {
+        const SPAWNER_RAD: f32 = -2.0;
+        let mut mobs = mobs(vec![VitalsSpawn {
+            yaw_rad: SPAWNER_RAD,
+            ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
+        }]);
+        mobs.set_cells(every);
+        let mind = mobs.tree(mob_entity(0)).expect("a tree mob");
+        assert_eq!((mind.yaw(), mind.turned()), (SPAWNER_RAD, true));
+    }
+
+    #[test]
+    fn a_mob_spawned_under_the_floor_stands_on_it_at_its_first_step() {
+        // Live login-world-entry-01: a boar spawn 1.42 m under the terrain.
+        const UNDER_M: f32 = 1.42;
+        let mut spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        spawn.position[2] = HEIGHT - UNDER_M;
+        let mut mobs = mobs(vec![spawn]);
+        mobs.set_cells(every);
+        run(&mut mobs, &[player_at(SPAWN_X + 10.0)], 0, 0);
+        assert_eq!(at(&mobs, 0).z, HEIGHT);
+    }
+
+    #[test]
+    fn a_mob_spawned_high_over_the_floor_lands_on_it_at_its_first_step() {
+        // Spawn 26015 near Prydwen: 3.32 m over the floor, beyond the walk's step down.
+        const OVER_M: f32 = 3.32;
+        let mut spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        spawn.position[2] = HEIGHT + OVER_M;
+        let mut mobs = mobs(vec![spawn]);
+        mobs.set_cells(every);
+        run(&mut mobs, &[player_at(SPAWN_X + 10.0)], 0, 0);
+        assert_eq!(at(&mobs, 0).z, HEIGHT);
+    }
+
+    /// The awake mobs within [`NEAR_REACH_M`] of `at`, from the full list of
+    /// [`Mobs::awake_states`] (the search before the place grid).
+    fn awake_within_by_scan(mobs: &Mobs, at: Position) -> Vec<(u64, Position, bool)> {
+        mobs.awake_states()
+            .filter(|(_, place, _)| place.horizontal_distance(at) <= NEAR_REACH_M)
+            .map(|(mob, place, state)| (mob, place, state.health > 0))
+            .collect()
+    }
+
+    /// Asserts that the place grid finds what the full scan finds near each of `points`.
+    fn assert_grid_finds_what_a_scan_finds(mobs: &mut Mobs, points: &[Position], step: &str) {
+        for &at in points {
+            let by_grid: Vec<(u64, Position, bool)> = mobs
+                .awake_near(at)
+                .into_iter()
+                .filter(|(_, place, _)| place.horizontal_distance(at) <= NEAR_REACH_M)
+                .collect();
+            assert_eq!(by_grid, awake_within_by_scan(mobs, at), "{step} at {at:?}");
+        }
+    }
+
+    #[test]
+    fn the_place_grid_finds_the_awake_mobs_a_full_scan_finds_after_every_change() {
+        const MOBS: u32 = 40;
+        const ASLEEP_EVERY: u32 = 7;
+        const STEP_X_M: f32 = 3.7;
+        const ROWS: u32 = 5;
+        const ROW_GAP_M: f32 = 4.0;
+        const KNOCKBACK_M: f32 = 12.0;
+        const MOVED_M: f32 = 40.0;
+        const KEPT_X_M: f32 = 90.0;
+        let spawns = (0..MOBS)
+            .map(|index| {
+                let mut spawn = spawn_at(SPAWN_X + index as f32 * STEP_X_M, TEST_MOB, TEST_LEVEL);
+                spawn.position[1] = ROW_Y + (index % ROWS) as f32 * ROW_GAP_M;
+                spawn
+            })
+            .collect();
+        let mut mobs = mobs(spawns);
+        mobs.set_cells(every);
+        for index in (0..MOBS).filter(|index| index % ASLEEP_EVERY != 0) {
+            mobs.wake(mob_entity(index));
+        }
+        let points: Vec<Position> = (0..=MOBS / 4)
+            .map(|step| Position {
+                x: SPAWN_X + step as f32 * STEP_X_M * 4.0,
+                y: ROW_Y + ROW_GAP_M,
+                z: HEIGHT,
+            })
+            .collect();
+        assert!(
+            points
+                .iter()
+                .any(|at| !awake_within_by_scan(&mobs, *at).is_empty()),
+            "the points meet mobs"
+        );
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "awake");
+        let west = player_at(SPAWN_X - 1.0).position;
+        mobs.knock_back(mob_entity(3), west, KNOCKBACK_M, &Flat)
+            .expect("knocked back");
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "knocked back");
+        mobs.get_mut(mob_entity(5)).expect("mob").position.x += MOVED_M;
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "moved");
+        let dead = mob_entity(8);
+        let mob = mobs.get_mut(dead).expect("mob");
+        mob.health.take(mob.health.max());
+        mobs.died(dead, 1);
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "died");
+        mobs.bury(dead);
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "buried");
+        run(&mut mobs, &[player_at(SPAWN_X + 30.0)], 0, TICK_MS * 30);
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "ticked");
+        mobs.set_cells(|at| at.x < SPAWN_X + KEPT_X_M);
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "cells left");
+        mobs.set_cells(every);
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "cells back");
+    }
+
+    #[test]
+    fn a_buried_corpse_is_not_shown_until_its_respawn() {
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        run(&mut mobs, &[player_at(SPAWN_X + 10.0)], 0, 0);
+        assert_eq!(mobs.corpses().count(), 0, "it lives");
+        let mob = mobs.get_mut(entity).expect("mob");
+        mob.health.take(mob.health.max());
+        mobs.died(entity, 1);
+        assert_eq!(mobs.corpses().collect::<Vec<_>>(), [(entity, 1)]);
+        assert!(mobs.awake_states().any(|(mob, ..)| mob == entity));
+        mobs.bury(entity);
+        assert_eq!(mobs.corpses().count(), 0);
+        assert!(!mobs.awake_states().any(|(mob, ..)| mob == entity));
+    }
+
+    /// the poison of a mob that left still counts its level against armor
+    #[test]
+    fn a_mob_that_left_keeps_its_level() {
+        const SLICE: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        const OWN_LEVEL: u32 = TEST_LEVEL + 1;
+        let spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        let mut mobs = Mobs::new(vec![spawn].into(), &combat_with_level(OWN_LEVEL));
+        mobs.ai = Arc::new(MobAi::empty().with_slice_vitals(SliceVitals::of(
+            [(lowercase_crc32(TEST_MOB), SLICE, true)],
+            HashMap::new(),
+        )));
+        mobs.set_cells(every);
+        let own = spawn_at(SPAWN_X, TEST_MOB, OWN_LEVEL);
+        let personal = mobs
+            .spawn_personal(own, PLAYER, false, None, None, 0)
+            .expect("a personal mob");
+        let called = Summon {
+            asset: SLICE,
+            count: 1,
+            at: None,
+        };
+        mobs.summon(mob_entity(0), called, 0);
+        let summoned = *mobs.summoned.keys().next().expect("a summoned mob");
+        mobs.remove_personal(personal);
+        mobs.unsummon(summoned);
+        for (mob, level) in [(personal, OWN_LEVEL), (mob_entity(summoned), TEST_LEVEL)] {
+            assert!(mobs.get(mob).is_none(), "it left");
+            assert_eq!(mobs.level(mob), Some(level));
+        }
+    }
+
+    /// A tree's `ExecuteSpawn` (retail `medusa_minionsummon_attackbehavior`: `Spawn_Boar`, one
+    /// boar slice): its mobs stand awake on a ring around the summoner with the summoner's level
+    /// and show the summoned slice; a dead one never respawns and goes with its corpse, and a
+    /// slice without a card spawns nothing.
+    #[test]
+    fn a_summon_spawns_its_slice_beside_the_summoner_once() {
+        const ADDS: u32 = 3;
+        const SLICE: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.ai = Arc::new(MobAi::empty().with_slice_vitals(SliceVitals::of(
+            [(lowercase_crc32(TEST_MOB), SLICE, true)],
+            HashMap::new(),
+        )));
+        mobs.set_cells(every);
+        let before = mobs.live_entities().len();
+        mobs.summon(
+            mob_entity(0),
+            Summon {
+                asset: [9; ASSET_ID_LEN],
+                count: ADDS,
+                at: None,
+            },
+            0,
+        );
+        assert_eq!(mobs.live_entities().len(), before, "no card, no mob");
+        let orders = mobs.take_thing_orders();
+        assert_eq!(orders.len(), ADDS as usize, "the world makes it");
+        assert!(orders.iter().all(|order| order.by == mob_entity(0)));
+        mobs.summon(
+            mob_entity(0),
+            Summon {
+                asset: SLICE,
+                count: ADDS,
+                at: None,
+            },
+            0,
+        );
+        let adds: Vec<u64> = mobs
+            .live_entities()
+            .into_iter()
+            .filter(|entity| *entity != mob_entity(0))
+            .collect();
+        assert_eq!(adds.len(), ADDS as usize);
+        for add in &adds {
+            assert_eq!(mobs.asset(*add), Some(SLICE), "the summoned slice's card");
+            let index = spawn_index(*add).expect("index");
+            assert_eq!(
+                mobs.spawn_of(index).map(|spawn| spawn.level),
+                Some(TEST_LEVEL)
+            );
+            let at = mobs.live.get(&index).expect("live mob").position;
+            assert!(
+                (at.x - SPAWN_X).abs() <= SPAWN_SPACING_M * ADDS as f32,
+                "beside it"
+            );
+            assert!(mobs.awake.contains(&index));
+        }
+        assert_eq!(mobs.living_minions().get(&mob_entity(0)), Some(&ADDS));
+        let add = adds[0];
+        let mob = mobs.get_mut(add).expect("add");
+        mob.health.take(mob.health.max());
+        mobs.died(add, 1);
+        assert_eq!(
+            mobs.living_minions().get(&mob_entity(0)),
+            Some(&(ADDS - 1)),
+            "a dead one does not count"
+        );
+        let nobody = SpatialGrid::new(comeback::NEAR_M).expect("grid");
+        mobs.respawn_due(&[], &nobody, u64::MAX);
+        assert!(
+            mobs.live.contains_key(&spawn_index(add).expect("index")),
+            "no respawn"
+        );
+        mobs.bury(add);
+        assert!(!mobs.live_entities().contains(&add), "gone with its corpse");
+        assert!(mobs.take_left().contains(&add));
+    }
+
+    /// retail: the hound of a coyote of level 63 has the row and the 64 of its spawner (839), the
+    /// ogres of Thorpe (45) the 46 of their own row (893, 943, 950). a row that no table has gives
+    /// what the slice and the summoner give
     #[test]
     fn the_pool_siege_waits_for_its_event_but_for_the_boss_of_the_quest() {
         const FIST: &str = "RW_Siege_Pool_Named_Spriggan_70";
@@ -3776,400 +5639,6 @@ mod tests {
         assert_eq!(&*all, &spawns[..], "an instance keeps them");
     }
 
-    #[test]
-    fn the_encounter_spawns_of_a_scripted_group_are_left_to_its_script() {
-        // The storm priest's group: the level file puts him and his six swarmers at the
-        // group's place and within 0.62 m of it; the open world script spawns them.
-        const GROUP: [f32; 3] = [7346.13, 2921.85, 61.1];
-        let at = |x: f32, is_encounter: bool| VitalsSpawn {
-            position: [x, GROUP[1], GROUP[2]],
-            is_encounter,
-            ..VitalsSpawn::default()
-        };
-        let spawns = [
-            at(GROUP[0], true),
-            at(GROUP[0] + 0.6, true),
-            at(GROUP[0] + 0.6, false),
-            at(GROUP[0] + 40.0, true),
-        ];
-        let kill_types = KillTypes::default();
-        let filter = SpawnFilter {
-            scripted: false,
-            open_map: true,
-            kill_types: &kill_types,
-            scripted_at: &[GROUP],
-        };
-        let (kept, _) = sim_spawns(&spawns, &[], filter);
-        assert_eq!(&*kept, &spawns[2..]);
-    }
-
-    #[test]
-    fn spawns_without_overrides_get_none() {
-        let spawns = [spawn_at(0.0, TEST_MOB, TEST_LEVEL)];
-        let kill_types = KillTypes::default();
-        let filter = SpawnFilter {
-            scripted: false,
-            open_map: true,
-            kill_types: &kill_types,
-            scripted_at: &[],
-        };
-        let (_, ai) = sim_spawns(&spawns, &[], filter);
-        assert_eq!(&*ai, &[None][..], "a level whose spawns have no design AI");
-    }
-
-    #[test]
-    fn a_tree_mob_strikes_a_player_in_reach_with_its_window_and_cooldown() {
-        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
-        mobs.set_cells(every);
-        let player = player_at(SPAWN_X + TEST_REACH_M - 1.0);
-        let strikes = run(&mut mobs, &[player], 0, 6_000);
-        assert!(strikes.len() >= 2, "{strikes:?}");
-        let (first_ms, first) = &strikes[0];
-        assert_eq!(first.target, PLAYER);
-        assert_eq!(first.mob_move, None);
-        let strike = first.strike.as_ref().expect("a damage window");
-        assert_eq!(
-            (strike.table.as_str(), strike.row.as_str()),
-            (TEST_MOB_TABLE, TEST_MOB_ROW)
-        );
-        assert!(*first_ms >= ms(TEST_HIT_S) && *first_ms <= ms(TEST_HIT_S) + TICK_MS);
-        let gap = strikes[1].0 - first_ms;
-        let expected = ms(TEST_ATTACK_S + TEST_COOLDOWN_S);
-        assert!(
-            gap >= expected && gap <= expected + 2 * TICK_MS,
-            "its attack, then its cooldown: {gap} ms"
-        );
-        assert_eq!(
-            mobs.state(mob_entity(0)),
-            Some(MobState::Chase),
-            "between swings"
-        );
-    }
-
-    #[test]
-    fn a_tree_mob_runs_on_the_ground_to_its_target_at_its_config_speed() {
-        const START_M: f32 = 15.0;
-        let mut spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
-        spawn.position[2] = 0.0;
-        let mut mobs = mobs(vec![spawn]);
-        mobs.set_cells(every);
-        let player = player_at(SPAWN_X + START_M);
-        let mut last = at(&mobs, 0);
-        let mut top_mps: f32 = 0.0;
-        let mut struck = None;
-        for now in (0..10_000).step_by(TICK_MS as usize) {
-            if !tick(&mut mobs, &[player], now).is_empty() {
-                struck = Some(now);
-                break;
-            }
-            let here = at(&mobs, 0);
-            // The run, not the attack's homing lunge (`mob_homing`) once it is in reach.
-            if here.horizontal_distance(player.position) > TEST_REACH_M {
-                top_mps = top_mps.max(here.horizontal_distance(last) * MS_PER_S / TICK_MS as f32);
-            }
-            last = here;
-        }
-        assert!(struck.is_some(), "it reached and struck");
-        assert!(
-            top_mps <= RUN_MAX_MPS + NEAR_ZERO_M && top_mps > RUN_MAX_MPS / 2.0,
-            "{top_mps}"
-        );
-        assert_eq!(at(&mobs, 0).z, HEIGHT, "it stands on the ground");
-        assert!(at(&mobs, 0).horizontal_distance(player.position) <= TEST_REACH_M);
-    }
-
-    /// A stun the sim holds on a tree mob keeps it where it stands and its tree still; a root
-    /// keeps it in place while its tree runs; once they end it runs to its target.
-    #[test]
-    fn a_stunned_or_rooted_tree_mob_stays_where_it_stands() {
-        const START_M: f32 = 15.0;
-        const STEPS: u64 = 30;
-        let mut spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
-        spawn.position[2] = 0.0;
-        let mut mobs = mobs(vec![spawn]);
-        mobs.set_cells(every);
-        let player = player_at(SPAWN_X + START_M);
-        let held = |control| {
-            FxHashMap::from_iter([(
-                mob_entity(0),
-                HeldEffects {
-                    control,
-                    ..HeldEffects::default()
-                },
-            )])
-        };
-        let start = at(&mobs, 0);
-        let mut now = 0;
-        let mut steps = |mobs: &mut Mobs| {
-            for _ in 0..STEPS {
-                tick(mobs, &[player], now);
-                now += TICK_MS;
-            }
-        };
-        mobs.set_held_effects(held(Control {
-            stunned: true,
-            ..Control::default()
-        }));
-        steps(&mut mobs);
-        let moved = |mobs: &Mobs| at(mobs, 0).horizontal_distance(start);
-        assert!(moved(&mobs) < f32::EPSILON, "stunned");
-        assert_eq!(mobs.target(mob_entity(0)), None, "its tree waits");
-        mobs.set_held_effects(held(Control {
-            no_dodge: true,
-            ..Control::default()
-        }));
-        steps(&mut mobs);
-        assert!(moved(&mobs) < f32::EPSILON, "rooted");
-        assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "it thinks");
-        mobs.set_held_effects(FxHashMap::default());
-        steps(&mut mobs);
-        assert!(moved(&mobs) > 0.0, "free, it runs");
-    }
-
-    #[test]
-    fn a_mob_spawned_under_the_floor_stands_on_it_at_its_first_step() {
-        // Live login-world-entry-01: a boar spawn 1.42 m under the terrain.
-        const UNDER_M: f32 = 1.42;
-        let mut spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
-        spawn.position[2] = HEIGHT - UNDER_M;
-        let mut mobs = mobs(vec![spawn]);
-        mobs.set_cells(every);
-        run(&mut mobs, &[player_at(SPAWN_X + 10.0)], 0, 0);
-        assert_eq!(at(&mobs, 0).z, HEIGHT);
-    }
-
-    #[test]
-    fn a_mob_spawned_high_over_the_floor_lands_on_it_at_its_first_step() {
-        // Spawn 26015 near Prydwen: 3.32 m over the floor, beyond the walk's step down.
-        const OVER_M: f32 = 3.32;
-        let mut spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
-        spawn.position[2] = HEIGHT + OVER_M;
-        let mut mobs = mobs(vec![spawn]);
-        mobs.set_cells(every);
-        run(&mut mobs, &[player_at(SPAWN_X + 10.0)], 0, 0);
-        assert_eq!(at(&mobs, 0).z, HEIGHT);
-    }
-
-    /// The living awake mobs within [`NEAR_REACH_M`] of `at`, from the full list of
-    /// [`Mobs::awake_states`] (the search before the place grid).
-    fn living_awake_within_by_scan(mobs: &Mobs, at: Position) -> Vec<(u64, Position)> {
-        mobs.awake_states()
-            .filter(|(_, place, state)| {
-                state.health > 0 && place.horizontal_distance(at) <= NEAR_REACH_M
-            })
-            .map(|(mob, place, _)| (mob, place))
-            .collect()
-    }
-
-    /// Asserts that the place grid finds what the full scan finds near each of `points`.
-    fn assert_grid_finds_what_a_scan_finds(mobs: &mut Mobs, points: &[Position], step: &str) {
-        for &at in points {
-            let by_grid: Vec<(u64, Position)> = mobs
-                .living_awake_near(at)
-                .into_iter()
-                .filter(|(_, place)| place.horizontal_distance(at) <= NEAR_REACH_M)
-                .collect();
-            assert_eq!(
-                by_grid,
-                living_awake_within_by_scan(mobs, at),
-                "{step} at {at:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_place_grid_finds_the_awake_mobs_a_full_scan_finds_after_every_change() {
-        const MOBS: u32 = 40;
-        const ASLEEP_EVERY: u32 = 7;
-        const STEP_X_M: f32 = 3.7;
-        const ROWS: u32 = 5;
-        const ROW_GAP_M: f32 = 4.0;
-        const KNOCKBACK_M: f32 = 12.0;
-        const MOVED_M: f32 = 40.0;
-        const KEPT_X_M: f32 = 90.0;
-        let spawns = (0..MOBS)
-            .map(|index| {
-                let mut spawn = spawn_at(SPAWN_X + index as f32 * STEP_X_M, TEST_MOB, TEST_LEVEL);
-                spawn.position[1] = ROW_Y + (index % ROWS) as f32 * ROW_GAP_M;
-                spawn
-            })
-            .collect();
-        let mut mobs = mobs(spawns);
-        mobs.set_cells(every);
-        for index in (0..MOBS).filter(|index| index % ASLEEP_EVERY != 0) {
-            mobs.wake(mob_entity(index));
-        }
-        let points: Vec<Position> = (0..=MOBS / 4)
-            .map(|step| Position {
-                x: SPAWN_X + step as f32 * STEP_X_M * 4.0,
-                y: ROW_Y + ROW_GAP_M,
-                z: HEIGHT,
-            })
-            .collect();
-        assert!(
-            points
-                .iter()
-                .any(|at| !living_awake_within_by_scan(&mobs, *at).is_empty()),
-            "the points meet mobs"
-        );
-        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "awake");
-        let west = player_at(SPAWN_X - 1.0).position;
-        mobs.knock_back(mob_entity(3), west, KNOCKBACK_M, &Flat)
-            .expect("knocked back");
-        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "knocked back");
-        mobs.get_mut(mob_entity(5)).expect("mob").position.x += MOVED_M;
-        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "moved");
-        let dead = mob_entity(8);
-        let mob = mobs.get_mut(dead).expect("mob");
-        mob.health.take(mob.health.max());
-        mobs.died(dead, 1);
-        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "died");
-        mobs.bury(dead);
-        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "buried");
-        run(&mut mobs, &[player_at(SPAWN_X + 30.0)], 0, TICK_MS * 30);
-        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "ticked");
-        mobs.set_cells(|at| at.x < SPAWN_X + KEPT_X_M);
-        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "cells left");
-        mobs.set_cells(every);
-        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "cells back");
-    }
-
-    #[test]
-    fn a_buried_corpse_is_not_shown_until_its_respawn() {
-        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
-        mobs.set_cells(every);
-        let entity = mob_entity(0);
-        run(&mut mobs, &[player_at(SPAWN_X + 10.0)], 0, 0);
-        assert_eq!(mobs.corpses().count(), 0, "it lives");
-        let mob = mobs.get_mut(entity).expect("mob");
-        mob.health.take(mob.health.max());
-        mobs.died(entity, 1);
-        assert_eq!(mobs.corpses().collect::<Vec<_>>(), [(entity, 1)]);
-        assert!(mobs.awake_states().any(|(mob, ..)| mob == entity));
-        mobs.bury(entity);
-        assert_eq!(mobs.corpses().count(), 0);
-        assert!(!mobs.awake_states().any(|(mob, ..)| mob == entity));
-    }
-
-    /// A tree's `ExecuteSpawn` (retail `medusa_minionsummon_attackbehavior`: `Spawn_Boar`, one
-    /// boar slice): its mobs stand awake on a ring around the summoner with the summoner's level
-    /// and show the summoned slice; a dead one never respawns and goes with its corpse, and a
-    /// slice without a card spawns nothing.
-    #[test]
-    fn a_summon_spawns_its_slice_beside_the_summoner_once() {
-        const ADDS: u32 = 3;
-        const SLICE: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
-        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
-        mobs.ai = Arc::new(
-            MobAi::empty()
-                .with_slice_vitals(SliceVitals::from([(SLICE, lowercase_crc32(TEST_MOB))])),
-        );
-        mobs.set_cells(every);
-        let before = mobs.live_entities().len();
-        mobs.summon(
-            0,
-            Summon {
-                asset: [9; ASSET_ID_LEN],
-                count: ADDS,
-                at: None,
-                most: None,
-            },
-        );
-        assert_eq!(mobs.live_entities().len(), before, "no card, no mob");
-        mobs.summon(
-            0,
-            Summon {
-                asset: SLICE,
-                count: ADDS,
-                at: None,
-                most: None,
-            },
-        );
-        let adds: Vec<u64> = mobs
-            .live_entities()
-            .into_iter()
-            .filter(|entity| *entity != mob_entity(0))
-            .collect();
-        assert_eq!(adds.len(), ADDS as usize);
-        for add in &adds {
-            assert_eq!(mobs.asset(*add), Some(SLICE), "the summoned slice's card");
-            let index = spawn_index(*add).expect("index");
-            assert_eq!(
-                mobs.spawn_of(index).map(|spawn| spawn.level),
-                Some(TEST_LEVEL)
-            );
-            let at = mobs.live.get(&index).expect("live mob").position;
-            assert!(
-                (at.x - SPAWN_X).abs() <= SPAWN_SPACING_M * ADDS as f32,
-                "beside it"
-            );
-            assert!(mobs.awake.contains(&index));
-        }
-        let add = adds[0];
-        let mob = mobs.get_mut(add).expect("add");
-        mob.health.take(mob.health.max());
-        mobs.died(add, 1);
-        mobs.respawn_due(u64::MAX);
-        assert!(
-            mobs.live.contains_key(&spawn_index(add).expect("index")),
-            "no respawn"
-        );
-        mobs.bury(add);
-        assert!(!mobs.live_entities().contains(&add), "gone with its corpse");
-        assert!(mobs.take_left().contains(&add));
-    }
-
-    /// User report 2026-12-28 (Shallow Waters Alpha): an alpha wolf calls two wolves. Each of its
-    /// two clips brings one, both to a place of its own, and no third while the two live.
-    #[test]
-    fn helpers_with_a_limit_fill_their_places_only() {
-        const MOST: u32 = 2;
-        const SLICE: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
-        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
-        mobs.ai = Arc::new(
-            MobAi::empty()
-                .with_slice_vitals(SliceVitals::from([(SLICE, lowercase_crc32(TEST_MOB))])),
-        );
-        mobs.set_cells(every);
-        let call = Summon {
-            asset: SLICE,
-            count: 1,
-            at: None,
-            most: Some(MOST),
-        };
-        let helpers = |mobs: &Mobs| -> Vec<u64> {
-            mobs.live_entities()
-                .into_iter()
-                .filter(|entity| *entity != mob_entity(0))
-                .collect()
-        };
-        for _ in 0..4 {
-            mobs.summon(0, call);
-        }
-        let called = helpers(&mobs);
-        assert_eq!(called.len(), MOST as usize);
-        let place = |mobs: &Mobs, mob: u64| {
-            mobs.live
-                .get(&spawn_index(mob).expect("index"))
-                .expect("live mob")
-                .position
-        };
-        assert!(
-            place(&mobs, called[0]).horizontal_distance(place(&mobs, called[1])) > 0.5,
-            "a place each"
-        );
-        let mob = mobs.get_mut(called[1]).expect("helper");
-        mob.health.take(mob.health.max());
-        mobs.died(called[1], 1);
-        mobs.bury(called[1]);
-        mobs.summon(0, call);
-        assert_eq!(
-            helpers(&mobs).len(),
-            MOST as usize,
-            "a new one for the dead"
-        );
-    }
-
     /// User report 2026-12-26 (Amrine): the withered nest spawns nothing. It keeps three risen: the
     /// first ones 1.5 s after a player comes near, a dead one's successor 5 s later, none after
     /// the nest's death, and the living ones stay.
@@ -4214,16 +5683,145 @@ mod tests {
             body.health.take(body.health.max());
             mobs.died(mob, now);
         };
-        kill(&mut mobs, first[0], 4_000);
-        run(&mut mobs, 4_000, 8_800);
+        // User report 2026-12-28: eight at one nest. A nest that woke again sent three more.
+        let far = [player_at(SPAWN_X + 2_000.0)];
+        for now in (4_000..64_000).step_by(100) {
+            tick(&mut mobs, &far, now);
+        }
+        assert!(!mobs.awake.contains(&0), "the nest sleeps");
+        run(&mut mobs, 64_000, 74_000);
+        assert!(mobs.awake.contains(&0), "the nest is awake again");
+        let again = living(&mobs);
+        assert_eq!(again.len(), 3, "three, and none beside them");
+        kill(&mut mobs, again[0], 74_000);
+        run(&mut mobs, 74_000, 78_800);
         assert_eq!(living(&mobs).len(), 2, "not before 5 s");
-        run(&mut mobs, 8_800, 9_800);
+        run(&mut mobs, 78_800, 79_800);
         assert_eq!(living(&mobs).len(), 3, "the next one");
-        kill(&mut mobs, nest, 9_800);
+        kill(&mut mobs, nest, 79_800);
         let risen = living(&mobs)[0];
-        kill(&mut mobs, risen, 9_800);
-        run(&mut mobs, 9_800, 20_000);
+        kill(&mut mobs, risen, 79_800);
+        run(&mut mobs, 79_800, 90_000);
         assert_eq!(living(&mobs).len(), 2, "the dead nest sends no more");
+    }
+
+    #[test]
+    fn a_spawner_gives_its_creature_a_row_and_a_level() {
+        const SLICE: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        const CATEGORY: u32 = 9;
+        const OF_SPAWNER: u32 = TEST_LEVEL + 1;
+        let vitals_id = lowercase_crc32(TEST_MOB);
+        let combat = combat_with_level(OF_SPAWNER);
+        let coyote = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        let mut mobs = Mobs::new(vec![coyote].into(), &combat);
+        mobs.ai = Arc::new(
+            MobAi::empty()
+                .with_slice_vitals(SliceVitals::of([(vitals_id, SLICE, true)], HashMap::new())),
+        );
+        mobs.set_cells(every);
+        let mut comes = |row: SpawnRow| {
+            let before = mobs.live_entities();
+            let place = (player_at(SPAWN_X).position, 0.0);
+            mobs.bring_out_as(mob_entity(0), (SLICE, Some(row)), vec![place], 0);
+            let mut all = mobs.live_entities().into_iter();
+            let new = all.find(|mob| !before.contains(mob)).expect("one more");
+            (mobs.vitals_of(new), mobs.category_of(new), mobs.level(new))
+        };
+        let given = SpawnRow {
+            vitals_id,
+            category_id: CATEGORY,
+            level: OF_SPAWNER,
+        };
+        let own = (Some(vitals_id), Some(CATEGORY), Some(OF_SPAWNER));
+        assert_eq!(comes(given), own);
+        let unknown = SpawnRow {
+            vitals_id: 1,
+            ..given
+        };
+        let summoned = comes(unknown);
+        assert_eq!(
+            (summoned.0, summoned.2),
+            (Some(vitals_id), Some(TEST_LEVEL))
+        );
+    }
+
+    /// recording 938, 1790410115491: the archer of the baroness's memory comes, shoots and is gone
+    /// after 3.35 s with full health; another helper stays
+    #[test]
+    fn the_archer_of_a_memory_goes_by_itself() {
+        const SEEN_ENDS_MS: std::ops::RangeInclusive<u64> = 3_116..=3_449;
+        const HELPER: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        let slices = [MEMORY_ARCHER, HELPER];
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.ai = Arc::new(MobAi::empty().with_slice_vitals(SliceVitals::of(
+            slices.map(|slice| (lowercase_crc32(TEST_MOB), slice, true)),
+            HashMap::new(),
+        )));
+        mobs.set_cells(every);
+        let [archer, helper] = slices.map(|asset| {
+            let before = mobs.live_entities();
+            let summon = Summon {
+                asset,
+                count: 1,
+                at: None,
+            };
+            mobs.summon(mob_entity(0), summon, 0);
+            let called = mobs.live_entities();
+            let new = called.iter().find(|mob| !before.contains(mob));
+            *new.expect("one more")
+        });
+        mobs.age_summoned(*SEEN_ENDS_MS.start());
+        assert!(mobs.live_entities().contains(&archer), "it still shoots");
+        mobs.age_summoned(*SEEN_ENDS_MS.end());
+        assert_eq!(mobs.take_left(), [archer]);
+        assert!(mobs.live_entities().contains(&helper));
+    }
+
+    /// An encounter that starts again takes its boss away: the helpers of the boss, and theirs, go
+    /// with it, and another mob's stay.
+    #[test]
+    fn a_mob_that_is_taken_away_takes_all_that_it_called_with_it() {
+        const HELPER: [u8; ASSET_ID_LEN] = [7; ASSET_ID_LEN];
+        const HELPERS: u32 = 2;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.ai = Arc::new(MobAi::empty().with_slice_vitals(SliceVitals::of(
+            [(lowercase_crc32(TEST_MOB), HELPER, true)],
+            HashMap::new(),
+        )));
+        mobs.set_cells(every);
+        let spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        let boss = mobs.spawn_gm(spawn, None, None).expect("the boss");
+        let call = |mobs: &mut Mobs, caller: u64| -> Vec<u64> {
+            let before = mobs.live_entities();
+            let summon = Summon {
+                asset: HELPER,
+                count: HELPERS,
+                at: None,
+            };
+            mobs.summon(caller, summon, 0);
+            let mut called = mobs.live_entities();
+            called.retain(|mob| !before.contains(mob));
+            assert_eq!(called.len(), HELPERS as usize);
+            called
+        };
+        let mut gone = call(&mut mobs, boss);
+        gone.extend(call(&mut mobs, gone[0]));
+        gone.push(boss);
+        let others = call(&mut mobs, mob_entity(0));
+        mobs.note_killed(others[0]);
+        assert!(mobs.was_killed(others[0]) && !mobs.was_killed(gone[0]));
+
+        mobs.dismiss(boss);
+        let mut left = mobs.take_left();
+        left.sort_unstable();
+        gone.sort_unstable();
+        assert_eq!(left, gone, "each once");
+        let mut stay = mobs.live_entities();
+        stay.retain(|mob| *mob != mob_entity(0));
+        stay.sort_unstable();
+        let mut others = others;
+        others.sort_unstable();
+        assert_eq!(stay, others);
     }
 
     /// Ground that rises [`SLOPE_RISE`] metres per metre east of [`SPAWN_X`].
@@ -4253,6 +5851,22 @@ mod tests {
             "on the slope: {landed:?}"
         );
         assert_eq!(at(&mobs, 0), landed);
+    }
+
+    /// Live 2026-12-26 05:55: an alligator that fought 100 m from its spawn went 30 m back in one
+    /// step at each swing, though it had nothing to lunge.
+    #[test]
+    fn a_swing_leaves_a_mob_out_of_its_leash_where_it_stands() {
+        const FROM_SPAWN_M: f32 = 100.0;
+        const LUNGE_M: f32 = 1.0;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let far = player_at(SPAWN_X + FROM_SPAWN_M).position;
+        mobs.get_mut(mob_entity(0)).expect("a mob").position = far;
+        let target = player_at(SPAWN_X + FROM_SPAWN_M + 2.0 * LUNGE_M).position;
+        assert_eq!(mobs.lunge(mob_entity(0), target, 0.0), Some(far));
+        let lunged = mobs.lunge(mob_entity(0), target, LUNGE_M).expect("lunged");
+        assert!((lunged.x - far.x - LUNGE_M).abs() < 1e-3, "{lunged:?}");
     }
 
     /// Flat ground with a wall 2 m east of [`SPAWN_X`].
@@ -4401,7 +6015,20 @@ mod tests {
             mob.health.max(),
             "the reset healed it"
         );
+        assert_eq!(mobs.take_reset(), [entity], "once");
         assert_eq!(mobs.state(entity), Some(MobState::Idle));
+    }
+
+    #[test]
+    fn what_the_tree_of_a_mob_made_comes_from_it() {
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        let (boss, other) = (mob_entity(0), mob_entity(3));
+        let helper = mobs.make_helper(1, boss);
+        let helpers_helper = mobs.make_helper(2, helper);
+        assert!(mobs.comes_from(boss, boss));
+        assert!(mobs.comes_from(helpers_helper, boss));
+        assert!(!mobs.comes_from(boss, helper));
+        assert!(!mobs.comes_from(other, boss));
     }
 
     #[test]
@@ -4454,6 +6081,51 @@ mod tests {
             at(&mobs, 0)
         );
         assert_eq!(mobs.state(entity), Some(MobState::Idle));
+    }
+
+    /// The beach officer picked a place in a rock on its walk home and took no player again (sim
+    /// test with the walk map on, 2026-11-24): with the home itself in a rock and no free place
+    /// near it, a mob past its leash still goes to the rock, ends its reset and takes a player.
+    #[test]
+    fn a_mob_whose_home_is_in_a_rock_comes_back_to_it_and_takes_a_player_again() {
+        const ROCK_M: f32 = 3.0;
+        const BESIDE_M: f32 = 1.0;
+        const HOME_MS: u64 = 30_000;
+        const AGGRO_MS: u64 = 5_000;
+        /// Flat ground with a rock around `middle`; no walk map.
+        struct Rock {
+            middle: Position,
+        }
+        impl Ground for Rock {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(HEIGHT)
+            }
+
+            fn no_stand(&self, feet: Position) -> bool {
+                feet.horizontal_distance(self.middle) < ROCK_M
+            }
+        }
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let home = at(&mobs, 0);
+        let rock = Rock { middle: home };
+        mobs.get_mut(entity).expect("mob").position.x += TEST_LEASH_M + 5.0;
+        let far = player_at(SPAWN_X + 2.0 * TEST_LEASH_M);
+        for now in (0..HOME_MS).step_by(TICK_MS as usize) {
+            mobs.tick(&[far], now, &rock, 1);
+        }
+        let back = at(&mobs, 0);
+        assert!(
+            back.horizontal_distance(home) < ROCK_M + BESIDE_M,
+            "beside the rock: {back:?}"
+        );
+        assert_eq!(mobs.state(entity), Some(MobState::Idle));
+        let near = player_at(back.x + BESIDE_M);
+        for now in (HOME_MS..HOME_MS + AGGRO_MS).step_by(TICK_MS as usize) {
+            mobs.tick(&[near], now, &rock, 1);
+        }
+        assert_eq!(mobs.target(entity), Some(PLAYER));
     }
 
     #[test]
@@ -4533,6 +6205,52 @@ mod tests {
         let one = positions(1);
         assert!(one.1 > 0, "the mobs near the player fought");
         assert_eq!(positions(THREADS), one);
+    }
+
+    #[test]
+    fn each_mob_that_fights_is_work_for_another_thread() {
+        const THREADS: usize = 8;
+        const HURT: usize = 34;
+        assert_eq!(think_parts(60, HURT, THREADS), HURT);
+        assert_eq!(think_parts(60, 0, THREADS), 1, "quiet mobs");
+        assert_eq!(think_parts(60, HURT, 1), 1, "one thread");
+        assert_eq!(think_parts(4 * MIN_MOBS_PER_THREAD, 1, THREADS), 4);
+    }
+
+    #[test]
+    fn mobs_hurt_by_one_shot_act_the_same_on_threads() {
+        const MOBS: u32 = 34;
+        const SPACING_M: f32 = 2.0;
+        let spawns: Vec<VitalsSpawn> = (0..MOBS)
+            .map(|index| spawn_at(SPAWN_X + index as f32 * SPACING_M, TEST_MOB, TEST_LEVEL))
+            .collect();
+        let player = player_at(SPAWN_X + 30.0);
+        let after = |threads: usize| {
+            let mut mobs = mobs(spawns.clone());
+            mobs.set_cells(every);
+            mobs.tick(&[player], 0, &Flat, threads);
+            for index in 0..MOBS {
+                assert!(mobs.hurt(mob_entity(index), PLAYER, player.position, 1, 0));
+            }
+            let mut hits = 0;
+            for now in (TICK_MS..2_000).step_by(TICK_MS as usize) {
+                hits += mobs.tick(&[player], now, &Flat, threads).len();
+            }
+            let minds: Vec<(Option<u64>, u32, u32)> = (0..MOBS)
+                .map(|index| {
+                    let at = at(&mobs, index);
+                    (
+                        mobs.target(mob_entity(index)),
+                        at.x.to_bits(),
+                        at.y.to_bits(),
+                    )
+                })
+                .collect();
+            (minds, hits)
+        };
+        let one = after(1);
+        assert!(one.0.iter().all(|(target, ..)| *target == Some(PLAYER)));
+        assert_eq!(after(8), one);
     }
 
     #[test]
@@ -4651,8 +6369,86 @@ mod tests {
         );
         assert!(mobs.hit_box(mob_entity(0)).is_none());
         assert!(mobs.hit_box(mob_entity(1)).is_some());
-        assert_eq!(mobs.respawn_ms_of(1), 10_000);
-        assert_eq!(mobs.respawn_ms_of(0), test_combat().mob_respawn_ms);
+        assert_eq!(mobs.comeback_of(1), Comeback::After(10_000));
+        assert_eq!(
+            mobs.comeback_of(0),
+            Comeback::Quiet(test_combat().mob_respawn_ms)
+        );
+    }
+
+    /// The first mob sees the player; the second is passive, in its group distance. `change`
+    /// changes the AI data of both. Gives the target of the second.
+    fn target_of_a_called_mob(change: impl FnOnce(&mut nw_ai::data::AiData)) -> Option<u64> {
+        let mut data = crate::mob_ai::test_support::test_ai_data();
+        change(&mut data);
+        let looks = [(
+            lowercase_crc32(TEST_MOB),
+            crate::mob_ai::test_support::TEST_ASSET,
+        )];
+        let combat = crate::combat::CombatSettings {
+            ai: Arc::new(crate::mob_ai::MobAi::new(
+                data,
+                crate::mob_ai::AiRates::default(),
+                looks.into_iter().collect(),
+            )),
+            ..test_combat()
+        };
+        let spawns = vec![
+            spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL),
+            spawn_at(SPAWN_X - TEST_GROUP_AGGRO_M / 2.0, TEST_MOB, TEST_LEVEL),
+        ];
+        let mut mobs = Mobs::new(spawns.into(), &combat);
+        let world = WorldFile {
+            ai_profiles: BTreeMap::from([(
+                "passive".to_owned(),
+                AiProfile {
+                    behaviour: AiBehaviour::Idle,
+                    ..AiProfile::default()
+                },
+            )]),
+            vitals_ai: vec![
+                DesignSpawn::default(),
+                DesignSpawn {
+                    profile: Some("passive".to_owned()),
+                    path: None,
+                },
+            ],
+            ..WorldFile::default()
+        };
+        mobs.set_ai(resolve_ai(&world, mobs.ai()));
+        mobs.set_cells(every);
+        let player = player_at(SPAWN_X + TEST_SIGHT_M / 2.0);
+        run(&mut mobs, &[player], 0, 3 * TICK_MS);
+        assert_eq!(
+            mobs.target(mob_entity(0)),
+            Some(PLAYER),
+            "it sees the player"
+        );
+        mobs.target(mob_entity(1))
+    }
+
+    #[test]
+    fn a_call_reaches_only_the_classes_of_the_callers_filter() {
+        // Retail captures (10,000 first wakes): a boar's filter `Empty` hits no class, and none of
+        // the 16 idle mobs near a boar that woke joined it; a coyote's `PredatorAggroShareCast`
+        // hits predators only; `AIAggroShareCast` hits each creature.
+        const PREDATOR: &str = "Predator";
+        const CORRUPTED: &str = "Corrupted";
+        assert_eq!(target_of_a_called_mob(|_| ()), Some(PLAYER), "every AI");
+        assert_eq!(
+            target_of_a_called_mob(|data| data.archetypes[0].call_classes.clear()),
+            None,
+            "a boar"
+        );
+        let of_classes = |call: &'static str, own: &'static str| {
+            target_of_a_called_mob(move |data| {
+                let (call, own) = (data.intern(call), data.intern(own));
+                data.archetypes[0].call_classes = vec![call];
+                data.archetypes[0].classes = vec![own];
+            })
+        };
+        assert_eq!(of_classes(PREDATOR, PREDATOR), Some(PLAYER));
+        assert_eq!(of_classes(PREDATOR, CORRUPTED), None);
     }
 
     #[test]
@@ -4716,7 +6512,15 @@ mod tests {
 
     /// One test mob at [`SPAWN_X`] whose slice has the visions `ambient` and `combat`.
     fn mob_with_vision(ambient: nw_ai::data::Vision, combat: Option<nw_ai::data::Vision>) -> Mobs {
-        let mut data = crate::mob_ai::test_support::test_ai_data();
+        mob_of_data(crate::mob_ai::test_support::test_ai_data(), ambient, combat)
+    }
+
+    /// [`mob_with_vision`] with the AI data `data`.
+    fn mob_of_data(
+        mut data: nw_ai::data::AiData,
+        ambient: nw_ai::data::Vision,
+        combat: Option<nw_ai::data::Vision>,
+    ) -> Mobs {
         data.archetypes[0].ambient_vision = Some(ambient);
         data.archetypes[0].combat_vision = combat;
         let ai = crate::mob_ai::MobAi::new(
@@ -4741,6 +6545,236 @@ mod tests {
         mobs
     }
 
+    /// `DeathsDoorTime` of the retail skeletons, and the health share of their `Revive`.
+    const SKELETON_DOOR_MS: u64 = 6_000;
+    const REVIVE_SHARE: f32 = 0.45;
+
+    /// The combat rows and the spawn of the test mob with a door time, with `change` made to its AI
+    /// data.
+    pub(crate) fn door_combat(
+        change: impl FnOnce(&mut nw_ai::data::AiData),
+    ) -> crate::combat::CombatSettings {
+        door_combat_of(SKELETON_DOOR_MS, change)
+    }
+
+    /// [`door_combat`] with a door of `door_ms`
+    fn door_combat_of(
+        door_ms: u64,
+        change: impl FnOnce(&mut nw_ai::data::AiData),
+    ) -> crate::combat::CombatSettings {
+        use crate::combat::test_support::test_source;
+        use crate::mob_ai::MobAi;
+        use nw_content::combat::{CombatData, CombatRows, MobType};
+        let mut data = crate::mob_ai::test_support::test_ai_data();
+        change(&mut data);
+        let mut source = test_source();
+        source.base_types.retain(|(id, _)| id != TEST_MOB);
+        let kind = MobType {
+            door_ms,
+            ..MobType::PLAIN
+        };
+        source.base_types.push((TEST_MOB.to_owned(), kind));
+        let mut combat = test_combat();
+        combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
+        let looks = [(
+            lowercase_crc32(TEST_MOB),
+            crate::mob_ai::test_support::TEST_ASSET,
+        )];
+        combat.ai = Arc::new(MobAi::new(
+            data,
+            crate::mob_ai::AiRates::default(),
+            looks.into_iter().collect(),
+        ));
+        combat.spawns = vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)].into();
+        combat
+    }
+
+    /// The mob of [`door_combat`].
+    fn door_mobs(change: impl FnOnce(&mut nw_ai::data::AiData)) -> Mobs {
+        let combat = door_combat(change);
+        let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
+        mobs.set_cells(every);
+        mobs
+    }
+
+    /// A node over the root of the test tree that reads `Vitals_State`, in a test that never holds.
+    pub(crate) fn reads_its_vitals_state(data: &mut nw_ai::data::AiData) {
+        use nw_ai::node::{Gates, Node, NodeKind};
+        use nw_ai::value::{CompareOp, Condition, ConditionGroup, Param, Value};
+        const DEAD: i64 = 3;
+        let name = u32::try_from(data.names.len()).expect("few names");
+        data.names.push("Vitals_State".to_owned());
+        let key = data.keys.len().try_into().expect("few keys");
+        data.keys.push(name);
+        let empty = ConditionGroup {
+            any: false,
+            conditions: Vec::new(),
+        };
+        let gates = Gates {
+            entry: empty.clone(),
+            continuation: empty,
+            interrupt: ConditionGroup {
+                any: false,
+                conditions: vec![Condition {
+                    left: Param::of_key(key),
+                    op: CompareOp::Equal,
+                    right: Param::literal(Value::Int(DEAD)),
+                    auto_plan: false,
+                    allow_dynamic_scaling: false,
+                }],
+            },
+        };
+        let root = data.trees[0].root;
+        data.nodes.push(Node {
+            name,
+            utility: f32::EPSILON,
+            interruptable: true,
+            kind: NodeKind::BlackboardCondition {
+                child: root,
+                gates: Box::new(gates),
+            },
+        });
+        data.trees[0].root = Some(u32::try_from(data.nodes.len() - 1).expect("few nodes"));
+    }
+
+    /// The action of the attack of the test tree.
+    fn attack_action(data: &nw_ai::data::AiData) -> usize {
+        let task = data
+            .name_id(crate::mob_ai::test_support::TEST_ATTACK_TASK)
+            .expect("the attack");
+        data.grids[0].action(task).expect("its action") as usize
+    }
+
+    /// The first mob with no health left.
+    fn fell(mobs: &mut Mobs) -> u64 {
+        let entity = mob_entity(0);
+        let mob = mobs.get_mut(entity).expect("mob");
+        mob.health.take(mob.health.max());
+        entity
+    }
+
+    #[test]
+    fn a_mob_whose_tree_does_not_read_its_vitals_state_has_no_door() {
+        let mut mobs = door_mobs(|_| {});
+        let entity = fell(&mut mobs);
+        assert!(!mobs.knock_down(entity, 0));
+        assert!(!mobs.at_door(entity));
+    }
+
+    #[test]
+    fn a_mob_at_the_door_takes_no_hit_and_dies_when_its_door_time_is_over() {
+        let mut mobs = door_mobs(reads_its_vitals_state);
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        assert!(mobs.at_door(entity));
+        assert!(!mobs.knock_down(entity, 0), "it is there once");
+        assert!(!mobs.hurt(entity, PLAYER, SPAWN_PLACE, 1, 0), "refused");
+        tick(&mut mobs, &[], TICK_MS);
+        assert!(mobs.near_mobs().is_empty(), "the others do not see it");
+        // nobody is near: it sleeps through its door
+        run(&mut mobs, &[], 2 * TICK_MS, SKELETON_DOOR_MS - TICK_MS);
+        assert!(mobs.take_own_deaths().is_empty());
+        tick(&mut mobs, &[], SKELETON_DOOR_MS);
+        let dying = mobs.take_own_deaths();
+        assert_eq!(dying.first().map(|(mob, _)| *mob), Some(entity));
+        mobs.died(entity, SKELETON_DOOR_MS);
+        assert!(!mobs.at_door(entity));
+    }
+
+    /// its door is not the door of the mob made in its place
+    #[test]
+    fn a_mob_made_anew_has_no_door_of_the_one_before() {
+        let mut mobs = door_mobs(reads_its_vitals_state);
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        mobs.make_anew_at_home(0);
+        assert!(!mobs.at_door(entity));
+        tick(&mut mobs, &[], SKELETON_DOOR_MS);
+        assert!(mobs.take_own_deaths().is_empty());
+    }
+
+    #[test]
+    fn a_mob_left_at_a_long_door_stands_new() {
+        /// the door of Isabella
+        const LONG_DOOR_MS: u64 = 9_999_000;
+        let combat = door_combat_of(LONG_DOOR_MS, reads_its_vitals_state);
+        let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
+        mobs.set_cells(every);
+        tick(&mut mobs, &[player_at(SPAWN_X + 1.0)], 0);
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        // the players are gone
+        run(
+            &mut mobs,
+            &[],
+            TICK_MS,
+            combat.sleep_after_ms + NEXT_PLAN_MS,
+        );
+        assert!(!mobs.at_door(entity));
+        let health = &mobs.get(entity).expect("mob").health;
+        assert_eq!(health.current(), health.max());
+    }
+
+    /// Retail (8 of 8 skeletons): the revive of its move stands the mob up with 45 % of its
+    /// health, and it fights on.
+    #[test]
+    fn a_revive_stands_a_mob_up_from_the_door() {
+        let mut mobs = door_mobs(|data| {
+            reads_its_vitals_state(data);
+            let action = attack_action(data);
+            data.cage_actions[action].revive = Some(nw_formats::mannequin::ReviveActivity {
+                after_s: Some(0.0),
+                health_share: REVIVE_SHARE,
+            });
+        });
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        let player = player_at(SPAWN_X + 1.0);
+        run(&mut mobs, &[player], TICK_MS, SKELETON_DOOR_MS - TICK_MS);
+        let mob = mobs.get(entity).expect("mob");
+        assert!(!mobs.at_door(entity));
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a share of the max health"
+        )]
+        let wanted = (f64::from(mob.health.max()) * f64::from(REVIVE_SHARE)).round() as u32;
+        assert_eq!(mob.health.current(), wanted);
+        // it dies later as any mob: the door again, then one death at its end
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, SKELETON_DOOR_MS));
+    }
+
+    /// The bloated corpses and the sprouts blow up at their door: the death of their move ends
+    /// it, before the door time.
+    #[test]
+    fn a_death_move_ends_the_door_one_time() {
+        let mut mobs = door_mobs(|data| {
+            reads_its_vitals_state(data);
+            let action = attack_action(data);
+            data.cage_actions[action].death = Some(DeathActivity {
+                after_s: Some(0.0),
+                clears_credit: false,
+            });
+        });
+        let entity = fell(&mut mobs);
+        assert!(mobs.knock_down(entity, 0));
+        let player = player_at(SPAWN_X + 1.0);
+        let mut dying = Vec::new();
+        for now in (TICK_MS..SKELETON_DOOR_MS).step_by(TICK_MS as usize) {
+            tick(&mut mobs, &[player], now);
+            dying = mobs.take_own_deaths();
+            if !dying.is_empty() {
+                mobs.died(entity, now);
+                break;
+            }
+        }
+        assert_eq!(dying.first().map(|(mob, _)| *mob), Some(entity));
+        assert!(!mobs.at_door(entity));
+        run(&mut mobs, &[player], SKELETON_DOOR_MS, 2 * SKELETON_DOOR_MS);
+        assert!(mobs.take_own_deaths().is_empty(), "one death");
+    }
+
     /// The player `distance_m` from the spawn at `bearing_deg` from the spawn's facing (+y),
     /// to the east.
     fn player_seen_at(bearing_deg: f32, distance_m: f32) -> Seen {
@@ -4752,7 +6786,71 @@ mod tests {
                 y: SPAWN_PLACE.y + north * distance_m,
                 ..SPAWN_PLACE
             },
+            facing: None,
         }
+    }
+
+    /// The one mob of [`crate::mob_ai::test_support::test_bomber_ai_data`], in its attack on the
+    /// player that stands before it at the time given with it.
+    fn bomber_in_its_blast() -> (Mobs, u64) {
+        const CLOSE_M: f32 = 2.0;
+        let data = crate::mob_ai::test_support::test_bomber_ai_data();
+        let mut mobs = mob_of_data(data, COMMON_AMBIENT, Some(COMMON_COMBAT));
+        let attacking = (0..3 * NEXT_PLAN_MS)
+            .step_by(TICK_MS as usize)
+            .find(|now| {
+                tick(&mut mobs, &[player_seen_at(0.0, CLOSE_M)], *now);
+                mobs.tree(mob_entity(0)).is_some_and(TreeMind::attacking)
+            })
+            .expect("it attacks");
+        (mobs, attacking)
+    }
+
+    /// Retail: 91 bombers that died in their own blast kept that action until their body went.
+    #[test]
+    fn a_mob_that_dies_in_its_own_blast_keeps_it_until_its_body_goes() {
+        /// `body_s` of the bomber slices
+        const BODY_MS: u64 = 7_000;
+        let bomber = mob_entity(0);
+        let shown = |mobs: &Mobs| {
+            let mind = mobs.tree(bomber).expect("a tree");
+            mind.shown().map(|shown| shown.action)
+        };
+        let (mut mobs, now_ms) = bomber_in_its_blast();
+        let blast = shown(&mobs);
+        assert!(blast.is_some());
+        mobs.died(bomber, now_ms);
+        run(&mut mobs, &[], now_ms + TICK_MS, now_ms + BODY_MS);
+        assert!(mobs.plays_last_move(bomber));
+        assert_eq!(shown(&mobs), blast, "no fall");
+        mobs.bury(bomber);
+        let gone_ms = now_ms + BODY_MS + TICK_MS;
+        run(&mut mobs, &[], gone_ms, gone_ms);
+        assert!(mobs.dying.is_empty(), "nothing goes on without a body");
+    }
+
+    #[test]
+    fn only_a_hit_that_counts_starts_the_blast_of_a_bomber() {
+        const STAGGER: f32 = 20.0;
+        const BEHIND: Position = Position {
+            y: SPAWN_PLACE.y - 2.0,
+            ..SPAWN_PLACE
+        };
+        let bomber = mob_entity(0);
+        let blasts = |change: fn(&mut Mobs)| {
+            let data = crate::mob_ai::test_support::test_bomber_ai_data();
+            let mut mobs = mob_of_data(data, COMMON_AMBIENT, Some(COMMON_COMBAT));
+            run(&mut mobs, &[], 0, TICK_MS);
+            change(&mut mobs);
+            mobs.grit_hit(bomber, STAGGER, Some(BEHIND), 2 * TICK_MS);
+            let mind = mobs.tree(bomber).expect("a tree");
+            mind.engine_fragment().is_some()
+        };
+        assert!(blasts(|_| ()));
+        assert!(!blasts(|mobs| {
+            mobs.set_invulnerable(mob_entity(0), Some(STANDS_UP));
+        }));
+        assert!(!blasts(|mobs| mobs.died(mob_entity(0), TICK_MS)), "dead");
     }
 
     #[test]
@@ -4784,109 +6882,6 @@ mod tests {
         assert_eq!(taken(0.0, PAST_SIGHT_M), None, "past its 12 m");
     }
 
-    /// User report 2026-12-25: open-world enemies notice players from too far, and those of a
-    /// tower through its floors.
-    #[test]
-    fn a_mob_far_below_the_players_level_sees_it_10_m_less_far() {
-        const IN_FRONT_M: f32 = 8.5;
-        let changes = SightLevels::build([(-20, -10), (-10, -10), (10, 10), (20, 10)]);
-        let taken = |player_level: u32, distance_m: f32| {
-            let mut mobs = mob_with_vision(COMMON_AMBIENT, Some(COMMON_COMBAT));
-            mobs.set_player_levels([(PLAYER, player_level)], &changes);
-            run(
-                &mut mobs,
-                &[player_seen_at(0.0, distance_m)],
-                0,
-                3 * TICK_MS,
-            );
-            mobs.target(mob_entity(0))
-        };
-        assert_eq!(
-            taken(TEST_LEVEL, IN_FRONT_M),
-            Some(PLAYER),
-            "the same level"
-        );
-        assert_eq!(taken(TEST_LEVEL + 9, IN_FRONT_M), Some(PLAYER), "9 levels");
-        assert_eq!(taken(TEST_LEVEL + 10, IN_FRONT_M), None, "10 levels");
-        assert_eq!(
-            taken(TEST_LEVEL + 60, 3.0),
-            Some(PLAYER),
-            "it still sees who is near"
-        );
-    }
-
-    #[test]
-    fn a_mob_notices_a_player_in_stealth_only_beside_it_and_fights_on() {
-        let taken = |hidden: bool, distance_m: f32| {
-            let mut mobs = mob_with_vision(COMMON_AMBIENT, Some(COMMON_COMBAT));
-            mobs.set_hidden_players(if hidden { vec![PLAYER] } else { Vec::new() });
-            // Two places in turn: steps a mob hears.
-            for step in 0..60_u64 {
-                let aside = if step / 10 % 2 == 0 { 0.0 } else { 20.0 };
-                mobs.tick(
-                    &[player_seen_at(aside, distance_m)],
-                    step * TICK_MS,
-                    &Flat,
-                    1,
-                );
-            }
-            mobs.target(mob_entity(0))
-        };
-        assert_eq!(taken(false, 5.0), Some(PLAYER), "seen");
-        assert_eq!(taken(true, 5.0), None, "in stealth");
-        assert_eq!(taken(true, 3.0), Some(PLAYER), "in stealth, beside it");
-        let mut mobs = mob_with_vision(COMMON_AMBIENT, Some(COMMON_COMBAT));
-        run(&mut mobs, &[player_seen_at(0.0, 5.0)], 0, 3 * TICK_MS);
-        mobs.set_hidden_players(vec![PLAYER]);
-        run(&mut mobs, &[player_seen_at(0.0, 8.0)], 4 * TICK_MS, 1_000);
-        assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "a fight goes on");
-    }
-
-    /// A flat ground with a wall across the way between the spawn and a player north of it, and
-    /// a floor over the spawn.
-    struct Hidden;
-
-    const WALL_AWAY_M: f32 = 2.0;
-    const FLOOR_UP_M: f32 = 2.3;
-
-    impl Ground for Hidden {
-        fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
-            Some(HEIGHT)
-        }
-
-        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
-            let crosses = |a: f32, b: f32, at: f32| (a - at) * (b - at) < 0.0;
-            (crosses(from.y, to.y, SPAWN_PLACE.y + WALL_AWAY_M)
-                || crosses(from.z, to.z, HEIGHT + FLOOR_UP_M))
-            .then_some((from, None))
-        }
-    }
-
-    #[test]
-    fn a_mob_notices_no_player_behind_a_wall_or_on_the_floor_above() {
-        let taken = |player: Seen| {
-            let mut mobs = mob_with_vision(COMMON_AMBIENT, Some(COMMON_COMBAT));
-            for step in 0..3 {
-                mobs.tick(&[player], step * TICK_MS, &Hidden, 1);
-            }
-            mobs.target(mob_entity(0))
-        };
-        assert_eq!(taken(player_seen_at(0.0, 8.5)), None, "behind the wall");
-        assert_eq!(
-            taken(player_seen_at(0.0, 3.0)),
-            None,
-            "near, behind the wall"
-        );
-        assert_eq!(
-            taken(player_seen_at(70.0, 5.0)),
-            Some(PLAYER),
-            "beside the wall"
-        );
-        let mut above = player_seen_at(90.0, 1.0);
-        above.position.z += 3.0;
-        assert_eq!(taken(above), None, "on the floor above");
-    }
-
     #[test]
     fn a_mob_keeps_a_player_it_fights_past_its_combat_vision_inside_its_leash() {
         // Retail (`aggro/chase.py`, 2026-11-12): of 147 mobs that walked home alive, a quarter
@@ -4905,6 +6900,44 @@ mod tests {
             "the player is past the combat vision"
         );
         assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "kept");
+    }
+
+    #[test]
+    fn a_mob_shoots_only_at_a_player_inside_its_combat_vision() {
+        // Retail: a damned pistoleer (combat vision 30 m) hit a rider 34.7 m away and never
+        // again up to 100 m; live 2026-12-23 22:08:49 our undead pistoleer hit one 97.6 m away.
+        // The player stands in the test attack's reach; only the vision changes.
+        const CLOSE_M: f32 = 2.0;
+        const RUN_MS: u64 = 5_000;
+        const SHORT_VISION: nw_ai::data::Vision = nw_ai::data::Vision {
+            distance_m: 1.0,
+            ..COMMON_COMBAT
+        };
+        let shots = |clip: &str, vision: nw_ai::data::Vision| {
+            let mut data = crate::mob_ai::test_support::test_ai_data();
+            let damage = data.intern("CAGE-Damage");
+            let kind = data.intern(clip);
+            let name = data.intern("RangedAttackName");
+            let attack = data.intern(crate::mob_ai::test_support::TEST_RANGED_ATTACK);
+            for window in data
+                .cage_actions
+                .iter_mut()
+                .flat_map(|action| &mut action.variants)
+                .flat_map(|variant| &mut variant.windows)
+                .filter(|window| window.kind == damage)
+            {
+                window.kind = kind;
+                window.params.push((name, attack));
+            }
+            let mut mobs = mob_of_data(data, COMMON_AMBIENT, Some(vision));
+            run(&mut mobs, &[player_seen_at(0.0, CLOSE_M)], 0, RUN_MS).len()
+        };
+        assert!(
+            shots("CAGE-RangedAttack", COMMON_COMBAT) > 0,
+            "in its vision"
+        );
+        assert_eq!(shots("CAGE-RangedAttack", SHORT_VISION), 0, "past it");
+        assert!(shots("CAGE-Damage", SHORT_VISION) > 0, "a blow needs none");
     }
 
     #[test]
@@ -4993,7 +7026,7 @@ mod tests {
             .collect();
         let gap = first[1] - first[0];
         let expected = ms(TEST_ATTACK_S) + INTERVAL_MS;
-        assert!(gap >= expected && gap <= expected + 2 * TICK_MS, "{gap}");
+        assert!(gap >= expected && gap <= expected + NEXT_PLAN_MS, "{gap}");
         // Its leash: past 20 m it resets.
         let entity = mob_entity(0);
         mobs.get_mut(entity).expect("mob").position.x += LEASH_M + 1.0;
@@ -5034,7 +7067,7 @@ mod tests {
         tick(&mut mobs, &[player], 0);
         assert!(mobs.tree(entity).is_some_and(TreeMind::attacking));
         const REACTION_MS: u64 = 800;
-        mobs.react(entity, TICK_MS, REACTION_MS);
+        mobs.react(entity, TICK_MS, (REACTION_MS, 1));
         assert!(
             !mobs.tree(entity).is_some_and(TreeMind::attacking),
             "the swing is lost"
@@ -5187,6 +7220,104 @@ mod tests {
         assert_eq!(at(&mobs, 0).x, SPAWN_X);
         let mob = mobs.get(entity).expect("mob");
         assert_eq!(mob.health.current(), mob.health.max());
+    }
+
+    /// The mirage elk (`randomencounter_actor_1wp_stand_mirageelemental`, luck 1 %): it does not
+    /// stand as its cell comes, and a dead one comes back only by a throw that succeeds.
+    #[test]
+    fn a_mob_with_a_luck_comes_only_by_its_throw() {
+        const COOLDOWN_S: f32 = 3_600.0;
+        let elk = |percent| VitalsSpawn {
+            luck: Some(SpawnLuck {
+                percent,
+                again_s: COOLDOWN_S,
+            }),
+            ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
+        };
+        let cooldown_ms = ms_of_s(COOLDOWN_S);
+        for (percent, back) in [(0.0, vec![]), (100.0, vec![mob_entity(0)])] {
+            let mut mobs = mobs(vec![elk(percent)]);
+            mobs.set_cells(every);
+            assert!(mobs.live_entities().is_empty(), "its cell brings no elk");
+            let mob = mobs.make_world(0, &elk(percent)).expect("mob");
+            mobs.enter(0, mob);
+            let mob = mobs.get_mut(mob_entity(0)).expect("mob");
+            mob.health.take(mob.health.max());
+            mobs.died(mob_entity(0), 0);
+            tick(&mut mobs, &[], cooldown_ms - RESPAWN_LOOK_MS);
+            assert!(mobs.take_respawned().is_empty(), "before its cooldown");
+            tick(&mut mobs, &[], cooldown_ms);
+            assert_eq!(mobs.take_respawned(), back, "luck {percent} %");
+        }
+    }
+
+    #[test]
+    fn a_mob_due_between_two_looks_comes_back_at_the_next() {
+        const LATE_MS: u64 = RESPAWN_LOOK_MS / 4;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let mob = mobs.get_mut(entity).expect("mob");
+        mob.health.take(mob.health.max());
+        mobs.died(entity, LATE_MS);
+        let respawn_ms = test_combat().mob_respawn_ms;
+        for early_ms in [0, LATE_MS, RESPAWN_LOOK_MS - 1] {
+            tick(&mut mobs, &[], respawn_ms + early_ms);
+            assert!(mobs.take_respawned().is_empty(), "at {early_ms}");
+        }
+        tick(&mut mobs, &[], respawn_ms + RESPAWN_LOOK_MS);
+        assert_eq!(mobs.take_respawned(), [entity]);
+    }
+
+    /// a player in the refresh zone of a dead mob keeps it away however far off he stands; it
+    /// comes back once the zone was empty for its short circuit time
+    #[test]
+    fn a_dead_mob_comes_back_when_its_refresh_zone_is_empty() {
+        use nw_world::level_script::SpawnerKind;
+        use nw_world::refresh_zones::{RefreshTimes, ZoneShape, ZoneUse};
+        const SIDE_M: f32 = 200.0;
+        const FAR_M: f32 = 90.0;
+        const LEFT_MS: u64 = 150_000;
+        const EMPTY_MS: u64 = 120_000;
+        let shape = ZoneShape {
+            corners: vec![
+                [SPAWN_X - SIDE_M, ROW_Y - SIDE_M],
+                [SPAWN_X + SIDE_M, ROW_Y - SIDE_M],
+                [SPAWN_X + SIDE_M, ROW_Y + SIDE_M],
+                [SPAWN_X - SIDE_M, ROW_Y + SIDE_M],
+            ],
+            ignores_height: true,
+            ..ZoneShape::default()
+        };
+        let mut mobs = mobs(vec![VitalsSpawn {
+            respawn: Some(SpawnerRespawn {
+                kind: SpawnerKind::Point,
+                range_s: [360.0, 0.0],
+                zone_use: ZoneUse::Refresh,
+                zones: vec![0],
+            }),
+            ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
+        }]);
+        mobs.set_refresh_zones(Arc::from([RefreshZone {
+            config: "ConfigF_SpawnScaling".to_owned(),
+            times: RefreshTimes {
+                respawn_s: 300.0,
+                limited_s: 90.0,
+                empty_s: 120.0,
+            },
+            spawners: shape.clone(),
+            players: shape,
+        }]));
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let mob = mobs.get_mut(entity).expect("mob");
+        mob.health.take(mob.health.max());
+        mobs.died(entity, 0);
+        tick(&mut mobs, &[player_at(SPAWN_X + FAR_M)], LEFT_MS);
+        tick(&mut mobs, &[], LEFT_MS + EMPTY_MS - 1);
+        assert!(mobs.take_respawned().is_empty());
+        tick(&mut mobs, &[], LEFT_MS + EMPTY_MS);
+        assert_eq!(mobs.take_respawned(), [entity]);
     }
 
     /// The level lists an alias spawner once per alias entry; the sim runs one mob for it, of
@@ -5448,30 +7579,72 @@ mod tests {
         );
     }
 
-    /// Live 2026-12-25 06:24Z: knights stuck on their way home took no hits with a player there.
-    #[test]
-    fn a_mob_stuck_in_its_reset_beside_a_player_goes_home_and_takes_hits_again() {
+    /// Flat ground with a pit from [`Pit::FROM_X`] on, `deep_m` deep (`None`: no floor).
+    struct Pit {
+        deep_m: Option<f32>,
+    }
+    impl Pit {
+        const FROM_X: f32 = SPAWN_X + 10.0;
+    }
+    impl Ground for Pit {
+        fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+            if x < Self::FROM_X {
+                Some(HEIGHT)
+            } else {
+                self.deep_m.map(|deep_m| HEIGHT - deep_m)
+            }
+        }
+    }
+
+    /// Where a mob on a bridge over a [`Pit`] of `deep_m` stands after the bridge went.
+    fn after_its_bridge_went(deep_m: Option<f32>, fights: bool) -> Position {
+        const LONG_M: f32 = 20.0;
+        const HALF_WIDE_M: f32 = 2.0;
+        const THICK_M: f32 = 0.5;
+        let bridge = Bounds::around([
+            [Pit::FROM_X, ROW_Y - HALF_WIDE_M, HEIGHT - THICK_M],
+            [Pit::FROM_X + LONG_M, ROW_Y + HALF_WIDE_M, HEIGHT],
+        ]);
         let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
         mobs.set_cells(every);
-        let entity = mob_entity(0);
-        let wall_x = SPAWN_X + TEST_LEASH_M + 5.0;
-        mobs.get_mut(entity).expect("mob").position.x = wall_x;
-        let beside = player_at(SPAWN_X + 2.0 * TEST_LEASH_M);
-        let mut now_ms = 0;
-        while at(&mobs, 0).x > SPAWN_X + 1.0 {
-            assert!(now_ms <= RESET_STUCK_MS + RESET_GAP_MS, "still stuck");
-            // A wall holds it.
-            mobs.get_mut(entity).expect("mob").position.x = wall_x;
-            tick(&mut mobs, std::slice::from_ref(&beside), now_ms);
-            now_ms += TICK_MS;
+        if fights {
+            run(&mut mobs, &[player_at(SPAWN_X + 1.0)], 0, ms(1.0));
         }
-        assert!(now_ms >= RESET_STUCK_MS, "a walk home gets its time");
-        let near = player_at(SPAWN_X + 1.0);
-        tick(&mut mobs, std::slice::from_ref(&near), now_ms);
-        assert!(
-            mobs.hurt(entity, PLAYER, near.position, 1, now_ms + TICK_MS),
-            "a hit lands again"
-        );
+        let mob = mobs.get_mut(mob_entity(0)).expect("mob");
+        assert_eq!(mob.target().is_some(), fights);
+        mob.grounded = true;
+        mob.position.x = Pit::FROM_X + LONG_M / 2.0;
+        mobs.solids_turned(&Pit { deep_m }, &bridge);
+        at(&mobs, 0)
+    }
+
+    #[test]
+    fn a_mob_whose_bridge_goes_does_not_stay_in_the_air() {
+        const DEEP_M: f32 = 20.0;
+        const STEP_M: f32 = 2.0;
+        let on_floor = |place: Position, deep_m: f32| {
+            place.x > Pit::FROM_X && (place.z - (HEIGHT - deep_m)).abs() < NEAR_ZERO_M
+        };
+        let home = |place: Position| {
+            (place.x - SPAWN_X).abs() < NEAR_ZERO_M && (place.z - HEIGHT).abs() < NEAR_ZERO_M
+        };
+        assert!(on_floor(after_its_bridge_went(Some(STEP_M), false), STEP_M));
+        assert!(on_floor(after_its_bridge_went(Some(DEEP_M), true), DEEP_M));
+        assert!(home(after_its_bridge_went(Some(DEEP_M), false)));
+        assert!(home(after_its_bridge_went(None, true)), "no floor at all");
+    }
+
+    #[test]
+    fn a_turn_far_away_changes_no_mob() {
+        const AWAY_M: f32 = 200.0;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        run(&mut mobs, &[player_at(SPAWN_X + 5.0)], 0, 10 * TICK_MS);
+        let known = |mobs: &Mobs| format!("{:?}", mobs.get(mob_entity(0)).expect("mob"));
+        let before = known(&mobs);
+        let far = [SPAWN_X + AWAY_M, ROW_Y, HEIGHT];
+        mobs.solids_turned(&Flat, &Bounds::around([far]));
+        assert_eq!(known(&mobs), before);
     }
 
     /// Game VM 2026-11-28: 287 mobs away from their spawns stayed awake with no player online.
@@ -5509,6 +7682,10 @@ mod tests {
         assert!(
             at.horizontal_distance(home) <= AWAY_FROM_HOME_M,
             "at its spawn again: {at:?}"
+        );
+        assert!(
+            mobs.take_reset().contains(&mob_entity(0)),
+            "its fight is over: what it left goes"
         );
     }
 
@@ -5699,6 +7876,54 @@ mod tests {
     }
 
     #[test]
+    fn a_paced_mob_goes_home_onto_the_terrain_it_spawned_on() {
+        const PACE: Pace = Pace {
+            attack_factor: 1.0,
+            swing_gap_ms: (6_000, 7_000),
+            speed_mps: 5.5,
+            hit_delay_ms: 456,
+            attack: TEST_ATTACK,
+            gait: GAIT,
+            sight_m: 20.0,
+            hit_scale: 1.0,
+            capsule: DEFAULT_MOB_CAPSULE,
+            reach: None,
+            moves: &[],
+            phase_two: None,
+        };
+        // Its spawn place lies under the terrain, far over the floor.
+        const UNDER_M: f32 = 1.5;
+        const FLOOR_DOWN_M: f32 = 20.0;
+        const NEAR_X_M: f32 = 12.0;
+        const AWAY_X_M: f32 = -25.0;
+        const FIGHT_TICKS: u64 = 40;
+        const WALK_TICKS: u64 = 300;
+        let ground = buried(HEIGHT + UNDER_M, HEIGHT - FLOOR_DOWN_M);
+        let mut mobs = mobs(Vec::new());
+        let mob = mobs
+            .spawn_personal(
+                spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL),
+                PLAYER,
+                false,
+                Some(PACE),
+                None,
+                0,
+            )
+            .expect("rows");
+        for tick_number in 0..FIGHT_TICKS + WALK_TICKS {
+            let x = if tick_number < FIGHT_TICKS {
+                NEAR_X_M
+            } else {
+                AWAY_X_M
+            };
+            mobs.tick(&[player_at(SPAWN_X + x)], tick_number * TICK_MS, &ground, 1);
+        }
+        let at = mobs.get_mut(mob).expect("mob").position;
+        assert!((at.x - SPAWN_X).abs() < NEAR_ZERO_M, "not home: {at:?}");
+        assert!((at.z - ground.terrain_m).abs() < 1e-3, "{at:?}");
+    }
+
+    #[test]
     fn a_paced_mob_waits_one_interval_after_its_fight_starts_and_between_hits() {
         const GAP_MS: u64 = 6_000;
         const SPREAD_MS: u64 = 1_000;
@@ -5810,23 +8035,164 @@ mod tests {
         assert_eq!(Arc::strong_count(&spawns), 2);
         assert_eq!(mobs.len(), 0, "nothing spawns before the cells are known");
     }
+
+    #[test]
+    fn the_open_map_leaves_out_the_mobs_of_the_season_events() {
+        const WAVE: &str = "Season_02_Event_Sulfur_Elemental_Soldier_Wave_1";
+        const EGG: &str = "Season_02_EggDefend";
+        const QUEST: &str = "Season_02_BabySandworm";
+        let kill_types =
+            KillTypes::build([WAVE, EGG, QUEST].map(|id| (id.to_owned(), "Hostile".to_owned())));
+        let wave = VitalsSpawn {
+            is_encounter: true,
+            ..spawn_at(0.0, WAVE, TEST_LEVEL)
+        };
+        let quest = spawn_at(2.0, QUEST, TEST_LEVEL);
+        let spawns = [wave, spawn_at(1.0, EGG, TEST_LEVEL), quest.clone()];
+        let ai = [marked_ai(0.0), marked_ai(1.0), marked_ai(2.0)];
+        let (kept, kept_ai) = sim_spawns(
+            &spawns,
+            &ai,
+            SpawnFilter {
+                scripted: false,
+                open_map: true,
+                kill_types: &kill_types,
+                scripted_at: &[],
+            },
+        );
+        assert_eq!(
+            &*kept,
+            &[quest][..],
+            "a quest's own mob of the season stays"
+        );
+        assert_eq!(&*kept_ai, &[marked_ai(2.0)][..]);
+    }
+
+    /// User report 2026-12-25: open-world enemies notice players from too far, and those of a
+    /// tower through its floors.
+    #[test]
+    fn a_mob_far_below_the_players_level_sees_it_10_m_less_far() {
+        const IN_FRONT_M: f32 = 8.5;
+        let changes = SightLevels::build([(-20, -10), (-10, -10), (10, 10), (20, 10)]);
+        let taken = |player_level: u32, distance_m: f32| {
+            let mut mobs = mob_with_vision(COMMON_AMBIENT, Some(COMMON_COMBAT));
+            mobs.set_player_levels([(PLAYER, player_level)], &changes);
+            run(
+                &mut mobs,
+                &[player_seen_at(0.0, distance_m)],
+                0,
+                3 * TICK_MS,
+            );
+            mobs.target(mob_entity(0))
+        };
+        assert_eq!(
+            taken(TEST_LEVEL, IN_FRONT_M),
+            Some(PLAYER),
+            "the same level"
+        );
+        assert_eq!(taken(TEST_LEVEL + 9, IN_FRONT_M), Some(PLAYER), "9 levels");
+        assert_eq!(taken(TEST_LEVEL + 10, IN_FRONT_M), None, "10 levels");
+        assert_eq!(
+            taken(TEST_LEVEL + 60, 3.0),
+            Some(PLAYER),
+            "it still sees who is near"
+        );
+    }
+
+    /// A flat ground with a wall across the way between the spawn and a player north of it, and
+    /// a floor over the spawn.
+    struct Hidden;
+
+    const WALL_AWAY_M: f32 = 2.0;
+    const FLOOR_UP_M: f32 = 2.3;
+
+    impl Ground for Hidden {
+        fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+            Some(HEIGHT)
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let crosses = |a: f32, b: f32, at: f32| (a - at) * (b - at) < 0.0;
+            (crosses(from.y, to.y, SPAWN_PLACE.y + WALL_AWAY_M)
+                || crosses(from.z, to.z, HEIGHT + FLOOR_UP_M))
+            .then_some((from, None))
+        }
+    }
+
+    #[test]
+    fn a_mob_notices_no_player_behind_a_wall_or_on_the_floor_above() {
+        let taken = |player: Seen| {
+            let mut mobs = mob_with_vision(COMMON_AMBIENT, Some(COMMON_COMBAT));
+            for step in 0..3 {
+                mobs.tick(&[player], step * TICK_MS, &Hidden, 1);
+            }
+            mobs.target(mob_entity(0))
+        };
+        assert_eq!(taken(player_seen_at(0.0, 8.5)), None, "behind the wall");
+        assert_eq!(
+            taken(player_seen_at(0.0, 3.0)),
+            None,
+            "near, behind the wall"
+        );
+        assert_eq!(
+            taken(player_seen_at(70.0, 5.0)),
+            Some(PLAYER),
+            "beside the wall"
+        );
+        let mut above = player_seen_at(90.0, 1.0);
+        above.position.z += 3.0;
+        assert_eq!(taken(above), None, "on the floor above");
+    }
+
+    /// Live 2026-12-25 06:24Z: knights stuck on their way home took no hits with a player there.
+    #[test]
+    fn a_mob_stuck_in_its_reset_beside_a_player_goes_home_and_takes_hits_again() {
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let wall_x = SPAWN_X + TEST_LEASH_M + 5.0;
+        mobs.get_mut(entity).expect("mob").position.x = wall_x;
+        let beside = player_at(SPAWN_X + 2.0 * TEST_LEASH_M);
+        let mut now_ms = 0;
+        while at(&mobs, 0).x > SPAWN_X + 1.0 {
+            assert!(now_ms <= RESET_STUCK_MS + RESET_GAP_MS, "still stuck");
+            // A wall holds it.
+            mobs.get_mut(entity).expect("mob").position.x = wall_x;
+            tick(&mut mobs, std::slice::from_ref(&beside), now_ms);
+            now_ms += TICK_MS;
+        }
+        assert!(now_ms >= RESET_STUCK_MS, "a walk home gets its time");
+        let near = player_at(SPAWN_X + 1.0);
+        tick(&mut mobs, std::slice::from_ref(&near), now_ms);
+        assert!(
+            mobs.hurt(entity, PLAYER, near.position, 1, now_ms + TICK_MS),
+            "a hit lands again"
+        );
+    }
 }
 
 /// Mobs that run the game's own trees (the AI data file of `local-data/content`; run
 /// `content-tool ai-data` first).
 #[cfg(all(test, feature = "local-data"))]
 mod retail_tests {
+    mod boss_bars;
+    mod called_beetle;
+    mod comeback_replay;
+    mod deaths_door;
+    mod mage_panthers;
+
     use std::time::{Duration, Instant};
 
     use nw_ai::AiData;
     use nw_content::combat::{CombatRows, MobType};
+    use nw_content::status_effects::Control;
     use nw_formats::objectstream::lowercase_crc32;
 
     use super::tests::{Flat, HEIGHT, PLAYER, SPAWN_X, TICK_MS, at, every, player_at, spawn_at};
     use super::*;
     use crate::combat::test_support::{TEST_LEVEL, test_source};
     use crate::combat::tests::test_combat;
-    use crate::mob_ai::{AiRates, LookAssets};
+    use crate::mob_ai::{AiRates, LookAssets, ObjectivePlace, SliceVitals};
 
     /// The slice assets of the beach boar, the tutorial's swarmer and the risen (their
     /// creature animation rows).
@@ -5869,6 +8235,15 @@ mod retail_tests {
                 .iter()
                 .any(|effect| data.name(*effect) == "AI_Enable_Stagger")
         );
+        let digger = arch("slices/characters/undead_gravedigger.dynamicslice");
+        let own: Vec<&str> = digger.abilities.iter().map(|id| data.name(*id)).collect();
+        assert_eq!(
+            own,
+            [
+                "AI_Gravedigger_SiphonLifeSteal",
+                "AI_Gravedigger_MinStamDMGReceived"
+            ]
+        );
         let grit = grid_action(bear, "ActivateGrit").expect("the grit action");
         assert!(grit.grit_on.is_some() && grit.activation.is_some());
         let stagger = grid_action(bear, "Reaction_Staggered").expect("the stagger");
@@ -5882,6 +8257,39 @@ mod retail_tests {
         assert_eq!(cases, ["r_Stagger_F", "r_Stagger_B"]);
         let loth = arch("slices/characters/evil_knight_heavy_commanderloth_boss.dynamicslice");
         assert!(grid_action(loth, "ActivateGrit").is_none());
+    }
+
+    /// Each clip of the build that changes a body does it at its start, and the bear stands up in
+    /// `Trans_Quad_To_Bi`.
+    #[test]
+    fn the_retail_body_clips_change_the_body_at_their_start() {
+        let data = retail_data();
+        let mut stands_up = false;
+        let mut clips = 0;
+        for cage in &data.cage_actions {
+            let variants = cage
+                .variants
+                .iter()
+                .chain(&cage.weapon_variants)
+                .chain(cage.fragment_cases.iter().flat_map(|case| &case.variants));
+            for window in variants.flat_map(|variant| &variant.windows) {
+                if data.name(window.kind) != "ChangeCharacterCollider" {
+                    continue;
+                }
+                let param = |name: &str| {
+                    window
+                        .params
+                        .iter()
+                        .find(|(known, _)| data.name(*known) == name)
+                        .map(|(_, value)| data.name(*value))
+                };
+                clips += 1;
+                assert_eq!(param("ChangeOnEnter"), Some("true"));
+                stands_up |= data.name(cage.action) == "Trans_Quad_To_Bi"
+                    && param("ConfigId") == Some("Biped");
+            }
+        }
+        assert!(clips > 0 && stands_up, "{clips} clips");
     }
 
     /// The retail bear and withered brute slices name the large status effect FX list (their
@@ -5936,19 +8344,35 @@ mod retail_tests {
         kinds: &[(&str, [u8; ASSET_ID_LEN])],
         design_ai: Arc<[Option<SpawnAi>]>,
     ) -> Mobs {
+        typed_retail_mobs(spawns, kinds, design_ai, &MobType::PLAIN)
+    }
+
+    /// [`designed_retail_mobs`] whose vitals ids all have the rows `kind`
+    fn typed_retail_mobs(
+        spawns: Vec<VitalsSpawn>,
+        kinds: &[(&str, [u8; ASSET_ID_LEN])],
+        design_ai: Arc<[Option<SpawnAi>]>,
+        kind: &MobType,
+    ) -> Mobs {
         let looks: LookAssets = kinds
             .iter()
             .map(|(id, asset)| (lowercase_crc32(id), *asset))
             .collect();
         let mut source = test_source();
-        source.base_types.extend(
-            kinds
-                .iter()
-                .map(|(id, _)| ((*id).to_owned(), MobType::PLAIN)),
-        );
+        source
+            .base_types
+            .extend(kinds.iter().map(|(id, _)| ((*id).to_owned(), kind.clone())));
         let mut combat = test_combat();
         combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
-        combat.ai = Arc::new(MobAi::new(retail_data(), AiRates::default(), looks));
+        let slice_vitals = SliceVitals::of(
+            kinds
+                .iter()
+                .map(|(id, asset)| (lowercase_crc32(id), *asset, true)),
+            HashMap::new(),
+        );
+        combat.ai = Arc::new(
+            MobAi::new(retail_data(), AiRates::default(), looks).with_slice_vitals(slice_vitals),
+        );
         let mut mobs = Mobs::new(spawns.into(), &combat);
         mobs.set_ai(design_ai);
         mobs.set_cells(every);
@@ -5965,10 +8389,129 @@ mod retail_tests {
         }
     }
 
+    /// a mob ends a player who is down as retail does: a fidget, 1.5 s of idle, then its finisher
+    /// (recording 874: `Combat_Fidget` 0.51 s after the fall, `Combat_Idle` 2.32 s, `Attack_Bite`
+    /// 3.78 s). it keeps the dead player until the player is gone
+    #[test]
+    fn a_retail_chameleon_finishes_a_player_who_is_down() {
+        const ID: &str = "Chameleon";
+        const ASSET: &str = "c3d0d74ae4255f5a956f6b2c36e35d16";
+        const FALL_MS: u64 = 3_000;
+        const DOWN_MS: u64 = 12_000;
+        const FINISH: [&str; 3] = ["Combat_Fidget", "Combat_Idle", "Attack_Bite"];
+        let mut mobs = retail_mobs(
+            vec![spawn_at(SPAWN_X, ID, TEST_LEVEL)],
+            &[(ID, asset(ASSET))],
+        );
+        let player = player_at(SPAWN_X + 2.0);
+        let (mut fragments, mut serial) = (Vec::new(), None);
+        let spares = |attacks: Vec<MobAttackIntent>| {
+            let strikes = attacks.into_iter().filter_map(|attack| attack.strike);
+            strikes
+                .map(|strike| strike.spares_downed)
+                .collect::<Vec<_>>()
+        };
+        for now in (0..FALL_MS).step_by(TICK_MS as usize) {
+            let strikes = spares(mobs.tick(&[player], now, &Flat, 1));
+            assert!(!strikes.contains(&false), "an ordinary move at {now} ms");
+            played(&mobs, mob_entity(0), &mut serial, &mut fragments);
+        }
+        assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "{fragments:?}");
+        mobs.set_fallen(vec![PLAYER], Vec::new());
+        fragments.clear();
+        let mut strikes = Vec::new();
+        for now in (FALL_MS..FALL_MS + DOWN_MS).step_by(TICK_MS as usize) {
+            strikes.extend(spares(mobs.tick(&[player], now, &Flat, 1)));
+            played(&mobs, mob_entity(0), &mut serial, &mut fragments);
+        }
+        assert!(strikes.contains(&false), "its finisher ends him");
+        assert!(
+            fragments.windows(FINISH.len()).any(|run| run == FINISH),
+            "{fragments:?}"
+        );
+        let died = FALL_MS + DOWN_MS;
+        mobs.set_fallen(Vec::new(), vec![player]);
+        for step in 0..10 {
+            mobs.tick(&[], died + step * TICK_MS, &Flat, 1);
+        }
+        assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "nobody else");
+        mobs.set_fallen(Vec::new(), Vec::new());
+        mobs.tick(&[], died + 10 * TICK_MS, &Flat, 1);
+        assert_eq!(mobs.target(mob_entity(0)), None, "the player is gone");
+    }
+
+    /// Retail: 73 to 89 % of the stuns of players started the mob's fragment `Stun` 0.43 to
+    /// 0.63 s after the hit (reaction, then `r_Stun_Loop`), and no attack came in the stun. Its
+    /// end plays `r_Stun_End`, and the mob fights on.
+    #[test]
+    fn a_stunned_retail_risen_plays_its_stun_and_its_end() {
+        const ID: &str = "Risen";
+        const FIGHT_MS: u64 = 3_000;
+        const STUN_MS: u64 = 3_000;
+        const AFTER_MS: u64 = 8_000;
+        const REACTION_MS: u64 = 1_000;
+        const HIT_POWER: u32 = 2;
+        /// The retail times from the hit to the stun, with a tick on each side.
+        const STUN_START_MS: std::ops::RangeInclusive<u64> = 400..=700;
+        const LOOP: &str = "r_Stun_Loop";
+        const END: &str = "r_Stun_End";
+        let mut mobs = retail_mobs(
+            vec![spawn_at(SPAWN_X, ID, TEST_LEVEL)],
+            &[(ID, asset(RISEN))],
+        );
+        let mob = mob_entity(0);
+        let player = [player_at(SPAWN_X + 2.0)];
+        let mut now = 0;
+        while now < FIGHT_MS {
+            mobs.tick(&player, now, &Flat, 1);
+            now += TICK_MS;
+        }
+        assert_eq!(mobs.target(mob), Some(PLAYER), "it fights");
+        let hit_ms = now;
+        let stun = HeldEffects {
+            control: Control {
+                stunned: true,
+                ..Control::default()
+            },
+            ..HeldEffects::default()
+        };
+        mobs.set_held_effects([(mob, Some(stun))]);
+        mobs.react(mob, now, (REACTION_MS, HIT_POWER));
+        let (mut serial, mut fragments) = (None, Vec::new());
+        let mut loop_ms = None;
+        let start = at(&mobs, 0);
+        while now < hit_ms + STUN_MS {
+            let attacks = mobs.tick(&player, now, &Flat, 1);
+            assert!(attacks.is_empty(), "no attack in the stun at {now} ms");
+            played(&mobs, mob, &mut serial, &mut fragments);
+            if loop_ms.is_none() && fragments.last().is_some_and(|last| last == LOOP) {
+                loop_ms = Some(now - hit_ms);
+            }
+            now += TICK_MS;
+        }
+        assert!(
+            loop_ms.is_some_and(|after| STUN_START_MS.contains(&after)),
+            "{loop_ms:?} {fragments:?}"
+        );
+        assert_eq!(fragments.last().map(String::as_str), Some(LOOP));
+        assert!(at(&mobs, 0).horizontal_distance(start) < f32::EPSILON);
+        mobs.set_held_effects([(mob, None)]);
+        fragments.clear();
+        let mut attacks = 0;
+        while now < hit_ms + STUN_MS + AFTER_MS {
+            attacks += mobs.tick(&player, now, &Flat, 1).len();
+            played(&mobs, mob, &mut serial, &mut fragments);
+            now += TICK_MS;
+        }
+        assert_eq!(fragments.first().map(String::as_str), Some(END));
+        assert!(fragments.len() > 1, "its tree goes on: {fragments:?}");
+        assert!(attacks > 0, "it attacks again");
+    }
+
     /// Retail: the invasion siege grunt shares `Invasion_Grunt`'s vitals but shows
     /// `invasion_grunt_cowlauncher.dynamicslice` (mob prefab table, build 25810808): a GM mob
     /// spawned with that slice shows it on its card and runs the slice's tree; one spawned
-    /// without shows the vitals id's most seen look.
+    /// without shows the vitals id's default look.
     #[test]
     fn a_gm_mob_shows_its_own_slice_and_runs_its_tree() {
         const ID: &str = "Invasion_Grunt";
@@ -6100,7 +8643,7 @@ mod retail_tests {
         };
         mobs.tree_mut(mob_entity(0))
             .expect("a tree")
-            .set_attack_objective(Some((OBJECTIVE, objective)));
+            .set_attack_objective(Some((OBJECTIVE, ObjectivePlace::at(objective))));
         let watcher = player_at(SPAWN_X - WATCHER_M);
         let (mut strikes, mut fragments, mut serial) = (Vec::new(), Vec::new(), None);
         for now in (0..RUN_MS).step_by(TICK_MS as usize) {
@@ -6129,6 +8672,72 @@ mod retail_tests {
             fragments.iter().any(|fragment| fragment == STRUCTURE_ROW),
             "{fragments:?}"
         );
+    }
+
+    /// Each kind of invasion mob crosses the way from a wave's place to a fort structure with no
+    /// player near and strikes it (the wave places of the fort slices are up to 130 m from the
+    /// claim); the bomber's strike is the blast it casts there, and its own clip kills it.
+    #[test]
+    fn the_retail_invasion_mobs_cross_their_lane_and_strike_the_structure() {
+        const MOBS: [(&str, &str); 4] = [
+            ("Invasion_Grunt", GRUNT),
+            ("Invasion_Sniper", SNIPER),
+            ("Invasion_Brute", BRUTE),
+            ("Invasion_Bomber", BOMBER),
+        ];
+        const GRUNT: &str = "1d607a8e69625e18a309ad9500e85138";
+        const SNIPER: &str = "936368471f2d589baf1fd1183bb716a9";
+        const BRUTE: &str = "865b3626b83c54c49a78767ddd7f94b7";
+        const BOMBER: &str = "5f24f91f8a5b5d1e84bde2f404d2bc33";
+        const BLAST: &str = "Invasion_Bomber_SelfDestruct";
+        const BLAST_M: f32 = 5.0;
+        const STRUCTURE: u64 = 1 << 44;
+        const LANE_M: f32 = 130.0;
+        const RUN_MS: u64 = 120_000;
+        for (id, slice) in MOBS {
+            let mut mobs = retail_mobs(Vec::new(), &[(id, asset(slice))]);
+            let mob = mobs
+                .spawn_gm(
+                    spawn_at(SPAWN_X, id, TEST_LEVEL),
+                    Some(SpawnAi::default()),
+                    Some(asset(slice)),
+                )
+                .expect("a mob");
+            let (spawn, _) = mobs.places(mob).expect("its place");
+            let place = Position {
+                x: spawn.x + LANE_M,
+                ..spawn
+            };
+            mobs.tree_mut(mob)
+                .expect("a tree")
+                .set_attack_objective(Some((STRUCTURE, ObjectivePlace::at(place))));
+            let (mut strikes, mut fragments, mut serial) = (Vec::new(), Vec::new(), None);
+            let (mut blasts, mut self_hits) = (Vec::new(), Vec::new());
+            for now in (0..RUN_MS).step_by(TICK_MS as usize) {
+                strikes.extend(mobs.tick(&[], now, &Flat, 1));
+                played(&mobs, mob, &mut serial, &mut fragments);
+                let at = mobs.places(mob).expect("its place").0;
+                blasts.extend(
+                    mobs.take_casts()
+                        .into_iter()
+                        .map(|(_, cast)| (cast.spell, at)),
+                );
+                self_hits.extend(mobs.take_self_hits());
+            }
+            if id == "Invasion_Bomber" {
+                assert!(strikes.is_empty(), "{strikes:?}");
+                let (spell, at) = blasts.first().expect("a blast");
+                assert_eq!(spell, BLAST);
+                let away = at.horizontal_distance(place);
+                assert!(away <= BLAST_M, "{away} m from the structure");
+                assert!(!self_hits.is_empty(), "its own hit");
+                continue;
+            }
+            let first = strikes.first().unwrap_or_else(|| {
+                panic!("{id}: no strike at {:?}: {fragments:?}", mobs.places(mob))
+            });
+            assert_eq!(first.target, STRUCTURE, "{id}");
+        }
     }
 
     #[test]
@@ -6169,6 +8778,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 4.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut strikes: Vec<(u64, MobAttackIntent)> = Vec::new();
         let mut fragments = [Vec::new(), Vec::new()];
@@ -6284,6 +8894,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut rows: Vec<String> = Vec::new();
         let mut fragments = Vec::new();
@@ -6349,6 +8960,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + FAR_M,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -6422,10 +9034,12 @@ mod retail_tests {
     ) -> Vec<String> {
         /// How far the player is: out of every sense of the mob.
         const FAR_M: f32 = 40.0;
-        /// Where the player then is from the spawn: 5 m off, on the side where nothing stands
-        /// between the two (the live place of 2026-11-30 19:28:09 UTC, 9.8 m off, lies behind
-        /// solids of the camp, which hide a player since the mobs' sight stops at walls).
-        const NEAR_OFFSET_M: [f32; 3] = [-1.91, 4.62, 0.0];
+        /// Where the player then is from the spawn: where a sleeping navigator of this server
+        /// saw a player (live 2026-11-30 19:28:09 UTC: the player at 6857.0, 2217.0, 41.84 and
+        /// the mob at 6861.80, 2208.43, 43.11).
+        /// Half that way: a wall stands between those two places, and a mob here notices nobody
+        /// through a wall (own rule).
+        const NEAR_OFFSET_M: [f32; 3] = [-2.40, 4.285, -0.635];
         let (mut mobs, spawn) = mob_at_its_spawn(ground, vitals_id, slice, place, MobType::PLAIN);
         let far = Seen {
             entity: PLAYER,
@@ -6434,6 +9048,7 @@ mod retail_tests {
                 y: spawn.position[1],
                 z: spawn.position[2],
             },
+            facing: None,
         };
         let [east_m, north_m, up_m] = NEAR_OFFSET_M;
         let near = Seen {
@@ -6534,69 +9149,6 @@ mod retail_tests {
         }
     }
 
-    /// User report 2026-12-28 (Shallow Waters Alpha): the creatures that call helpers by a clip
-    /// of an action (`SpawnSlice`) bring them in a fight, on their retail trees, and never more
-    /// than their spawner keeps alive.
-    #[test]
-    fn callers_bring_their_helpers_in_a_fight() {
-        const FIGHT_MS: u64 = 60_000;
-        const CALLERS: [(&str, &str, &str, &str, usize); 3] = [
-            (
-                "Wolf_Alpha",
-                "721f88d00c1354f28dd0d4e2d87affd4",
-                "Wolf_Minion",
-                "524d6e11e7f55c8788f78254406a43fd",
-                2,
-            ),
-            (
-                "Damned_Priest_Named_07SM06",
-                "2ad0c6bf81d459589fe2f2fe1a24bc36",
-                "Priest_Lesser_DamnedHound",
-                "4fdd641df88f599197b9e03e35f56cdf",
-                4,
-            ),
-            (
-                "Swamp_Dryad_Shaman_58",
-                "4c02575ded3c50fda413f3175133bd52",
-                "Swamp_Dryad_Shaman_Minion",
-                "5b0adb095e7058c880698f30c85653a1",
-                2,
-            ),
-        ];
-        let mut missing = Vec::new();
-        for (caller, caller_slice, helper, helper_slice, most) in CALLERS {
-            let kinds = [(caller, asset(caller_slice)), (helper, asset(helper_slice))];
-            let mut mobs = retail_mobs(vec![spawn_at(SPAWN_X, caller, TEST_LEVEL)], &kinds);
-            let looks: LookAssets = kinds
-                .iter()
-                .map(|(id, slice)| (lowercase_crc32(id), *slice))
-                .collect();
-            mobs.ai = Arc::new(
-                MobAi::new(retail_data(), AiRates::default(), looks).with_slice_vitals(
-                    [(asset(helper_slice), lowercase_crc32(helper))]
-                        .into_iter()
-                        .collect(),
-                ),
-            );
-            let player = player_at(SPAWN_X + 4.0);
-            let (mut fragments, mut serial, mut first) = (Vec::new(), None, None);
-            for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
-                mobs.tick(&[player], now, &Flat, 1);
-                played(&mobs, mob_entity(0), &mut serial, &mut fragments);
-                let helpers = mobs.live_entities().len() - 1;
-                assert!(helpers <= most, "{caller}: {helpers} helpers");
-                if helpers > 0 && first.is_none() {
-                    first = Some((now, helpers));
-                }
-            }
-            println!("{caller}: first {first:?} of {fragments:?}");
-            if first.is_none() {
-                missing.push(caller);
-            }
-        }
-        assert!(missing.is_empty(), "no helpers: {missing:?}");
-    }
-
     /// The captain of the pirate shore camp of Monarch's Bluffs (`Undead_Berserker_Named_07`,
     /// `DifficultyTierOverride` 3) rages once and then fights.
     /// - Retail (own capture of 2026-11-30, 3648221.97 s to 3648246.82 s): `Alert_Turn`,
@@ -6635,6 +9187,7 @@ mod retail_tests {
                 y: spawn.position[1],
                 z: spawn.position[2],
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -6739,7 +9292,7 @@ mod retail_tests {
             spawn.vitals_id == id
                 && spawn.level == BARREL_LEVEL
                 && (spawn.position[0] - CAPITAL[0]).hypot(spawn.position[1] - CAPITAL[1])
-                    <= SPAWN_GROUP_M
+                    <= AREA_GROUP_M
         }));
         // The slice of each gimmick group is a start object of the encounter objects table,
         // with the group's asset: retail's own card (`world::encounter_roots`).
@@ -6914,6 +9467,7 @@ mod retail_tests {
                     Seen {
                         entity: PLAYER + u64::from(boar),
                         position,
+                        facing: None,
                     }
                 })
                 .collect();
@@ -6974,7 +9528,7 @@ mod retail_tests {
         assert!((veil.centre.horizontal_distance(spawn) - 1.67).abs() < 0.01);
         let (face, _) = veil.stand_in(LIVE_PLAYER);
         assert!(face.horizontal_distance(LIVE_PLAYER) < 0.1, "{face:?}");
-        assert_eq!(mobs.respawn_ms_of(index), 10_000);
+        assert_eq!(mobs.comeback_of(index), Comeback::After(10_000));
     }
 
     /// A body's middle sits its offset (right, forward) from its place, turned by its facing.
@@ -7016,7 +9570,7 @@ mod retail_tests {
                 MobBody {
                     radius_m: RADIUS_M,
                     offset_m: [0.0, AHEAD_M],
-                    half_line_m: UPRIGHT,
+                    ..DEFAULT_MOB_BODY
                 },
             )],
         )));
@@ -7033,6 +9587,93 @@ mod retail_tests {
             "{middle:?}"
         );
         assert_eq!(middle, body_centre(place, yaw, [0.0, AHEAD_M * scale]));
+        let root = mobs.root_of_centre(mob, middle);
+        assert!(root.horizontal_distance(place) < 1e-4, "{root:?}");
+    }
+
+    /// The body that a clip gave a mob is the one that a player meets and hits, from the time that
+    /// the player sees the clip.
+    #[test]
+    fn a_player_meets_the_body_that_a_clip_gave_the_mob() {
+        const ID: &str = "Boar_Named_00";
+        const ASSET: &str = "60c339cf008e57d0822fa82fd9472955";
+        const CLIP_MS: u64 = 1_000;
+        /// the mammoth's
+        const OWN: MobBody = MobBody {
+            radius_m: 1.1,
+            half_line_m: [0.0, 1.0],
+            ..DEFAULT_MOB_BODY
+        };
+        const STAGGERED: MobBody = MobBody {
+            radius_m: 1.5,
+            offset_m: [0.0, -2.5],
+            half_line_m: [0.0, 0.5],
+            heights_m: Some([-1.506, 1.506]),
+        };
+        /// the echidna's
+        const POUNCE: MobBody = MobBody {
+            radius_m: 1.0,
+            heights_m: Some([3.0, 6.0]),
+            ..DEFAULT_MOB_BODY
+        };
+        const POUNCE_MS: u64 = 2_000;
+        const PLAYER_HEIGHT_M: f32 = 1.62;
+        let mut mobs = retail_mobs(
+            vec![spawn_at(SPAWN_X, ID, TEST_LEVEL)],
+            &[(ID, asset(ASSET))],
+        );
+        let creature = CreatureBody {
+            own: OWN,
+            named: vec![
+                ("Staggered".to_owned(), STAGGERED),
+                ("PounceAttack".to_owned(), POUNCE),
+            ],
+            passes_players: false,
+        };
+        mobs.set_bodies(Arc::new(MobBodies::new(
+            [],
+            [(lowercase_crc32(ID), creature)],
+        )));
+        mobs.set_cells(every);
+        mobs.tick(&[], 0, &Flat, 1);
+        let mob = mob_entity(0);
+        let scale = mobs.model_scale(mob);
+        let place = at(&mobs, 0);
+        let yaw = mobs.facing(mob);
+        let meets = |mobs: &Mobs, at_ms: u64, body: MobBody, on_ground: bool| {
+            let met = mobs
+                .bodies_facing(mob, place, yaw, at_ms)
+                .next()
+                .expect("its capsule");
+            let middle = body_centre(
+                place,
+                yaw.expect("a tree"),
+                body.offset_m.map(|metres| metres * scale),
+            );
+            assert!((met.radius_m - body.radius_m * scale).abs() < 1e-4);
+            assert!((met.x - middle.x).hypot(met.y - middle.y) < 1e-4);
+            let stop = met.stop_m(
+                nw_sim_core::character::PLAYER_RADIUS_M,
+                place.z,
+                place.z + PLAYER_HEIGHT_M,
+            );
+            assert_eq!(stop.is_some(), on_ground);
+        };
+        meets(&mobs, CLIP_MS, OWN, true);
+        let Some(Mind::Tree(mind)) = mobs.live.get_mut(&0).map(|live| &mut live.mind) else {
+            panic!("a tree");
+        };
+        mind.wear(Some(0), CLIP_MS);
+        meets(&mobs, CLIP_MS - 1, OWN, true);
+        meets(&mobs, CLIP_MS, STAGGERED, true);
+        assert!((mobs.capsule(mob).radius_m - STAGGERED.radius_m * scale).abs() < 1e-4);
+        let middle = mobs.body_centre(mob, place);
+        assert!((middle.horizontal_distance(place) - 2.5 * scale).abs() < 1e-3);
+        let Some(Mind::Tree(mind)) = mobs.live.get_mut(&0).map(|live| &mut live.mind) else {
+            panic!("a tree");
+        };
+        mind.wear(Some(1), POUNCE_MS);
+        meets(&mobs, POUNCE_MS, POUNCE, false);
     }
 
     #[test]
@@ -7042,7 +9683,9 @@ mod retail_tests {
         // the player saw it jump back and forth through its body. Retail beach boars (newchar
         // 2026-09-18, Windsward 2026-11-30) played every `Attack_Gore` 1.60 m or more from the
         // player. The boar tree's charge comes for a target 3 to 7 m away
-        // ([`a_boar_charge_strikes_the_player_it_runs_into`]).
+        // ([`a_boar_charge_strikes_the_player_it_runs_into`]). only the run of it goes through a
+        // body: it has a `DisableCollision` clip from its start on (the elk's and the bear's
+        // have none).
         const ID: &str = "Boar_Named_00";
         const ASSET: &str = "60c339cf008e57d0822fa82fd9472955";
         /// Boars far apart, each with its own player standing still north of it.
@@ -7060,21 +9703,31 @@ mod retail_tests {
             .map(|boar| spawn_at(SPAWN_X + APART_M * boar as f32, ID, TEST_LEVEL))
             .collect();
         let mut mobs = retail_mobs(spawns, &[(ID, asset(ASSET))]);
-        let homes: Vec<Position> = (0..BOARS).map(|boar| at(&mobs, boar)).collect();
+        let ahead = |place: Position, ahead_m| Position {
+            y: place.y + ahead_m,
+            ..place
+        };
+        let mut stands: Vec<Position> = (0..BOARS)
+            .map(|boar| ahead(at(&mobs, boar), CLOSE_M))
+            .collect();
         let stop_m = mobs.capsule(mob_entity(0)).radius_m + nw_sim_core::character::PLAYER_RADIUS_M;
         let mut nearest = f32::INFINITY;
-        let mut beyond = Vec::new();
+        let mut last_m = vec![f32::INFINITY; BOARS as usize];
+        let mut ran_through = false;
         let mut struck = 0;
         for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
-            let ahead_m = if now < CLOSE_MS { CLOSE_M } else { BACK_M };
+            if (CLOSE_MS..CLOSE_MS + TICK_MS).contains(&now) {
+                // ahead of the boar's own place: a charge can end past the player
+                stands = (0..BOARS)
+                    .map(|boar| ahead(at(&mobs, boar), BACK_M))
+                    .collect();
+            }
             let seen: Vec<Seen> = (0..BOARS)
-                .zip(&homes)
-                .map(|(boar, home)| Seen {
+                .zip(&stands)
+                .map(|(boar, &position)| Seen {
                     entity: PLAYER + u64::from(boar),
-                    position: Position {
-                        y: home.y + ahead_m,
-                        ..*home
-                    },
+                    position,
+                    facing: None,
                 })
                 .collect();
             struck += mobs
@@ -7084,10 +9737,12 @@ mod retail_tests {
                 .count();
             for (boar, player) in (0..BOARS).zip(&seen) {
                 let place = at(&mobs, boar);
-                nearest = nearest.min(place.horizontal_distance(player.position));
-                // North of its player: it went through the player's body.
-                if place.y > player.position.y + stop_m {
-                    beyond.push((boar, now, place.y - player.position.y));
+                let apart = place.horizontal_distance(player.position);
+                let last = std::mem::replace(&mut last_m[boar as usize], apart);
+                if mobs.passed_bodies(mob_entity(boar), now) {
+                    ran_through |= apart < stop_m - SLACK_M;
+                } else if apart < last {
+                    nearest = nearest.min(apart);
                 }
             }
         }
@@ -7096,10 +9751,7 @@ mod retail_tests {
             nearest >= stop_m - SLACK_M,
             "a boar came {nearest} m near its player"
         );
-        assert!(
-            beyond.is_empty(),
-            "boars went through their players: {beyond:?}"
-        );
+        assert!(ran_through, "the run of a charge goes through a body");
     }
 
     #[test]
@@ -7118,6 +9770,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         // His damage table's rows of the great axe attacks and of the anchor slam
         // (`javelindata_damagetable_damned_firstmate`).
@@ -7165,6 +9818,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -7191,15 +9845,18 @@ mod retail_tests {
     #[test]
     fn janszoon_lands_most_close_attacks_on_a_player_who_circles_him() {
         // Live 2026-11-26: the first mate missed a player who moved around him (00:21 to 00:23
-        // UTC: 13 hits, 13 `out of reach`). A close attack lands when the player stands in the
-        // reach of its damage window from his body's middle while the window is open (the sim's
-        // swing judge, `SimWorld::mob_swing_reaches`). The player walks a circle of 2.5 m around
+        // UTC: 13 hits, 13 `out of reach`). A close attack lands when the shape of its damage
+        // window meets the player's body while the window is open (the sim's swing judge,
+        // `SimWorld::mob_swing_reaches`). The player walks a circle of 2.5 m around
         // his spawn. Sim check 2026-11-26: 20 of 20 close strikes land with the strafe facing of
         // `nw_sim_core::steering::StrafeFacing::Converge`, and 23 of 23 with the config's turn
         // cap, so at a walk the facing rule does not decide it; at the default speed of 5.5 m/s
         // both land 6 of 18 (Unknown: the retail rate against a player that fast).
+        use crate::world::hit_shape::{PLAYER_CAPSULE, SwingMoment, body_frame, swung};
         const FIGHT_MS: u64 = 120_000;
         const CIRCLE_M: f32 = 2.5;
+        /// how fast the player walks round, m/s
+        const WALK_SPEED_MPS: f32 = 2.0;
         const CLOSE_PREFIX: &str = "Attack_Close_";
         const MIN_CLOSE_STRIKES: usize = 5;
         const MS_PER_S: f32 = 1_000.0;
@@ -7208,16 +9865,15 @@ mod retail_tests {
             &[(JANSZOON_ID, asset(JANSZOON))],
         );
         let mob = mob_entity(0);
-        let body_m = mobs.capsule(mob).radius_m;
         let mut fragments = Vec::new();
         let mut serial = None;
-        // The open close strikes: until when each is judged, and its reach.
-        let mut open: Vec<(u64, f32)> = Vec::new();
+        // The open close strikes, each with the moment it was judged last.
+        let mut open: Vec<(crate::mob_ai::Strike, Option<SwingMoment>)> = Vec::new();
         let (mut landed, mut missed) = (0_usize, 0_usize);
         let centre = at(&mobs, 0);
         for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
             #[allow(clippy::cast_precision_loss, reason = "ms of a two-minute fight")]
-            let angle = nw_sim_core::character::WALK_SPEED_MPS / CIRCLE_M * now as f32 / MS_PER_S;
+            let angle = WALK_SPEED_MPS / CIRCLE_M * now as f32 / MS_PER_S;
             let player = Seen {
                 entity: PLAYER,
                 position: Position {
@@ -7225,6 +9881,7 @@ mod retail_tests {
                     y: centre.y + CIRCLE_M * angle.cos(),
                     ..centre
                 },
+                facing: None,
             };
             let close = fragments
                 .last()
@@ -7235,18 +9892,25 @@ mod retail_tests {
                 .filter_map(|hit| hit.strike)
                 .filter(|_| close)
             {
-                open.push((
-                    strike.open_until_ms.unwrap_or(now),
-                    strike.reach.reach_m + body_m + nw_sim_core::character::PLAYER_RADIUS_M,
-                ));
+                open.push((strike, None));
             }
             played(&mobs, mob, &mut serial, &mut fragments);
-            let distance = at(&mobs, 0).horizontal_distance(player.position);
-            open.retain(|(until_ms, reach_m)| {
-                if distance <= *reach_m {
+            let moment = SwingMoment {
+                at_ms: now,
+                frame: body_frame(at(&mobs, 0), mobs.facing(mob).expect("a tree")),
+            };
+            open.retain_mut(|(strike, judged)| {
+                let shape = strike.shape.as_ref().expect("a hit shape");
+                let from = judged.unwrap_or(SwingMoment {
+                    at_ms: shape.opens_ms,
+                    ..moment
+                });
+                *judged = Some(moment);
+                let swept = swung(shape, from, moment).expect("a path");
+                if swept.touches(player.position, PLAYER_CAPSULE) {
                     landed += 1;
                     false
-                } else if now >= *until_ms {
+                } else if strike.open_until_ms.is_none_or(|until_ms| now >= until_ms) {
                     missed += 1;
                     false
                 } else {
@@ -7353,6 +10017,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let moves = fragment_moves(&mut mobs, mob_entity(0), (player, &Flat), FIGHT_MS, DODGE);
         assert!(!moves.is_empty(), "he dodges back");
@@ -7386,6 +10051,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 ..player_at(SPAWN_X).position
             },
+            facing: None,
         };
         let moves = fragment_moves(&mut mobs, mob_entity(0), (player, &Flat), FIGHT_MS, DASH);
         assert!(!moves.is_empty(), "it dashes back");
@@ -7433,6 +10099,7 @@ mod retail_tests {
                     y,
                     z: ground.height_at(x, y).unwrap_or(place[2]),
                 },
+                facing: None,
             };
             mobs.tick(&[player], now, &ground, 1);
             let Some((shown, action, fragment)) = mobs.shown(mob_entity(0)) else {
@@ -7512,6 +10179,7 @@ mod retail_tests {
                 y: JAVELINEER_SPAWN[1],
                 z: JAVELINEER_SPAWN[2],
             },
+            facing: None,
         };
         let dashes = fragment_moves(
             &mut mobs,
@@ -7555,6 +10223,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 z: HEIGHT,
             },
+            facing: None,
         };
         let mut fragments = Vec::new();
         let mut serial = None;
@@ -7603,6 +10272,7 @@ mod retail_tests {
                 y: super::tests::ROW_Y + 2.0,
                 z: HEIGHT,
             },
+            facing: None,
         };
         let mut farthest: f32 = 0.0;
         let mut nearest: f32 = 0.0;
@@ -7664,6 +10334,7 @@ mod retail_tests {
                     y: super::tests::ROW_Y + 2.0,
                     z: HEIGHT,
                 },
+                facing: None,
             };
             let seen: &[Seen] = if now < RUN_UNTIL_MS { &[player] } else { &[] };
             mobs.tick(seen, now, &Flat, 1);
@@ -7733,7 +10404,7 @@ mod retail_tests {
                 let world = WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
                 let collision =
                     LevelCollision::load(&layout, OPEN_WORLD_LEVEL).expect("collision file");
-                let mob_bodies = collision.bodies_for(nw_world::collision::QueryFilter::Ai);
+                let mob_bodies = collision.stated_bodies_for(nw_world::collision::QueryFilter::Ai);
                 let nav_marks = collision.nav_marks.clone();
                 let index = Arc::new(CollisionIndex::new(LevelCollision {
                     deferred: Vec::new(),
@@ -7742,8 +10413,11 @@ mod retail_tests {
                 let marks = Arc::new(nw_world::collision_index::NavMarkIndex::of(
                     &index, &nav_marks,
                 ));
-                LevelGround::new(Arc::new(world), Arc::new(index.with_bodies(mob_bodies)))
-                    .with_marks(marks)
+                LevelGround::new(
+                    Arc::new(world),
+                    Arc::new(index.with_stated_bodies(mob_bodies)),
+                )
+                .with_marks(marks)
             })
             .clone()
     }
@@ -7795,225 +10469,6 @@ mod retail_tests {
         )
     }
 
-    /// Live 2026-12-25 07:01Z: Captain Dauti knocked a player down each 1.9 s, whom he could
-    /// not walk to, below his platform. It was his shield, cast again and again; he casts it
-    /// once and then waits (`ShieldCD`, 30 s).
-    #[test]
-    fn captain_dauti_waits_between_his_heavy_attacks() {
-        const ID: &str = "Undead_Officer_Named_00";
-        const SLICE: &str = "365014526ccb5f8dae527c8dac23ca88";
-        const CASES: [([f32; 3], [f32; 3]); 3] = [
-            (
-                [8_845.316, 2_221.043, 93.591],
-                [8_838.162, 2_221.321, 90.017],
-            ),
-            (
-                [8_851.896, 2_226.981, 93.591],
-                [8_849.573, 2_235.377, 87.731],
-            ),
-            (
-                [8_839.961, 2_220.796, 90.017],
-                [8_832.095, 2_220.391, 88.219],
-            ),
-        ];
-        const FIGHT_MS: u64 = 25_000;
-        for (place, player) in CASES {
-            let (mut mobs, ground) = mob_on_real_ground(ID, SLICE, place, Arc::default());
-            let [x, y, z] = player;
-            let player = Seen {
-                entity: PLAYER,
-                position: Position { x, y, z },
-            };
-            let (mut serial, mut shown, mut lines) = (None, Vec::new(), Vec::new());
-            for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
-                let hits = mobs.tick(&[player], now, &ground, 1);
-                if now == 0 {
-                    mobs.provoke(mob_entity(0), PLAYER, now);
-                }
-                played(&mobs, mob_entity(0), &mut serial, &mut shown);
-                for fragment in shown.drain(..) {
-                    lines.push(format!("{now} plays {fragment}"));
-                }
-                for strike in hits.into_iter().filter_map(|hit| hit.strike) {
-                    lines.push(format!(
-                        "{now} HIT {} ranged={}",
-                        strike.row,
-                        strike.ranged.is_some()
-                    ));
-                }
-            }
-            println!(
-                "CASE {place:?} -> {:?} ends at {:?}\n  {}",
-                player.position,
-                at(&mobs, 0),
-                lines.join("\n  ")
-            );
-            let shields = lines
-                .iter()
-                .filter(|line| line.ends_with("plays Officer_OceanShield"));
-            assert_eq!(shields.count(), 1, "{lines:?}");
-        }
-    }
-
-    /// Live 2026-12-25 07:38Z: Rafflebones ran from a player until the first hit and then stood
-    /// still. He has no attack; his tree flees again after each hit reaction.
-    #[test]
-    fn rafflebones_runs_on_after_a_hit() {
-        const ID: &str = "Loot_Goblin";
-        const SLICE: &str = "175294584c5d5dbb9e239b8c0e946841";
-        const PLACE: [f32; 3] = [9_194.0, 3_257.0, 77.0];
-        const REACTION_MS: u64 = 700;
-        const RUN_MS: u64 = 40_000;
-        const PLAYER_SPEED_MPS: f32 = 5.0;
-        // The times of the hits, and whether the player runs after him.
-        let cases: [(&str, &[u64], bool); 3] = [
-            ("no hit", &[], false),
-            ("one hit", &[3_000], false),
-            ("hits in a chase", &[3_000, 5_000, 7_000, 9_000], true),
-        ];
-        let mut after = Vec::new();
-        for (case, hits, chases) in cases {
-            let (mut mobs, ground) = mob_on_real_ground(ID, SLICE, PLACE, Arc::default());
-            let z = ground
-                .height_at(PLACE[0], PLACE[1] - 5.0)
-                .unwrap_or(PLACE[2]);
-            let mut player = Position {
-                x: PLACE[0],
-                y: PLACE[1] - 5.0,
-                z,
-            };
-            let (mut serial, mut shown) = (None, Vec::new());
-            let (mut last, mut still_since, mut longest_ms) = (at(&mobs, 0), 0, 0);
-            let (mut second, mut anchor, mut shown_way) = (0.0, last, None);
-            for tick in 0..RUN_MS / TICK_MS {
-                let now = tick * TICK_MS;
-                let seen = Seen {
-                    entity: PLAYER,
-                    position: player,
-                };
-                if hits.iter().any(|hit| (now..now + TICK_MS).contains(hit)) {
-                    mobs.hurt(mob_entity(0), PLAYER, player, 50, now);
-                    mobs.react(mob_entity(0), now, REACTION_MS);
-                    println!("{case} {now} HIT");
-                }
-                mobs.tick(&[seen], now, &ground, 1);
-                if now == 0 {
-                    mobs.provoke(mob_entity(0), PLAYER, now);
-                }
-                let here = at(&mobs, 0);
-                let step = here.horizontal_distance(last);
-                second += step;
-                // Steps left and right on one spot gain no ground.
-                if here.horizontal_distance(anchor) > 1.0 {
-                    anchor = here;
-                    still_since = now;
-                }
-                longest_ms = longest_ms.max(now - still_since);
-                last = here;
-                played(&mobs, mob_entity(0), &mut serial, &mut shown);
-                for fragment in shown.drain(..) {
-                    println!("{case} {now} plays {fragment}");
-                }
-                let gap = here.horizontal_distance(player);
-                if chases && gap > 2.0 {
-                    #[allow(clippy::cast_precision_loss)]
-                    let part = PLAYER_SPEED_MPS * TICK_MS as f32 / 1_000.0 / gap;
-                    player.x += (here.x - player.x) * part;
-                    player.y += (here.y - player.y) * part;
-                    player.z = ground.height_at(player.x, player.y).unwrap_or(player.z);
-                }
-                let way = mobs.tree(mob_entity(0)).and_then(TreeMind::goal_for_test);
-                if way.map(|(_, path, misses)| (path, misses)) != shown_way {
-                    shown_way = way.map(|(_, path, misses)| (path, misses));
-                    println!("{case} {now} WAY {way:?} at {:.2} {:.2}", here.x, here.y);
-                }
-                if tick % 30 == 0 {
-                    println!(
-                        "{case} {now} at {:.1} {:.1} {:.1} went {second:.2} m gap {gap:.1} {:?} target {:?}",
-                        here.x,
-                        here.y,
-                        here.z,
-                        mobs.state(mob_entity(0)),
-                        mobs.tree(mob_entity(0)).and_then(TreeMind::target)
-                    );
-                    second = 0.0;
-                }
-            }
-            after.push((case, longest_ms));
-        }
-        println!("longest stand: {after:?}");
-        // His pause between two flights is 3 s; a flight against a rock ends after 4 s more.
-        assert!(
-            after.iter().all(|(_, still_ms)| *still_ms < 9_000),
-            "{after:?}"
-        );
-    }
-
-    /// Live 2026-12-25 05:33Z: the named ghosts on the top floor of the Tower of Arcturus
-    /// (`99A_Enc_MSQ_09_Torment`) never fought a player who stood beside them.
-    #[test]
-    fn the_ghosts_of_arcturus_fight_a_player_on_their_platform() {
-        const GHOSTS: [(&str, [f32; 3]); 4] = [
-            (
-                "Ghost_Starved_Named_99A_Enc_Torment_SW01",
-                [9_531.012, 4_518.282_7, 153.844_07],
-            ),
-            (
-                "Ghost_Starved_Named_99A_Enc_Torment_SW02",
-                [9_533.348, 4_513.130_4, 153.844_07],
-            ),
-            (
-                "Ghost_Starved_Named_99A_Enc_Torment_SW03",
-                [9_536.164, 4_520.618_7, 153.844_07],
-            ),
-            (
-                "Ghost_Starved_Named_99A_Enc_Torment",
-                [9_534.756, 4_516.874_5, 153.844_07],
-            ),
-        ];
-        const SLICE: &str = "cb3ec9120da75ee99980eb0e2ec70dd5";
-        const FIGHT_MS: u64 = 15_000;
-        let player = Seen {
-            entity: PLAYER,
-            position: Position {
-                x: 9_531.664,
-                y: 4_518.706,
-                z: 153.843_93,
-            },
-        };
-        let mut still = Vec::new();
-        for (ghost, place) in GHOSTS {
-            let (mut mobs, ground) = mob_on_real_ground(ghost, SLICE, place, Arc::default());
-            let mut strikes = 0;
-            for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
-                if now == 0 {
-                    mobs.tick(&[player], now, &ground, 1);
-                    mobs.provoke(mob_entity(0), PLAYER, now);
-                    continue;
-                }
-                strikes += mobs
-                    .tick(&[player], now, &ground, 1)
-                    .into_iter()
-                    .filter(|hit| hit.strike.is_some())
-                    .count();
-                if now % 1_000 < TICK_MS {
-                    let here = at(&mobs, 0);
-                    println!(
-                        "{ghost} {now} at {:.2} {:.2} {:.2} strikes {strikes} target {:?}",
-                        here.x,
-                        here.y,
-                        here.z,
-                        mobs.tree(mob_entity(0)).and_then(|mind| mind.target())
-                    );
-                }
-            }
-            if strikes == 0 {
-                still.push(ghost);
-            }
-        }
-        assert!(still.is_empty(), "never strike: {still:?}");
-    }
-
     /// A player on the real ground at `distance_m` from Janszoon's spawn, toward `bearing_rad`.
     fn player_near_janszoon(ground: &RealGround, distance_m: f32, bearing_rad: f32) -> Seen {
         let x = JANSZOON_SPAWN[0] + distance_m * bearing_rad.cos();
@@ -8025,6 +10480,7 @@ mod retail_tests {
                 y,
                 z: ground.height_at(x, y).unwrap_or(JANSZOON_SPAWN[2]),
             },
+            facing: None,
         }
     }
 
@@ -8235,6 +10691,7 @@ mod retail_tests {
                         y,
                         z: ground.height_at(x, y).unwrap_or(home.z),
                     },
+                    facing: None,
                 };
                 mobs.tick(&[player], now, &ground, 1);
                 played(&mobs, mob_entity(0), &mut trace.0, &mut trace.1);
@@ -8258,6 +10715,7 @@ mod retail_tests {
                         y,
                         z: ground.height_at(x, y).unwrap_or(out.z),
                     },
+                    facing: None,
                 }
             };
             for later in (now..now + AFTER_MS).step_by(TICK_MS as usize) {
@@ -8381,6 +10839,7 @@ mod retail_tests {
                 x: STOOD.x + 1.0,
                 ..STOOD
             },
+            facing: None,
         };
         let watcher = Seen {
             entity: WATCHER,
@@ -8388,6 +10847,7 @@ mod retail_tests {
                 x: STOOD.x + WATCHER_M,
                 ..STOOD
             },
+            facing: None,
         };
         let mut resets = 0;
         let mut was_returning = false;
@@ -8433,7 +10893,9 @@ mod retail_tests {
         let resolved = crate::mob_ai::resolve_ai(&world, &ai);
         let picked: Vec<usize> = (0..world.vitals.len())
             .filter(|index| {
+                // a spawn with a luck has no mob before its throw
                 !world.vitals[*index].is_encounter
+                    && world.vitals[*index].luck.is_none()
                     && resolved[*index]
                         .as_ref()
                         .is_some_and(|spawn| spawn.route.is_some())
@@ -8459,14 +10921,23 @@ mod retail_tests {
         let config = crate::config::tests::committed();
         let data =
             Arc::new(CombatData::from_tables(&bundle.tables, &config.combat.rows()).expect("rows"));
-        let combat = config.combat_settings(data, spawns.clone().into(), ai);
+        let combat = config.combat_settings(
+            data,
+            spawns.clone().into(),
+            ai,
+            crate::combat::test_support::test_scripts(),
+        );
         let mut mobs = Mobs::new(spawns.clone().into(), &combat);
         mobs.set_ai(design);
         mobs.set_cells(every);
         const BASE: u64 = 1_000_000;
         const RUN_UNTIL_MS: u64 = 12_000;
-        const AFTER_MS: u64 = 60_000;
         const SETTLED_MS: u64 = 20_000;
+        // a mob that finds no way home is made anew there after [`STRANDED_MS`]
+        const AFTER_MS: u64 = STRANDED_MS + 2 * SETTLED_MS;
+        /// at most one mob in this many finds no way home (2026-12-27: 346, 327, 316 and 352 of
+        /// about 5,440 in the four parts)
+        const STRANDED_ONE_IN: usize = 14;
         const SWEEP_THREADS: usize = 16;
         const SEARCH_PROBES: usize = 40;
         const SEARCH_AHEAD_M: f32 = 12.0;
@@ -8475,7 +10946,7 @@ mod retail_tests {
         // the live sim searches mob ways off the tick (`SimWorld::search_paths_off_tick`)
         mobs.search_paths_off_tick(
             Arc::clone(&ground) as Arc<dyn Ground + Send + Sync>,
-            SWEEP_THREADS,
+            nw_sim_core::way_search::pool_threads(SWEEP_THREADS, 1),
         )
         .expect("the path pool");
         eprintln!(
@@ -8509,6 +10980,8 @@ mod retail_tests {
         let end_ms = RUN_UNTIL_MS + AFTER_MS;
         let mut chased = vec![false; homes.len()];
         let mut stuck_ms = vec![0u64; homes.len()];
+        let mut last = homes.clone();
+        let mut stranded = 0;
         // real time, as live: the path pool answers in wall time
         let run_started = Instant::now();
         for now in (0..end_ms).step_by(TICK_MS as usize) {
@@ -8530,6 +11003,7 @@ mod retail_tests {
                                 y: home.y,
                                 z: ground.height_at(x, home.y).unwrap_or(home.z),
                             },
+                            facing: None,
                         }
                     })
                     .collect()
@@ -8540,7 +11014,25 @@ mod retail_tests {
             if now % 6_000 < TICK_MS {
                 eprintln!("SWEEP at {now} ms, {:?}", started.elapsed());
             }
-            for (entity, _, state) in mobs.awake_states() {
+            for i in mobs.take_respawned().into_iter().filter_map(spawn_index) {
+                let i = i as usize;
+                let away_m = last[i].horizontal_distance(homes[i]);
+                let is_stranded = away_m > AWAY_FROM_HOME_M;
+                stranded += usize::from(is_stranded);
+                eprintln!(
+                    "SWEEP ANEW at {now} ms spawn {} vitals {} {}, {away_m:.1} m from home {:?} at {:?}",
+                    picked[i],
+                    spawns[i].vitals_id,
+                    if is_stranded {
+                        "found no way home"
+                    } else {
+                        "did not end its reset"
+                    },
+                    homes[i],
+                    last[i],
+                );
+            }
+            for (entity, position, state) in mobs.awake_states() {
                 let Some(i) = spawn_index(entity) else {
                     continue;
                 };
@@ -8548,6 +11040,7 @@ mod retail_tests {
                 if i >= homes.len() {
                     continue;
                 }
+                last[i] = position;
                 chased[i] |= mobs.target(entity).is_some();
                 if state.returning && now >= end_ms - SETTLED_MS {
                     stuck_ms[i] += TICK_MS;
@@ -8567,10 +11060,14 @@ mod retail_tests {
             }
         }
         eprintln!(
-            "SWEEP done: {} mobs, {} chased, {bad} bad, {:?}",
+            "SWEEP done: {} mobs, {} chased, {stranded} found no way home, {bad} bad, {:?}",
             homes.len(),
             chased.iter().filter(|c| **c).count(),
             started.elapsed()
+        );
+        assert!(
+            stranded * STRANDED_ONE_IN <= homes.len(),
+            "{stranded} mobs found no way home"
         );
     }
 
@@ -8597,6 +11094,7 @@ mod retail_tests {
                     y: home.y,
                     z: ground.height_at(x, home.y).unwrap_or(home.z),
                 },
+                facing: None,
             }
         };
         mobs.provoke(mob, PLAYER, 0);
@@ -8702,6 +11200,7 @@ mod retail_tests {
                         y,
                         z: ground.height_at(x, y).unwrap_or(home.z),
                     },
+                    facing: None,
                 };
                 mobs.provoke(mob_entity(0), PLAYER, 0);
                 let mut trace = (None, Vec::new());
@@ -8750,6 +11249,7 @@ mod retail_tests {
                     y,
                     z: ground.height_at(x, y).unwrap_or(home.z),
                 },
+                facing: None,
             };
             mobs.provoke(mob_entity(0), PLAYER, 0);
             let mut trace = (None, Vec::new());
@@ -8802,6 +11302,7 @@ mod retail_tests {
                 y,
                 z: ground.height_at(x, y).unwrap_or(home.z),
             },
+            facing: None,
         };
         mobs.provoke(mob_entity(0), PLAYER, 0);
         let mut trace = (None, Vec::new());
@@ -8833,6 +11334,7 @@ mod retail_tests {
                 y,
                 z: ground.height_at(x, y).unwrap_or(here.z),
             },
+            facing: None,
         }
     }
 
@@ -9061,6 +11563,7 @@ mod retail_tests {
                         y,
                         z: HEIGHT,
                     },
+                    facing: None,
                 }
             })
             .collect();
@@ -9152,6 +11655,7 @@ mod retail_tests {
                     y: position[1],
                     z: position[2],
                 },
+                facing: None,
             };
             let mut visited = vec![false; points.len()];
             for now in (0..WALK_MS).step_by(TICK_MS as usize) {
@@ -9258,6 +11762,7 @@ mod retail_tests {
             let player = Seen {
                 entity: PLAYER,
                 position: Position { x, y, z },
+                facing: None,
             };
             let mut mobs = retail_mobs(Vec::new(), &[(JAVELINEER_ID, asset(JAVELINEER))]);
             let entity = mobs
@@ -9290,18 +11795,14 @@ mod retail_tests {
                 }
                 fought |= mobs.target(entity) == Some(PLAYER);
             }
-            // A pillar of the platform may hide the player from the mob at its spawn.
-            let [spawn_x, spawn_y, spawn_z] = SPAWN;
+            // Own rule: what no line of sight reaches is not noticed (a player behind the door frame).
             let spawn = Position {
-                x: spawn_x,
-                y: spawn_y,
-                z: spawn_z,
+                x: SPAWN[0],
+                y: SPAWN[1],
+                z: SPAWN[2],
             };
-            let in_view = nw_sim_core::clear_between(&ground, spawn, 1.7, player.position);
-            assert!(
-                fought || !in_view,
-                "it takes the player in its view at ({x:.1}, {y:.1})"
-            );
+            let sees = nw_sim_core::clear_between(&ground, spawn, 1.6, player.position);
+            assert!(fought || !sees, "it takes the player at ({x:.1}, {y:.1})");
             fights += u32::from(fought);
         }
         assert!(fights >= 6, "player places on the platform: {fights}");
@@ -9470,8 +11971,8 @@ mod retail_tests {
                         y: at.y + (point.y - at.y) * share,
                         z: at.z,
                     };
-                    match crate::mob_ai::floor_move(walked, at, step, None) {
-                        Some((stepped, _)) => at = stepped,
+                    match crate::mob_ai::floor_move(walked, at, step, None, None) {
+                        Some(moved) => at = moved.end,
                         None => break 'way,
                     }
                 }
@@ -9544,8 +12045,8 @@ mod retail_tests {
     /// every point instead of 184).
     ///
     /// A point counts as reached at the point or where the mob goes for it: the place of the map
-    /// nearest a point that the map closes for the mob's body ([`crate::mob_ai::on_map_near`]).
-    /// Observed 2026-12-07: with the kinds' wider bodies (`walk_map_kinds.tsv`), a ghost's point
+    /// nearest a point that the map closes for the mob's body ([`crate::mob_ai::stand_near`]).
+    /// Observed 2026-12-07: with the kinds' wider bodies ([`nw_content::measured::MOB_BODY_RADII`]), a ghost's point
     /// on a ledge moved 0.5 m, and the ghost walked to the moved place, 1.06 m from the point.
     #[test]
     #[ignore = "minutes: hundreds of real patrol mobs, twice"]
@@ -9630,12 +12131,12 @@ mod retail_tests {
                 ) else {
                     continue;
                 };
-                let radius_m = mobs
+                let body = mobs
                     .tree(entity)
-                    .map_or(nw_sim_core::walk_map::MOB_BODY.radius_m, |tree| {
-                        mobs.ai.body_radius_m(tree.archetype())
+                    .map_or(nw_sim_core::walk_map::MOB_BODY.radius_m.into(), |tree| {
+                        mobs.ai.kind_body(tree.archetype())
                     });
-                let sized = nw_sim_core::walk_map::SizedGround::new(&ground, radius_m);
+                let sized = nw_sim_core::walk_map::SizedGround::new(&ground, body);
                 let points: Vec<[Position; 2]> = world.paths
                     [world.vitals_ai[index].path.as_ref().expect("a path")]
                 .points
@@ -9646,7 +12147,7 @@ mod retail_tests {
                         y: point[1],
                         z: point[2],
                     };
-                    [point, crate::mob_ai::on_map_near(&sized, point)]
+                    [point, crate::mob_ai::stand_near(&sized, point)]
                 })
                 .collect();
                 entities.push((index, entity, points));
@@ -9657,6 +12158,7 @@ mod retail_tests {
                         y: spawn.position[1],
                         z: spawn.position[2],
                     },
+                    facing: None,
                 });
             }
             let mut visited: Vec<Vec<bool>> = entities
@@ -9871,6 +12373,7 @@ mod retail_tests {
                 y: watcher_y,
                 z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
             },
+            facing: None,
         };
         // The map once, over the level's own ground (`real_ground` may hold the map already).
         let ground = nw_sim_core::walk_map::WalkMapGround::new(
@@ -9937,7 +12440,7 @@ mod retail_tests {
             .tree(mob_entity(0))
             .map(TreeMind::archetype)
             .expect("a tree");
-        assert_eq!(mobs.ai.body_radius_m(archetype), BEETLE_RADIUS_M);
+        assert_eq!(mobs.ai.kind_body(archetype).radius_m, BEETLE_RADIUS_M);
         // The map once, over the level's own ground (`real_ground` may hold the map already).
         let ground = nw_sim_core::walk_map::WalkMapGround::new(
             level.ground(),
@@ -9969,6 +12472,7 @@ mod retail_tests {
                 y: watcher_y,
                 z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
             },
+            facing: None,
         };
         let mut off_since = None;
         let mut moved: f32 = 0.0;
@@ -10064,6 +12568,7 @@ mod retail_tests {
                     y: watcher_y,
                     z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
                 },
+                facing: None,
             };
             // Each stand: its place, its first tick and its last.
             let mut stands: Vec<(Position, u64, u64)> = Vec::new();
@@ -10102,5 +12607,274 @@ mod retail_tests {
                 }
             }
         }
+    }
+
+    /// Live 2026-12-25 07:38Z: Rafflebones ran from a player until the first hit and then stood
+    /// still. He has no attack; his tree flees again after each hit reaction.
+    #[test]
+    fn rafflebones_runs_on_after_a_hit() {
+        const ID: &str = "Loot_Goblin";
+        const SLICE: &str = "175294584c5d5dbb9e239b8c0e946841";
+        const PLACE: [f32; 3] = [9_194.0, 3_257.0, 77.0];
+        const REACTION_MS: u64 = 700;
+        const RUN_MS: u64 = 40_000;
+        const PLAYER_SPEED_MPS: f32 = 5.0;
+        // The times of the hits, and whether the player runs after him.
+        let cases: [(&str, &[u64], bool); 3] = [
+            ("no hit", &[], false),
+            ("one hit", &[3_000], false),
+            ("hits in a chase", &[3_000, 5_000, 7_000, 9_000], true),
+        ];
+        let mut after = Vec::new();
+        for (case, hits, chases) in cases {
+            let (mut mobs, ground) = mob_on_real_ground(ID, SLICE, PLACE, Arc::default());
+            let z = ground
+                .height_at(PLACE[0], PLACE[1] - 5.0)
+                .unwrap_or(PLACE[2]);
+            let mut player = Position {
+                x: PLACE[0],
+                y: PLACE[1] - 5.0,
+                z,
+            };
+            let (mut serial, mut shown) = (None, Vec::new());
+            let (mut last, mut still_since, mut longest_ms) = (at(&mobs, 0), 0, 0);
+            let (mut second, mut anchor) = (0.0, last);
+            for tick in 0..RUN_MS / TICK_MS {
+                let now = tick * TICK_MS;
+                let seen = Seen {
+                    entity: PLAYER,
+                    position: player,
+                    facing: None,
+                };
+                if hits.iter().any(|hit| (now..now + TICK_MS).contains(hit)) {
+                    mobs.hurt(mob_entity(0), PLAYER, player, 50, now);
+                    mobs.react(mob_entity(0), now, (REACTION_MS, 1));
+                    println!("{case} {now} HIT");
+                }
+                mobs.tick(&[seen], now, &ground, 1);
+                if now == 0 {
+                    mobs.provoke(mob_entity(0), PLAYER, now);
+                }
+                let here = at(&mobs, 0);
+                let step = here.horizontal_distance(last);
+                second += step;
+                // Steps left and right on one spot gain no ground.
+                if here.horizontal_distance(anchor) > 1.0 {
+                    anchor = here;
+                    still_since = now;
+                }
+                longest_ms = longest_ms.max(now - still_since);
+                last = here;
+                played(&mobs, mob_entity(0), &mut serial, &mut shown);
+                for fragment in shown.drain(..) {
+                    println!("{case} {now} plays {fragment}");
+                }
+                let gap = here.horizontal_distance(player);
+                if chases && gap > 2.0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let part = PLAYER_SPEED_MPS * TICK_MS as f32 / 1_000.0 / gap;
+                    player.x += (here.x - player.x) * part;
+                    player.y += (here.y - player.y) * part;
+                    player.z = ground.height_at(player.x, player.y).unwrap_or(player.z);
+                }
+                if tick % 30 == 0 {
+                    println!(
+                        "{case} {now} at {:.1} {:.1} {:.1} went {second:.2} m gap {gap:.1} {:?} target {:?}",
+                        here.x,
+                        here.y,
+                        here.z,
+                        mobs.state(mob_entity(0)),
+                        mobs.tree(mob_entity(0)).and_then(TreeMind::target)
+                    );
+                    second = 0.0;
+                }
+            }
+            after.push((case, longest_ms));
+        }
+        println!("longest stand: {after:?}");
+        // His pause between two flights is 3 s; a flight against a rock ends after 4 s more.
+        assert!(
+            after.iter().all(|(_, still_ms)| *still_ms < 9_000),
+            "{after:?}"
+        );
+    }
+
+    /// Live 2026-12-25 05:33Z: the named ghosts on the top floor of the Tower of Arcturus
+    /// (`99A_Enc_MSQ_09_Torment`) never fought a player who stood beside them.
+    #[test]
+    fn the_ghosts_of_arcturus_fight_a_player_on_their_platform() {
+        const GHOSTS: [(&str, [f32; 3]); 4] = [
+            (
+                "Ghost_Starved_Named_99A_Enc_Torment_SW01",
+                [9_531.012, 4_518.282_7, 153.844_07],
+            ),
+            (
+                "Ghost_Starved_Named_99A_Enc_Torment_SW02",
+                [9_533.348, 4_513.130_4, 153.844_07],
+            ),
+            (
+                "Ghost_Starved_Named_99A_Enc_Torment_SW03",
+                [9_536.164, 4_520.618_7, 153.844_07],
+            ),
+            (
+                "Ghost_Starved_Named_99A_Enc_Torment",
+                [9_534.756, 4_516.874_5, 153.844_07],
+            ),
+        ];
+        const SLICE: &str = "cb3ec9120da75ee99980eb0e2ec70dd5";
+        const FIGHT_MS: u64 = 15_000;
+        let player = Seen {
+            entity: PLAYER,
+            position: Position {
+                x: 9_531.664,
+                y: 4_518.706,
+                z: 153.843_93,
+            },
+            facing: None,
+        };
+        let mut still = Vec::new();
+        for (ghost, place) in GHOSTS {
+            let (mut mobs, ground) = mob_on_real_ground(ghost, SLICE, place, Arc::default());
+            let mut strikes = 0;
+            for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
+                if now == 0 {
+                    mobs.tick(&[player], now, &ground, 1);
+                    mobs.provoke(mob_entity(0), PLAYER, now);
+                    continue;
+                }
+                strikes += mobs
+                    .tick(&[player], now, &ground, 1)
+                    .into_iter()
+                    .filter(|hit| hit.strike.is_some())
+                    .count();
+                if now % 1_000 < TICK_MS {
+                    let here = at(&mobs, 0);
+                    println!(
+                        "{ghost} {now} at {:.2} {:.2} {:.2} strikes {strikes} target {:?}",
+                        here.x,
+                        here.y,
+                        here.z,
+                        mobs.tree(mob_entity(0)).and_then(|mind| mind.target())
+                    );
+                }
+            }
+            if strikes == 0 {
+                still.push(ghost);
+            }
+        }
+        assert!(still.is_empty(), "never strike: {still:?}");
+    }
+
+    /// Live 2026-12-25 07:01Z: Captain Dauti knocked a player down each 1.9 s, whom he could
+    /// not walk to, below his platform. It was his shield, cast again and again; he casts it
+    /// once and then waits (`ShieldCD`, 30 s).
+    #[test]
+    fn captain_dauti_waits_between_his_heavy_attacks() {
+        const ID: &str = "Undead_Officer_Named_00";
+        const SLICE: &str = "365014526ccb5f8dae527c8dac23ca88";
+        const CASES: [([f32; 3], [f32; 3]); 3] = [
+            (
+                [8_845.316, 2_221.043, 93.591],
+                [8_838.162, 2_221.321, 90.017],
+            ),
+            (
+                [8_851.896, 2_226.981, 93.591],
+                [8_849.573, 2_235.377, 87.731],
+            ),
+            (
+                [8_839.961, 2_220.796, 90.017],
+                [8_832.095, 2_220.391, 88.219],
+            ),
+        ];
+        const FIGHT_MS: u64 = 25_000;
+        for (place, player) in CASES {
+            let (mut mobs, ground) = mob_on_real_ground(ID, SLICE, place, Arc::default());
+            let [x, y, z] = player;
+            let player = Seen {
+                entity: PLAYER,
+                position: Position { x, y, z },
+                facing: None,
+            };
+            let (mut serial, mut shown, mut lines) = (None, Vec::new(), Vec::new());
+            for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
+                let hits = mobs.tick(&[player], now, &ground, 1);
+                if now == 0 {
+                    mobs.provoke(mob_entity(0), PLAYER, now);
+                }
+                played(&mobs, mob_entity(0), &mut serial, &mut shown);
+                for fragment in shown.drain(..) {
+                    lines.push(format!("{now} plays {fragment}"));
+                }
+                for strike in hits.into_iter().filter_map(|hit| hit.strike) {
+                    lines.push(format!(
+                        "{now} HIT {} ranged={}",
+                        strike.row,
+                        strike.ranged.is_some()
+                    ));
+                }
+            }
+            println!(
+                "CASE {place:?} -> {:?} ends at {:?}\n  {}",
+                player.position,
+                at(&mobs, 0),
+                lines.join("\n  ")
+            );
+            let shields = lines
+                .iter()
+                .filter(|line| line.ends_with("plays Officer_OceanShield"));
+            assert_eq!(shields.count(), 1, "{lines:?}");
+        }
+    }
+
+    /// User report 2026-12-28 (Shallow Waters Alpha): the creatures that call helpers by a clip
+    /// of an action (`SpawnSlice`) bring them in a fight, on their retail trees, and never more
+    /// than their spawner keeps alive.
+    #[test]
+    fn callers_bring_their_helpers_in_a_fight() {
+        const FIGHT_MS: u64 = 60_000;
+        const CALLERS: [(&str, &str, &str, &str, usize); 3] = [
+            (
+                "Wolf_Alpha",
+                "721f88d00c1354f28dd0d4e2d87affd4",
+                "Wolf_Minion",
+                "524d6e11e7f55c8788f78254406a43fd",
+                2,
+            ),
+            (
+                "Damned_Priest_Named_07SM06",
+                "2ad0c6bf81d459589fe2f2fe1a24bc36",
+                "Priest_Lesser_DamnedHound",
+                "4fdd641df88f599197b9e03e35f56cdf",
+                4,
+            ),
+            (
+                "Swamp_Dryad_Shaman_58",
+                "4c02575ded3c50fda413f3175133bd52",
+                "Swamp_Dryad_Shaman_Minion",
+                "5b0adb095e7058c880698f30c85653a1",
+                2,
+            ),
+        ];
+        let mut missing = Vec::new();
+        for (caller, caller_slice, helper, helper_slice, most) in CALLERS {
+            let kinds = [(caller, asset(caller_slice)), (helper, asset(helper_slice))];
+            let mut mobs = retail_mobs(vec![spawn_at(SPAWN_X, caller, TEST_LEVEL)], &kinds);
+            let player = player_at(SPAWN_X + 4.0);
+            let (mut fragments, mut serial, mut first) = (Vec::new(), None, None);
+            for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
+                mobs.tick(&[player], now, &Flat, 1);
+                played(&mobs, mob_entity(0), &mut serial, &mut fragments);
+                let helpers = mobs.live_entities().len() - 1;
+                assert!(helpers <= most, "{caller}: {helpers} helpers");
+                if helpers > 0 && first.is_none() {
+                    first = Some((now, helpers));
+                }
+            }
+            println!("{caller}: first {first:?} of {fragments:?}");
+            if first.is_none() {
+                missing.push(caller);
+            }
+        }
+        assert!(missing.is_empty(), "no helpers: {missing:?}");
     }
 }

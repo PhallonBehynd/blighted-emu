@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The shops' offers (economy note `local-data/scratch-work/run15/economy/REPORT.md`, section
-//! 7): every row of `ItemCurrencyConversionData` (`javelindata_itemcurrencyconversion`) that can
-//! be bought, by the CRC-32 of its lowercase `ConversionID`, the id the client's purchase (3741)
-//! names.
+//! The shops' offers (economy note
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`, section 7): every row of
+//! `ItemCurrencyConversionData` (`javelindata_itemcurrencyconversion`) that can be bought, by the
+//! CRC-32 of its lowercase `ConversionID`, the id the client's purchase (3741) names.
 //!
 //! A row costs coins (`BuyCurrencyCost`, hundredths, as the wallet keeps them), items of the bag
 //! (`BuyCurrencyItemName` times `BuyCurrencyItemCost`), and points of categorical progressions
@@ -38,6 +38,9 @@ pub struct ProgressionCost {
 pub struct ShopOffer {
     /// `ConversionID`.
     pub conversion_id: String,
+    /// `CategoricalProgressionId`: the progression of the shop that sells it (`ShopData`
+    /// `ProgressionId`).
+    pub progression: Option<String>,
     /// Coins per purchase, hundredths.
     pub coins: u64,
     /// An item of the bag and its quantity per purchase.
@@ -101,6 +104,10 @@ impl ShopOffer {
             .filter(|(_, rank)| *rank > 0);
         Some(Self {
             conversion_id: row.conversion_id.clone(),
+            progression: row
+                .categorical_progression_id
+                .clone()
+                .filter(|id| !id.is_empty()),
             coins: row
                 .buy_currency_cost
                 .map_or(Some(0), |coins| u64::try_from(coins).ok())?,

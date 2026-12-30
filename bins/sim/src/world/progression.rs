@@ -26,6 +26,8 @@ use nw_messages::{
     PointPool, PoolCategory, ProgressionPointState,
 };
 
+use super::veteran::{OWED_SHARDS, PAID_LEVELS};
+use super::game_event_log::PVP_XP;
 use super::wallet::CoinReason;
 use super::{Player, SimWorld};
 
@@ -72,6 +74,48 @@ struct WeaponPoint {
 /// ability table, the slot (0 to 2) and the ability's `ProgressionPointId`.
 pub(super) type SavedSlot = (String, u8, String);
 
+/// The weapon masteries that a gear set keeps ([`Masteries::set_of`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SetMasteries {
+    /// Each weapon point (its wire id) and its level.
+    pub(super) points: Vec<(u32, u32)>,
+    /// Each mapped ability and its slot.
+    pub(super) slots: Vec<(u32, u32)>,
+}
+
+/// What stands before the masteries in the saved attribute list of a gear set, with the number
+/// of points: no attribute has this id.
+const SET_MASTERIES_MARK: u32 = u32::MAX;
+
+impl SetMasteries {
+    /// The saved list of a gear set: its attributes, then these masteries behind the mark. They
+    /// share the attributes' column, so that no database step is needed.
+    pub(super) fn beside(&self, attributes: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        let mut list = attributes.to_vec();
+        if let Ok(points) = u32::try_from(self.points.len())
+            && points > 0
+        {
+            list.push((SET_MASTERIES_MARK, points));
+            list.extend(self.points.iter().chain(&self.slots));
+        }
+        list
+    }
+
+    /// The attributes and the masteries of the saved list `list` ([`Self::beside`]).
+    pub(super) fn split(list: &[(u32, u32)]) -> (Vec<(u32, u32)>, Self) {
+        let Some(mark) = list.iter().position(|(id, _)| *id == SET_MASTERIES_MARK) else {
+            return (list.to_vec(), Self::default());
+        };
+        let rest = &list[mark + 1..];
+        let points = usize::try_from(list[mark].1).unwrap_or(0).min(rest.len());
+        let set = Self {
+            points: rest[..points].to_vec(),
+            slots: rest[points..].to_vec(),
+        };
+        (list[..mark].to_vec(), set)
+    }
+}
+
 /// Why a change of a mapped slot (2701) is refused; the slots stay as they were.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MapRefusal {
@@ -105,6 +149,11 @@ pub(super) enum AssignRefusal {
     NotEnoughPoints,
 }
 
+/// The entry of [`Masteries`] that counts the character experience earned while flagged for PvP
+/// toward the next azoth salt ([`super::tradeskill`]). No game table has this id, so the client
+/// never gets it, and it is saved and handed off with the masteries.
+pub(super) const FLAGGED_EXPERIENCE: &str = "PhallonWorld_FlaggedExperience";
+
 /// The weapon masteries of one player, in the order its client lists them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Masteries {
@@ -136,6 +185,9 @@ pub(super) struct Masteries {
     slots: BTreeMap<u32, [u32; MAX_MAPPED_SLOTS]>,
     /// Saved slots the content does not know: kept as they are for the save.
     kept_slots: Vec<SavedSlot>,
+    /// The PvP rank: `PvP_XP` holds the points of it, and only a rank up at the reward track
+    /// raises it ([`super::pvp_track`]).
+    pvp_rank: u16,
     /// The mapped abilities its client has.
     mapping_sent: Option<PersistentAbilities>,
     /// The post cap gains whose rewards wait for the next tick ([`PostCapGain`]).
@@ -167,13 +219,23 @@ impl Masteries {
             .map(|point| point.id.as_str())
     }
 
-    /// The abilities mapped to ability key `key` (0, 1 or 2) over every weapon tree, as CRC-32
-    /// of their lowercase ids; empty slots left out.
-    pub(super) fn mapped_to(&self, key: usize) -> impl Iterator<Item = u32> + '_ {
-        self.slots
-            .values()
-            .filter_map(move |slots| slots.get(key).copied())
-            .filter(|ability| *ability != 0)
+    /// The abilities (CRC-32 of their lowercase ids) with a point in the weapon tree of pool
+    /// `pool` (the CRC of its ability table).
+    pub(super) fn learned_in(&self, pool: u32) -> impl Iterator<Item = u32> + '_ {
+        self.points
+            .iter()
+            .filter(move |point| point.level > 0 && point.pool == pool)
+            .map(|point| point.crc)
+    }
+
+    /// The ability in each mapped slot of each weapon tree, with the tree's pool.
+    pub(super) fn mapped(&self) -> impl Iterator<Item = (u32, [Option<u32>; MAX_MAPPED_SLOTS])> {
+        self.slots.iter().map(|(pool, slots)| {
+            (
+                *pool,
+                slots.map(|ability| (ability != 0).then_some(ability)),
+            )
+        })
     }
 
     /// The masteries of `saved` (id to total experience): the ones `progression` knows go to
@@ -196,7 +258,10 @@ impl Masteries {
                     ));
                 }
                 None => {
-                    tracing::warn!(mastery = %id, "unknown weapon mastery kept unsent");
+                    let own = [FLAGGED_EXPERIENCE, PAID_LEVELS, OWED_SHARDS];
+                    if !own.contains(&id.as_str()) {
+                        tracing::warn!(mastery = %id, "unknown weapon mastery kept unsent");
+                    }
                     kept.insert(id.clone(), *experience);
                 }
             }
@@ -207,6 +272,35 @@ impl Masteries {
             version: versions.0,
             pools_version: versions.1,
             ..Self::default()
+        }
+    }
+
+    /// These masteries at PvP rank `rank`.
+    pub(super) fn with_pvp_rank(mut self, rank: u16) -> Self {
+        self.pvp_rank = rank;
+        self
+    }
+
+    /// The PvP rank.
+    pub(super) fn pvp_rank(&self) -> u16 {
+        self.pvp_rank
+    }
+
+    /// The PvP rank is `rank` now; its client gets the rank of `mastery` (`PvP_XP`).
+    pub(super) fn set_pvp_rank(&mut self, mastery: &Mastery, rank: u16) {
+        if self.pvp_rank == rank {
+            return;
+        }
+        self.pvp_rank = rank;
+        if let Some(index) = self.position(mastery) {
+            self.changed
+                .entry(index)
+                .and_modify(|fields| fields.rank = true)
+                .or_insert(MasteryFields {
+                    progression_id: false,
+                    rank: true,
+                    points: false,
+                });
         }
     }
 
@@ -444,6 +538,103 @@ impl Masteries {
         Ok(pool)
     }
 
+    /// The points and the mapped slots of the weapon trees `trees` (mastery ids) as a gear set
+    /// keeps them: (point, level) of each point with a level, then (ability, slot) of each mapped
+    /// one. A tree without points gives nothing.
+    pub(super) fn set_of(&self, progression: &Progression, trees: &[&str]) -> SetMasteries {
+        let pools: Vec<u32> = trees
+            .iter()
+            .filter_map(|tree| Some(progression.mastery(tree)?.crc))
+            .collect();
+        SetMasteries {
+            points: self
+                .points
+                .iter()
+                .filter(|point| point.level > 0 && pools.contains(&point.pool))
+                .map(|point| (point.crc, u32::from(point.level)))
+                .collect(),
+            slots: self
+                .slots
+                .iter()
+                .filter(|(pool, _)| pools.contains(pool))
+                .flat_map(|(_, slots)| slots.iter().copied().zip(0_u32..))
+                .filter(|(ability, _)| *ability != 0)
+                .collect(),
+        }
+    }
+
+    /// Puts the weapon trees of the gear set masteries `set` as they were when the set was saved,
+    /// at no cost; a tree that they do not name stays. A tree whose points no longer fit (fewer
+    /// ranks, a point the content does not have) stays as it is, whole. How many trees changed.
+    /// Our own (user, 2026-12-28): retail keeps only the attributes with a set.
+    pub(super) fn take_set(&mut self, progression: &Progression, set: &SetMasteries) -> usize {
+        let pool_of = |point: u32| progression.points.point(point).map(|rule| rule.pool);
+        let pools: BTreeSet<u32> = set
+            .points
+            .iter()
+            .filter_map(|(point, _)| pool_of(*point))
+            .collect();
+        pools
+            .into_iter()
+            .filter(|pool| self.take_tree(progression, *pool, set, pool_of).is_some())
+            .count()
+    }
+
+    /// The tree of `pool` as `set` has it; `None` when nothing changed.
+    fn take_tree(
+        &mut self,
+        progression: &Progression,
+        pool: u32,
+        set: &SetMasteries,
+        pool_of: impl Fn(u32) -> Option<u32>,
+    ) -> Option<()> {
+        let mut next = self.clone();
+        for point in next.points.iter_mut().filter(|point| point.pool == pool) {
+            point.level = 0;
+        }
+        next.slots.remove(&pool);
+        let mut left: Vec<(u32, u32)> = set
+            .points
+            .iter()
+            .copied()
+            .filter(|(point, _)| pool_of(*point) == Some(pool))
+            .collect();
+        // A point goes in after the one it needs, in whatever order they were first assigned.
+        while !left.is_empty() {
+            let before = left.len();
+            left.retain(|(point, level)| next.assign(progression, pool, *point, *level).is_err());
+            if left.len() == before {
+                tracing::info!(pool, ?left, "a gear set's weapon points no longer fit");
+                return None;
+            }
+        }
+        for (ability, slot) in &set.slots {
+            let active = next
+                .points
+                .iter()
+                .any(|point| point.crc == *ability && point.pool == pool && point.active);
+            if let Some(slot) = usize::try_from(*slot)
+                .ok()
+                .filter(|slot| active && *slot < MAX_MAPPED_SLOTS)
+            {
+                next.slots.entry(pool).or_default()[slot] = *ability;
+            }
+        }
+        let levels = |of: &Self| -> BTreeMap<u32, u16> {
+            of.points
+                .iter()
+                .filter(|point| point.level > 0)
+                .map(|point| (point.crc, point.level))
+                .collect()
+        };
+        let mapped = |of: &Self| of.slots.get(&pool).copied().unwrap_or_default();
+        if levels(&next) == levels(self) && mapped(&next) == mapped(self) {
+            return None;
+        }
+        *self = next;
+        Some(())
+    }
+
     /// The pool of the weapon tree at position `table` of the ability state the client has.
     fn weapon_table(progression: &Progression, table: u16) -> Option<u32> {
         let crc = *progression
@@ -498,6 +689,44 @@ impl Masteries {
             items,
             events,
         });
+    }
+
+    /// Counts `points` of character experience earned while flagged for PvP
+    /// ([`FLAGGED_EXPERIENCE`]).
+    pub(super) fn count_flagged_experience(&mut self, points: u32) {
+        if points > 0 {
+            let counted = self.kept.entry(FLAGGED_EXPERIENCE.to_owned()).or_default();
+            *counted = counted.saturating_add(points);
+        }
+    }
+
+    /// The experience counted while flagged and not paid yet.
+    pub(super) fn flagged_experience(&self) -> u32 {
+        self.kept.get(FLAGGED_EXPERIENCE).copied().unwrap_or(0)
+    }
+
+    /// Takes the whole steps of `step` points out of the flagged experience: how many there
+    /// were; the rest goes on counting.
+    pub(super) fn take_flagged_steps(&mut self, step: u32) -> u32 {
+        let counted = self.flagged_experience();
+        let steps = counted.checked_div(step).unwrap_or(0);
+        if steps > 0 {
+            let rest = counted - steps * step;
+            self.kept.insert(FLAGGED_EXPERIENCE.to_owned(), rest);
+        }
+        steps
+    }
+
+    /// The count kept as `id`, one of the server's own ([`super::veteran`]); 0 for none yet.
+    pub(super) fn kept_count(&self, id: &str) -> u32 {
+        self.kept.get(id).copied().unwrap_or(0)
+    }
+
+    /// Keeps `count` as `id`; a count that never was above 0 gets no entry.
+    pub(super) fn keep_count(&mut self, id: &str, count: u32) {
+        if count > 0 || self.kept.contains_key(id) {
+            self.kept.insert(id.to_owned(), count);
+        }
     }
 
     /// The post cap gains since the last call.
@@ -566,6 +795,7 @@ impl Masteries {
         self.mapping_sent = Some(mapping.clone());
         Some(AbilityState {
             persistent: Some(mapping),
+            ..AbilityState::default()
         })
     }
 
@@ -896,7 +1126,10 @@ impl Masteries {
     fn wire_entry(&self, progression: &Progression, index: usize) -> Option<MasteryEntry> {
         let (id, experience) = self.entries.get(index)?;
         let mastery = progression.categorical(id)?;
-        let (rank, points) = mastery.rank_of(*experience);
+        let (mut rank, points) = mastery.rank_of(*experience);
+        if mastery.id.eq_ignore_ascii_case(PVP_XP) {
+            rank = self.pvp_rank;
+        }
         Some(MasteryEntry {
             progression_id: mastery.crc,
             rank,
@@ -1917,6 +2150,74 @@ mod tests {
         assert_eq!(
             sword_slots(&mut legacy, &progression),
             [crc(COMBO), crc(SLAM), 0]
+        );
+    }
+
+    /// User, 2026-12-28: a gear set brings its weapon masteries back, at no cost.
+    #[test]
+    fn a_gear_set_brings_its_weapon_points_and_slots_back() {
+        let progression = with_tree();
+        let sword = progression.mastery(SWORD).expect("sword").clone();
+        let (combo, slam, upgrade) = (
+            lowercase_crc32(COMBO),
+            lowercase_crc32(SLAM),
+            lowercase_crc32(UPGRADE),
+        );
+        let mut masteries = Masteries::default();
+        masteries.gain(&sword, RANK_TWO_XP);
+        // The upgrade was assigned after its ability; the set lists it first here.
+        let first = SetMasteries {
+            points: vec![(upgrade, 1), (combo, 1)],
+            slots: vec![(combo, 1)],
+        };
+        assert_eq!(masteries.take_set(&progression, &first), 1);
+        assert_eq!(masteries.level_of(upgrade), 1);
+        assert_eq!(sword_slots(&mut masteries, &progression), [0, combo, 0]);
+        let kept = masteries.set_of(&progression, &[SWORD]);
+        assert_eq!(kept.slots, [(combo, 1)]);
+        assert_eq!(kept.points.len(), 2);
+        assert_eq!(
+            masteries.take_set(&progression, &kept),
+            0,
+            "nothing changed"
+        );
+        let second = SetMasteries {
+            points: vec![(slam, 1)],
+            slots: vec![(slam, 0)],
+        };
+        assert_eq!(masteries.take_set(&progression, &second), 1);
+        assert_eq!(masteries.level_of(combo), 0);
+        assert_eq!(masteries.take_set(&progression, &kept), 1, "and back");
+        assert_eq!(masteries.level_of(slam), 0);
+        assert_eq!(masteries.set_of(&progression, &[SWORD]).slots, kept.slots);
+        // More points than ranks, or a set without masteries: everything stays.
+        let too_many = SetMasteries {
+            points: vec![(slam, 3)],
+            slots: Vec::new(),
+        };
+        assert_eq!(masteries.take_set(&progression, &too_many), 0);
+        assert_eq!(
+            masteries.take_set(&progression, &SetMasteries::default()),
+            0
+        );
+        assert_eq!(masteries.level_of(combo), 1);
+        assert!(masteries.set_of(&progression, &[]).points.is_empty());
+    }
+
+    #[test]
+    fn the_masteries_of_a_gear_set_are_saved_behind_its_attributes() {
+        let attributes = [(0, 150), (3, 25)];
+        let set = SetMasteries {
+            points: vec![(77, 1), (78, 2)],
+            slots: vec![(77, 0)],
+        };
+        let list = set.beside(&attributes);
+        assert_eq!(SetMasteries::split(&list), (attributes.to_vec(), set));
+        let plain = SetMasteries::default();
+        assert_eq!(plain.beside(&attributes), attributes);
+        assert_eq!(
+            SetMasteries::split(&attributes),
+            (attributes.to_vec(), plain)
         );
     }
 

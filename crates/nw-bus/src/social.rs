@@ -28,6 +28,8 @@
 //! - Before a war's move, the sim of a roster player asks the service to invite it into its
 //!   side's raid ([`SocialInput::RaidInvite`]); the service tells that sim the player's answer
 //!   ([`SocialDeliveries::raid_invite_answers`]), and the sim moves it in when it accepted.
+//! - The members of an expedition's raid vote to leave it; the service tells their sim when the
+//!   vote passed ([`SocialDeliveries::abandoned_runs`]), and the sim closes the run.
 //! - For a player report, the service asks the sims of the reporter and of the reported player
 //!   for the player's place and its last refused actions ([`ReportProofQuery`] on
 //!   [`crate::subject::sim_report_proof`], request/reply).
@@ -36,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::id::BusId;
+use crate::layer::LayerId;
 
 /// Bytes of a player icon (`nw_messages::appearance::PlayerIconData`).
 pub const ICON_LEN: usize = 9;
@@ -82,6 +85,21 @@ pub struct SocialPlayer {
     /// The player is in an instance (a dungeon, a trial, the tutorial), not the open world: its
     /// positional voice channels are the instance's own.
     pub instanced: bool,
+    /// Its account's Steam id ([`crate::Admit::steam_id`]): the platform account that chat
+    /// lines, player data and invites show of it.
+    #[serde(default)]
+    pub steam_id: Option<u64>,
+    /// The layer the player belongs to; in an instance, the one it comes back to.
+    pub layer: LayerId,
+}
+
+impl SocialPlayer {
+    /// Whether this player and `other`, on the same ground, can meet: an instance has players of
+    /// every layer, the open world those of one.
+    #[must_use]
+    pub fn meets(&self, other: &Self) -> bool {
+        self.level_name == other.level_name && (self.instanced || self.layer == other.layer)
+    }
 }
 
 /// Why a player left a sim.
@@ -153,6 +171,13 @@ pub enum SocialInput {
         /// The raid entity's id ([`RaidSpec::entity`]): raid ids are numbers of the sims and
         /// can repeat across them, the entity id names one raid in the world.
         raid: [u8; 16],
+    },
+    /// A player in no group opens the menu of a raid while the server lets one player enter it
+    /// alone: the service makes a players' raid with that player as its only member and leader
+    /// (the client enters a raid only from a players' raid).
+    SoloRaid {
+        /// The character.
+        character: Uuid,
     },
     /// The sim of a war's roster player asks the service to invite it into group `group` (from
     /// 0) of raid `raid` for activity `activity` (the war id): an invite without an inviter.
@@ -464,6 +489,10 @@ pub struct SocialDeliveries {
     /// The answers of this sim's players to the raid invites it asked for.
     #[serde(default)]
     pub raid_invite_answers: Vec<RaidInviteAnswer>,
+    /// The raid entity ids of the matches whose members voted to leave them; the sim that runs
+    /// one closes it.
+    #[serde(default)]
+    pub abandoned_runs: Vec<[u8; 16]>,
     /// The service's answers to the town project starts and cancels of this sim's players.
     #[serde(default)]
     pub project_answers: Vec<TownProjectAnswer>,
@@ -562,6 +591,8 @@ mod tests {
                     faction: 1,
                     position: [10.0, 20.0],
                     instanced: true,
+                    steam_id: Some(0x0010_0001_0000_0001),
+                    layer: LayerId::FIRST,
                 }),
                 SocialInput::Call {
                     character,
@@ -623,6 +654,7 @@ mod tests {
                     character,
                     raid: [7; 16],
                 },
+                SocialInput::SoloRaid { character },
                 SocialInput::RaidInvite {
                     character,
                     raid: RaidSpec {
@@ -694,6 +726,7 @@ mod tests {
                 activity: Uuid::from_u128(4),
                 accepted: true,
             }],
+            abandoned_runs: vec![[9; 16]],
             project_answers: vec![TownProjectAnswer {
                 character,
                 territory: 6,

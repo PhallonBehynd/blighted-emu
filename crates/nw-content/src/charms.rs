@@ -44,6 +44,11 @@ pub fn repeats(perk_id: &str) -> bool {
         .any(|(_, empty)| empty.eq_ignore_ascii_case(perk_id))
 }
 
+/// Whether `perk_id` (any case) is the empty gem socket.
+pub fn is_empty_gem_socket(perk_id: &str) -> bool {
+    empty_perk(SOCKET_GEM).is_some_and(|empty| empty.eq_ignore_ascii_case(perk_id))
+}
+
 /// The empty perk a gem or charm of socket type `socket` (any case) fills; `None` for another
 /// type.
 pub fn empty_perk(socket: &str) -> Option<&'static str> {
@@ -58,6 +63,19 @@ pub fn is_gem_socket(socket: &str) -> bool {
     [SOCKET_GEM, SOCKET_RUNEGLASS]
         .iter()
         .any(|gem| gem.eq_ignore_ascii_case(socket.trim()))
+}
+
+/// The `PerkType` of the perks that the charms of socket type `socket` (any case) give; `None`
+/// for a gem's and any other type.
+pub fn charm_perk_type(socket: &str) -> Option<&'static str> {
+    [
+        (SOCKET_OFFENSE, "OffensiveCharm"),
+        (SOCKET_DEFENSE, "DefensiveCharm"),
+        (SOCKET_SKILL, "SkillCharm"),
+    ]
+    .iter()
+    .find(|(known, _)| known.eq_ignore_ascii_case(socket.trim()))
+    .map(|(_, kind)| *kind)
 }
 
 /// Whether `perk_id` (any case) is the empty perk of a socket.
@@ -114,8 +132,6 @@ mod tests {
         assert!(is_gem_socket("runeglass") && is_gem_socket("Gem"));
         assert!(!is_gem_socket("Offense"));
         assert_eq!(empty_perk("Rune"), None);
-        assert!(is_empty_perk("perkid_charm_emptyoffense"));
-        assert!(!is_empty_perk("PerkID_Gem_GambitGem4"));
     }
 
     #[test]

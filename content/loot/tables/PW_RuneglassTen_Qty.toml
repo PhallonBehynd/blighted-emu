@@ -1,0 +1,6 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_RuneglassTen_Qty"
+base = "ReekwaterRandPerkItem_Qty"
+item = { 1 = "10" }

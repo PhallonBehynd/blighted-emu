@@ -6,21 +6,27 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use nw_bus::KillingWeapon;
 use nw_bus::{CarriedItem, ItemPlace};
 use nw_content::artifacts::ArtifactKind;
 use nw_content::carry_bonus::CarryBonuses;
 use nw_content::starter::{EquipSlot, KitItem, StarterKits};
 use nw_formats::mannequin::AmmoLoad;
+use nw_formats::objectstream::lowercase_crc32;
 
 use crate::config::StartTool;
 use crate::player_content::TUTORIAL_SWORD;
-use nw_messages::items::{SYNC_CONVERTED, SYNC_CRAFT_USED, SYNC_MOVED, SYNC_UNEQUIPPED};
+use nw_messages::item_descriptor::ItemDescriptor;
+use nw_messages::items::{
+    PERK_SLOTS, SYNC_CONVERTED, SYNC_CRAFT_USED, SYNC_MOVED, SYNC_UNEQUIPPED,
+};
 use nw_messages::paperdoll::slot;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     EquippedItem, GearItem, Hands, ItemLook, LoadedAmmo, NS_PER_MS, PlayerGear, STARTER_BAG_SLOTS,
-    is_visible_slot,
+    is_mount_attachment_slot, is_visible_slot,
 };
+use nw_sim_core::equip_load::EQUIP_LOAD_SLOTS;
 use uuid::Uuid;
 
 mod charms;
@@ -125,7 +131,7 @@ fn fits(kind: Option<EquipSlot>, slot_id: u32) -> bool {
         Some(EquipSlot::OffHand) => {
             (slot::OFF_HAND_OPTION_1..=slot::OFF_HAND_OPTION_3).contains(&slot_id)
         }
-        None => !is_visible_slot(slot_id),
+        None => !is_visible_slot(slot_id) || is_mount_attachment_slot(slot_id),
     }
 }
 
@@ -226,6 +232,16 @@ struct Stack {
     artifact: Option<ArtifactKind>,
     /// Equipping this item binds it to its wearer (`MasterItemDefinitions.BindOnEquip`).
     bind_on_equip: bool,
+}
+
+/// `weapon` as the recap's descriptor: one item with its perks.
+pub(super) fn killing_descriptor(weapon: &KillingWeapon) -> ItemDescriptor {
+    let perks = weapon.perks.into_iter().filter(|perk| *perk != 0);
+    ItemDescriptor {
+        gear_score: weapon.gear_score,
+        perks: perks.collect(),
+        ..ItemDescriptor::of(weapon.item, 1)
+    }
 }
 
 /// Why an equip request was refused.
@@ -351,6 +367,24 @@ pub(super) struct Gear {
     /// The weight carried above the base encumbrance limit, as last set
     /// ([`Gear::set_carry_bonus`]).
     carry_bonus: u32,
+}
+
+/// One line a bag change: the slots it sends, each with its quantity and sync reason. User,
+/// 2026-12-28: each pickup also showed a helmet looted before; the cause is Unknown.
+fn log_bag_change(change: &PlayerGear, bag_slots: usize) {
+    use nw_messages::list_delta::ReplicatedList;
+    let sent: Vec<(u32, u32, u8)> = match change.bag.items.as_ref() {
+        Some(ReplicatedList::Changes(changes)) => changes
+            .iter()
+            .map(|entry| (entry.index, entry.value.quantity, entry.value.sync_reason))
+            .collect(),
+        Some(ReplicatedList::Full(_)) => {
+            tracing::info!(bag_slots, "bag sent whole");
+            return;
+        }
+        None => return,
+    };
+    tracing::info!(bag_slots, ?sent, "bag slots sent");
 }
 
 impl Gear {
@@ -548,8 +582,9 @@ impl Gear {
         why: ItemReason,
     ) {
         self.remove(&item.item_id, time_ns, why);
-        self.worn
-            .retain(|(worn, stack)| *worn != slot_id || stack.is_none());
+        if let Some((_, stack)) = self.worn.iter_mut().find(|(worn, _)| *worn == slot_id) {
+            *stack = None;
+        }
         let renewed = self.new_stack(item, quantity);
         self.put_on(slot_id, renewed);
         self.changed = true;
@@ -579,13 +614,36 @@ impl Gear {
     /// Wears a new stack of one `item` in paperdoll slot `slot_id`; the item worn there goes
     /// into the bag (refused when the bag is full, or when the item does not go into that slot).
     pub(super) fn wear_new(&mut self, item: &KitItem, slot_id: u32) -> Result<(), EquipRefusal> {
-        if !fits(item.slot, slot_id) {
+        self.wear_made(item.slot, slot_id, |gear| gear.new_stack(item, 1))
+    }
+
+    /// Wears a new stack of one `item` with the own values `values` (its rolled gear score and
+    /// perks) in paperdoll slot `slot_id`, as [`Self::wear_new`] does.
+    pub(super) fn wear_rolled(
+        &mut self,
+        kits: &StarterKits,
+        (item, values): (&KitItem, &nw_bus::ItemState),
+        slot_id: u32,
+    ) -> Result<(), EquipRefusal> {
+        self.wear_made(item.slot, slot_id, |gear| {
+            gear.restored_stack(kits, item, 1, values)
+        })
+    }
+
+    /// Wears the stack that `make` makes, of an item worn in `slot`, in paperdoll slot `slot_id`.
+    fn wear_made(
+        &mut self,
+        slot: Option<EquipSlot>,
+        slot_id: u32,
+        make: impl FnOnce(&mut Self) -> Stack,
+    ) -> Result<(), EquipRefusal> {
+        if !fits(slot, slot_id) {
             return Err(EquipRefusal::WrongSlot);
         }
         if self.worn_item(slot_id).is_some() && !self.bag_has_room() {
             return Err(EquipRefusal::BagFull);
         }
-        let new = self.new_stack(item, 1);
+        let new = make(self);
         if let Some(taken_off) = self.take_off(slot_id) {
             self.bag_taken_off(taken_off, None);
         }
@@ -619,11 +677,13 @@ impl Gear {
         }
     }
 
-    /// Empties the worn entry at `index`; its slot stays in the list, in its place (retail
-    /// 2026-09-18, a visible slot; `Fishing` at 1782652225355, hidden slot 37). A client given a
-    /// shorter list keeps showing the item (live 2026-12-25: potions taken off quick slots 1 and 2
-    /// stayed in both and were in the bag too). Its weapon leaves the hand: the option slot that
-    /// was drawn, when it was.
+    /// Empties the worn entry at `index`: its slot stays in its place, whether it shows or not.
+    /// Its weapon leaves the hand: the option slot that was drawn, when it was.
+    ///
+    /// Observed (1,476 retail captures): 310 quick slots and 2,692 other hidden slots that lost
+    /// their item kept their place with an empty record. A shorter list came only with a new
+    /// character's reset. A client given a shorter list kept the item on its bar, and could then
+    /// neither use it nor take it off (live 2026-12-26).
     fn empty_worn(&mut self, index: usize) -> Option<u32> {
         let slot_id = self.worn[index].0;
         self.worn[index].1 = None;
@@ -685,26 +745,18 @@ impl Gear {
             .map(|(_, stack)| stack.item_id.as_str())
     }
 
-    /// The item ids and the perks of the items worn in the paperdoll slots `slots`.
-    pub(super) fn worn_in<'a>(
-        &'a self,
-        slots: &'a [u32],
-    ) -> impl Iterator<Item = (&'a str, &'a [String])> {
+    /// The item ids and the perks of the worn items that count toward the equip load
+    /// ([`EQUIP_LOAD_SLOTS`]): a shield only while a main-hand option holds a weapon that draws one
+    /// (`FUN_146840e40`).
+    pub(super) fn equip_load_items(&self) -> impl Iterator<Item = (&str, &[String])> {
+        let takes_shield = self.main_hand().any(|(_, stack)| stack.draws_shield);
         self.worn_stacks()
-            .filter(move |(slot_id, _)| slots.contains(slot_id))
+            .filter(move |(slot_id, _)| {
+                let off_hand =
+                    matches!(*slot_id, slot::OFF_HAND_OPTION_1 | slot::OFF_HAND_OPTION_3);
+                EQUIP_LOAD_SLOTS.contains(slot_id) && (takes_shield || !off_hand)
+            })
             .map(|(_, stack)| (stack.item_id.as_str(), stack.perks.as_slice()))
-    }
-
-    /// Puts `perks` in place of those of the weapon in the hand.
-    #[cfg(test)]
-    pub(super) fn wear_perks_in_test(&mut self, perks: Vec<String>) {
-        let held = self.held_option().expect("a weapon");
-        let (_, stack) = self
-            .worn
-            .iter_mut()
-            .find(|(slot_id, _)| *slot_id == held)
-            .expect("its slot");
-        stack.as_mut().expect("a weapon").perks = perks;
     }
 
     /// The perks of the worn items that apply, each with its item's gear score: those of every
@@ -739,10 +791,31 @@ impl Gear {
     /// worn main-hand item of the lowest option slot (Inferred: retail's first island hits are
     /// the slot 24 weapon's).
     pub(super) fn main_weapon(&self) -> Option<(&str, u32)> {
+        let stack = self.held_stack()?;
+        Some((stack.item_id.as_str(), stack.item.gear_score))
+    }
+
+    /// The weapon in the hand as a death recap shows it.
+    pub(super) fn killing_weapon(&self) -> Option<KillingWeapon> {
+        let stack = self.held_stack()?;
+        let mut perks = [0; PERK_SLOTS];
+        for (slot, perk) in perks.iter_mut().zip(&stack.perks) {
+            *slot = lowercase_crc32(perk);
+        }
+        Some(KillingWeapon {
+            item: lowercase_crc32(&stack.item_id),
+            gear_score: u16::try_from(stack.item.gear_score).unwrap_or(u16::MAX),
+            perks,
+        })
+    }
+
+    /// The item of the option slot in the hand ([`Self::held_option`]).
+    fn held_stack(&self) -> Option<&Stack> {
         let held = self.held_option()?;
-        self.main_hand()
+        let mut stacks = self.main_hand();
+        stacks
             .find(|(slot_id, _)| *slot_id == held)
-            .map(|(_, stack)| (stack.item_id.as_str(), stack.item.gear_score))
+            .map(|(_, stack)| stack)
     }
 
     /// The main-hand option slot in the hand: the drawn one when it holds a weapon, else the
@@ -819,8 +892,7 @@ impl Gear {
     }
 
     /// The gear takes the main hand that the player's actions left at `now_ms` (server time
-    /// `time_ns`): main-hand option `option` (0 for the first) selected, and drawn or not
-    /// (`nw_sim_core::cage_runner::RunnerState::take_hand_change`). A draw is as by its weapon
+    /// `time_ns`): main-hand option `option` (0 for the first) selected, and drawn or not. A draw is as by its weapon
     /// key ([`Gear::draw`]), a sheathe puts the drawn weapon away until the player draws again
     /// ([`Gear::put_away`]). An empty option draws nothing (Inferred: the weapon keys drew
     /// nothing from one before the actions led the hand).
@@ -853,38 +925,6 @@ impl Gear {
         HandMove::Sheathed
     }
 
-    /// The player attacks with every weapon sheathed: the weapon of the selected option is drawn
-    /// straight into the hand, the other option is stamped at `time_ns` ([`Gear::stamp`]), and
-    /// the client is told. Retail, 721 ledgers: 344 attack presses drew from all sheathed, each
-    /// the selected option (334 with the selection known, 96 of them option 2) and in the same
-    /// state attached it (newchar 2026-09-12 and 2026-09-18: 32 and 35 ms after the first press
-    /// of the ship fight, no weapon key); 341 stamped only the other option. Without it the
-    /// client showed no weapon in the hand (live run 14). An empty selected option draws nothing
-    /// (no retail case: in no ledger was option 1 empty while option 2 held a weapon). A press
-    /// of the block key draws the same way (`SimWorld::attack_input`). Whether it drew one.
-    pub(super) fn draw_to_attack(&mut self, time_ns: u64) -> bool {
-        if self.drawn.is_some() {
-            return false;
-        }
-        self.draw_at_once(self.active, time_ns)
-    }
-
-    /// Draws main-hand option slot `picked` straight into the hand and stamps the other option
-    /// at `time_ns`; whether it holds an item to draw.
-    fn draw_at_once(&mut self, picked: u32, time_ns: u64) -> bool {
-        if self.worn_item(picked).is_none() {
-            return false;
-        }
-        if let Some(paired) = paired_option(picked) {
-            self.stamp(paired, time_ns);
-        }
-        self.drawn = Some(picked);
-        self.sheathe_at_ms = None;
-        self.attach_at_ms = None;
-        self.attached = true;
-        true
-    }
-
     /// The server puts the drawn weapon away at `time_ns`, the option stamped as a sheathe; it
     /// stays away until the player draws. Retail, 721 ledgers, the own paperdoll 18 to 68 ms (medians) after the client's
     /// call, only the put-away option stamped (2,494 of 2,496): the inventory opening (3970 on:
@@ -902,23 +942,6 @@ impl Gear {
         self.attached = false;
         self.attach_at_ms = None;
         self.stamp(sheathed, time_ns);
-        true
-    }
-
-    /// The sheathe action starts at `now_ms` (the sheathe key, deep water): it puts the drawn
-    /// weapon away `after_ms` later, at the marker of its fragment ([`Stance::sheathe_ms`]), the
-    /// option stamped as by [`Gear::put_away`]. Retail, 707 ledgers: 220 of 250 presses of the
-    /// sheathe key with a weapon drawn put it away; the life staff (marker 733 ms) at 704 to
-    /// 784 ms for 53 of 141 presses, never before 674 ms but one; the spear (marker 900 ms) at
-    /// 1,031 ms and later (16 of 17). A new draw ends it (Inferred). Whether it started: `false`
-    /// with every weapon sheathed or a put-away already coming.
-    ///
-    /// [`Stance::sheathe_ms`]: nw_content::player_attacks::Stance::sheathe_ms
-    pub(super) fn sheathe(&mut self, now_ms: u64, after_ms: u64) -> bool {
-        if self.drawn.is_none() || self.sheathe_at_ms.is_some() {
-            return false;
-        }
-        self.sheathe_at_ms = Some(now_ms.saturating_add(after_ms));
         true
     }
 
@@ -953,27 +976,10 @@ impl Gear {
             .map(|index| self.ammo[index].loaded)
     }
 
-    /// Fires one shot of the drawn option at `now_ms`; whether one was loaded. The last shot
-    /// starts the reload (retail: loaded again 1.0 to 5 s after the second shot).
-    pub(super) fn fire(&mut self, now_ms: u64) -> bool {
-        let Some(index) = self.held_option().and_then(ammo_index) else {
-            return false;
-        };
-        let ammo = &mut self.ammo[index];
-        if ammo.loaded == 0 {
-            return false;
-        }
-        ammo.loaded -= 1;
-        if ammo.loaded == 0 {
-            ammo.reload_at_ms = Some(now_ms.saturating_add(ammo.reload_ms));
-        }
-        true
-    }
-
     /// Loads the weapon in the hand with `load` at `now_ms`, as an action's `SetLoadedAmmo`
     /// says ([`AmmoLoad`]): a full load, or a count, which may pass what the weapon holds (the
     /// Mortar Shot loads 3 shots into a blunderbuss of 2). A loaded weapon waits for no reload;
-    /// an emptied one is loaded again as after its last shot ([`Gear::fire`]). Whether the hand
+    /// an emptied one is loaded again after its reload. Whether the hand
     /// holds a weapon with loaded shots.
     pub(super) fn load_held(&mut self, load: AmmoLoad, now_ms: u64) -> bool {
         let Some(index) = self.held_option().and_then(ammo_index) else {
@@ -989,6 +995,29 @@ impl Gear {
         };
         ammo.reload_at_ms = (ammo.loaded == 0).then(|| now_ms.saturating_add(ammo.reload_ms));
         true
+    }
+
+    /// Takes `count` shots, or every shot, out of the weapon in the hand at `now_ms`, as a step
+    /// of the script asks (`ConsumeLoadedAmmo`). The last one starts the reload (retail: loaded
+    /// again 1.0 to 5 s after the second shot).
+    pub(super) fn take_loaded(&mut self, count: Option<u32>, now_ms: u64) {
+        let Some(loaded) = self.held_loaded().filter(|loaded| *loaded > 0) else {
+            return;
+        };
+        let taken = count.map_or(loaded, |count| u8::try_from(count).unwrap_or(u8::MAX));
+        self.load_held(AmmoLoad::Count(loaded.saturating_sub(taken)), now_ms);
+    }
+
+    /// Gives one shot back to the weapon in the hand at `now_ms`, up to what it holds
+    /// ([`nw_content::passive_abilities::Effect::RefundAmmo`]).
+    pub(super) fn give_shot(&mut self, now_ms: u64) {
+        let Some(index) = self.held_option().and_then(ammo_index) else {
+            return;
+        };
+        let Ammo { loaded, max, .. } = self.ammo[index];
+        if loaded < max {
+            self.load_held(AmmoLoad::Count(loaded + 1), now_ms);
+        }
     }
 
     /// Moves the hands on to `now_ms`, server time `time_ns` ([`unix_ns`]): the drawn weapon
@@ -1023,25 +1052,37 @@ impl Gear {
     /// The worn entries as the paperdoll shows them, in their order: the tool in the gather hand
     /// ([`Gear::hold_tool`]) in [`slot::GATHERABLE_HAND`], its own slot empty in its place.
     fn shown_worn(&self) -> Vec<EquippedItem> {
+        self.shown_stacks()
+            .map(|(slot_id, stack)| EquippedItem {
+                slot: slot_id,
+                key: stack.and_then(|stack| stack.key).unwrap_or_default(),
+                item: stack.map(|stack| stack.item),
+            })
+            .collect()
+    }
+
+    /// The worn slots with their stacks as the paperdoll shows them ([`Self::shown_worn`]).
+    fn shown_stacks(&self) -> impl Iterator<Item = (u32, Option<&Stack>)> {
         let tool = self.tool_in_hand.and_then(|tool_slot| {
             self.worn_stacks()
                 .find(|(slot_id, _)| *slot_id == tool_slot)
                 .map(|(_, stack)| stack)
         });
-        self.worn
-            .iter()
-            .map(|(slot_id, stack)| {
-                let stack = match *slot_id {
-                    tool_slot if Some(tool_slot) == self.tool_in_hand => None,
-                    slot::GATHERABLE_HAND => tool,
-                    _ => stack.as_ref(),
-                };
-                EquippedItem {
-                    slot: *slot_id,
-                    key: stack.and_then(|stack| stack.key).unwrap_or_default(),
-                    item: stack.map(|stack| stack.item),
-                }
-            })
+        self.worn.iter().map(move |(slot_id, stack)| {
+            let stack = match *slot_id {
+                tool_slot if Some(tool_slot) == self.tool_in_hand => None,
+                slot::GATHERABLE_HAND => tool,
+                _ => stack.as_ref(),
+            };
+            (*slot_id, stack)
+        })
+    }
+
+    /// The worn items by the paperdoll slot that shows them, without the empty slots: the tool of
+    /// a gather is in the gather hand ([`Self::hold_tool`]).
+    pub(super) fn shown_items(&self) -> Vec<(u32, String)> {
+        self.shown_stacks()
+            .filter_map(|(slot_id, stack)| Some((slot_id, stack?.item_id.clone())))
             .collect()
     }
 
@@ -1232,6 +1273,7 @@ impl Gear {
             self.settle_keys();
             let now = self.states();
             let change = PlayerGear::changes(self.sent.as_ref(), &now, self.version);
+            log_bag_change(&change, self.bag.len());
             self.sent = Some(now);
             return Some(change);
         }
@@ -1400,11 +1442,59 @@ impl Gear {
         true
     }
 
+    /// Takes `quantity` of `item_id` (any case) out of the stack at `place`, at time `time_ns`;
+    /// whether that place held that item and that many (it changes nothing when not). A worn
+    /// stack used up leaves its slot emptied in its place, and its weapon leaves the hand.
+    pub(super) fn take_at(
+        &mut self,
+        place: ItemPlace,
+        item_id: &str,
+        quantity: u32,
+        time_ns: u64,
+        why: ItemReason,
+    ) -> bool {
+        let slot_id = match place {
+            ItemPlace::Bag(bag_slot) => {
+                let bag_slot = u32::from(bag_slot);
+                return self
+                    .bag_item(bag_slot)
+                    .is_some_and(|(held, _)| held.eq_ignore_ascii_case(item_id))
+                    && self.take_from_slot(bag_slot, quantity, why);
+            }
+            ItemPlace::Worn(slot_id) => slot_id,
+        };
+        let Some(index) = self
+            .worn
+            .iter()
+            .position(|(worn, stack)| *worn == slot_id && stack.is_some())
+        else {
+            return false;
+        };
+        let Some(stack) = self.worn[index].1.as_mut().filter(|stack| {
+            stack.item_id.eq_ignore_ascii_case(item_id)
+                && quantity > 0
+                && stack.item.quantity >= quantity
+        }) else {
+            return false;
+        };
+        stack.item.quantity -= quantity;
+        let held_id = stack.item_id.clone();
+        if stack.item.quantity == 0
+            && let Some(sheathed) = self.empty_worn(index)
+        {
+            self.stamp(sheathed, time_ns);
+        }
+        self.changed = true;
+        self.unsaved = true;
+        self.note_items(why, &held_id, -i64::from(quantity));
+        true
+    }
+
     /// Removes every stack of `item_id`, worn or in the bag, at time `time_ns`; whether there
     /// was one. A worn one leaves its slot emptied in its place, and its weapon leaves
     /// the hand.
     pub(super) fn remove(&mut self, item_id: &str, time_ns: u64, why: ItemReason) -> bool {
-        let held = self.held_count(item_id);
+        let held = self.carried_count(item_id);
         let mut removed = false;
         while let Some(index) = self
             .worn
@@ -1431,7 +1521,7 @@ impl Gear {
     }
 
     /// How many of `item_id` the bag and the worn slots hold.
-    fn held_count(&self, item_id: &str) -> u32 {
+    fn carried_count(&self, item_id: &str) -> u32 {
         self.worn
             .iter()
             .filter_map(|(_, stack)| stack.as_ref())
@@ -1772,7 +1862,7 @@ pub(crate) mod tests {
 
     use super::*;
     use nw_messages::paperdoll::{ItemVisual, SlotBits};
-    use nw_messages::{ContainerState, OwnedItems, ReplicatedList};
+    use nw_messages::{OwnedItems, ReplicatedList};
 
     pub(crate) const BACKSTORY: &str = "Archetype_Mystic";
     pub(crate) const CHARACTER: Uuid = Uuid::from_u128(0x2b87_684d_c82c_46a4_90e4_c764_0247_7507);
@@ -1794,6 +1884,19 @@ pub(crate) mod tests {
     /// A kit of [`BACKSTORY`]: a chest and the sword at login, the staff in the bag.
     pub(crate) fn kits() -> StarterKits {
         kits_with(&[])
+    }
+
+    /// [`kits`] of a class with no weapon of its own: its player keeps the tutorial's sword.
+    #[cfg(feature = "infra")]
+    pub(crate) fn kits_with_the_sword_only() -> StarterKits {
+        StarterKits::build(StarterSource {
+            item_sheets: vec![(
+                "MasterItemDefinitions_Quest".to_owned(),
+                vec![gear_row(SWORD, "Weapon+EquippableMainHand+Sword+Melee")],
+            )],
+            backstories: vec![(BACKSTORY.to_owned(), format!("{SWORD}:1"))],
+            perk_indexes: std::collections::HashMap::new(),
+        })
     }
 
     /// The gear of [`CHARACTER`] at login with the kit of [`BACKSTORY`] ([`kits`]): what a test
@@ -2026,6 +2129,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_mount_attachment_is_worn_in_its_slot_and_shows_to_others() {
+        const SHIELD: &str = "MountAttachmentItem_Shield5";
+        let kits = kits_with(&[(SHIELD, "MountAttachment")]);
+        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
+        assert!(gear.add(kits.item(SHIELD).expect("shield"), 1, ItemReason::GmGive));
+        let bag_slot = gear.bag_slot_of(SHIELD).expect("in the bag");
+        let instance = gear.bag_item(bag_slot).expect("bag item").1.instance;
+        assert_eq!(
+            gear.equip(
+                bag_slot,
+                slot::MOUNT_ATTACHMENT_1,
+                1,
+                instance,
+                none_disabled
+            ),
+            Ok(SHIELD.to_owned())
+        );
+        assert!(
+            gear.visible_items()
+                .iter()
+                .any(|worn| worn.slot == slot::MOUNT_ATTACHMENT_1 && worn.item.is_some()),
+            "retail lists slot 48 with the visible items"
+        );
+    }
+
+    // client enum PaperdollSlotTypes, FUN_145d1af70 in both sweeps, build 25810808:
+    // HEART_GEM_SLOT is 45, 41 is the mandolin
+    #[test]
+    fn a_heart_rune_is_read_in_the_slot_the_client_equips_it_into() {
+        const RUNE: &str = "HeartgemRune";
+        const CLIENT_HEART_GEM_SLOT: u32 = 45;
+        let kits = kits_with(&[(RUNE, "HeartGem")]);
+        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
+        assert!(gear.add(kits.item(RUNE).expect("rune"), 1, ItemReason::GmGive));
+        let bag_slot = gear.bag_slot_of(RUNE).expect("in the bag");
+        let instance = gear.bag_item(bag_slot).expect("bag item").1.instance;
+        assert_eq!(
+            gear.equip(bag_slot, CLIENT_HEART_GEM_SLOT, 1, instance, none_disabled),
+            Ok(RUNE.to_owned())
+        );
+        assert_eq!(gear.worn_item(slot::HEART_GEM), Some(RUNE));
+    }
+
+    #[test]
     fn the_bag_gear_of_an_empty_worn_slot_is_worn_and_the_rest_stays_in_the_bag() {
         const HELM: &str = "HeavyHead_T1";
         const SECOND_HELM: &str = "HeavyHead_T2";
@@ -2076,6 +2223,29 @@ pub(crate) mod tests {
         )
         .expect("staff");
         gear
+    }
+
+    /// Retail (a player's kill in a shared retail capture): the item, its gear score and the
+    /// CRC-32 of each perk, quantity 1.
+    #[test]
+    fn a_killing_weapon_has_its_perks_and_gear_score() {
+        const SCORE: u32 = 800;
+        const PERKS: [&str; 2] = ["PerkID_Weapon_Test", "PerkID_Gem_Test"];
+        let mut gear = gear_with_staff();
+        let held = gear.held_option().expect("a weapon");
+        let stack = gear
+            .worn
+            .iter_mut()
+            .find(|(slot_id, _)| *slot_id == held)
+            .and_then(|(_, stack)| stack.as_mut())
+            .expect("worn");
+        stack.item.gear_score = SCORE;
+        stack.perks = PERKS.map(str::to_owned).to_vec();
+        let item = lowercase_crc32(&stack.item_id);
+        let shown = killing_descriptor(&gear.killing_weapon().expect("a weapon"));
+        assert_eq!((shown.item_crc, shown.quantity), (item, 1));
+        assert_eq!(u32::from(shown.gear_score), SCORE);
+        assert_eq!(shown.perks, PERKS.map(lowercase_crc32));
     }
 
     #[test]
@@ -2165,6 +2335,8 @@ pub(crate) mod tests {
             Some(slot::OFF_HAND_OPTION_1),
             "with the sword"
         );
+        let shield_weighs = |gear: &Gear| gear.equip_load_items().any(|(item, _)| item == SHIELD);
+        assert!(shield_weighs(&gear));
         assert!(gear.draw(1, ATTACH_MS, 0));
         gear.tick_hands(2 * ATTACH_MS, 0);
         assert_eq!(
@@ -2172,6 +2344,10 @@ pub(crate) mod tests {
             None,
             "the staff leaves it on the back"
         );
+        assert!(shield_weighs(&gear), "the sheathed sword still takes it");
+        gear.unequip(slot::MAIN_HAND_OPTION_1, u32::MAX)
+            .expect("off");
+        assert!(!shield_weighs(&gear), "no weapon takes it");
     }
 
     #[test]
@@ -2494,6 +2670,43 @@ pub(crate) mod tests {
         assert_eq!(gear.worn_item(POTION_SLOT), Some(POTION), "one left");
     }
 
+    /// Retail, a player that used its last potion (232.069 s): quick slot 14 kept its place in
+    /// the list of 17 with an empty record of sync reason 5, and a later stack filled it there.
+    #[test]
+    fn a_used_up_quick_slot_keeps_its_place_until_a_new_stack_fills_it() {
+        const RETAIL_EMPTIED_REASON: u8 = 5;
+        const ONE: u32 = 1;
+        let kits = kits();
+        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
+        let potion = kits.item(POTION).expect("potion");
+        gear.renew(potion, (ONE, POTION_SLOT), 0, ItemReason::GmGive);
+        let flint = kits.item(FLINT).expect("flint");
+        gear.renew(flint, (ONE, slot::QUICK_SLOTS[1]), 0, ItemReason::GmGive);
+        let hidden = |gear: &Gear| {
+            let owner = gear.states().paperdoll.owner.expect("owner");
+            let slots = whole(owner.hidden_slots.as_ref()).to_vec();
+            let items = whole(owner.hidden_items.as_ref()).to_vec();
+            (slots, items)
+        };
+        let (slots, _) = hidden(&gear);
+        assert!(gear.use_one(POTION_SLOT, ItemReason::Use).is_some());
+        let at = slots
+            .iter()
+            .position(|slot| *slot == POTION_SLOT)
+            .expect("the potion's slot");
+        let (after, items) = hidden(&gear);
+        assert_eq!(after, slots, "no slot leaves the list");
+        assert_eq!(
+            (items[at].item_index, items[at].sync_reason),
+            (0, RETAIL_EMPTIED_REASON)
+        );
+        assert_eq!(gear.worn_item(POTION_SLOT), None);
+        gear.renew(potion, (ONE, POTION_SLOT), 0, ItemReason::GmGive);
+        let (again, items) = hidden(&gear);
+        assert_eq!(again, slots, "the new stack takes the old place");
+        assert_eq!(items[at].quantity, ONE);
+    }
+
     #[test]
     fn a_removed_weapon_leaves_the_hand_and_its_place_for_the_next() {
         const DRAWN_NS: u64 = 1;
@@ -2797,18 +3010,38 @@ pub(crate) mod tests {
         assert!(!gear.hands().attached);
         gear.tick_hands(NOW + ATTACH_MS, 0);
         assert!(gear.hands().attached, "in the hand after the attach time");
-        assert!(gear.fire(NOW));
-        assert!(gear.fire(NOW));
-        assert!(!gear.fire(NOW), "empty after two shots");
+        gear.take_loaded(ONE_SHOT, NOW);
+        gear.take_loaded(ONE_SHOT, NOW);
         assert_eq!(gear.hands().ammo[0].map(|ammo| ammo.count), Some(0));
         gear.tick_hands(NOW + RELOAD_MS - 1, 0);
-        assert!(!gear.fire(NOW + RELOAD_MS - 1));
+        assert_eq!(gear.hands().ammo[0].map(|ammo| ammo.count), Some(0));
         gear.tick_hands(NOW + RELOAD_MS, 0);
         assert_eq!(gear.hands().ammo[0].map(|ammo| ammo.count), Some(SHOTS));
         // The same weapon again keeps its shots; arming checks only changed slots.
-        assert!(gear.fire(NOW + RELOAD_MS));
+        gear.take_loaded(ONE_SHOT, NOW + RELOAD_MS);
         gear.arm(|_| Some((SHOTS, RELOAD_MS)), TIME_NS);
         assert_eq!(gear.hands().ammo[0].map(|ammo| ammo.count), Some(SHOTS - 1));
+    }
+
+    /// A step takes some shots, never more than there are, or the whole clip; an emptied weapon
+    /// loads again after its reload.
+    #[test]
+    fn a_step_takes_shots_out_of_the_weapon_in_the_hand() {
+        const SHOTS: u8 = 5;
+        const RELOAD_MS: u64 = 1_460;
+        const NOW: u64 = 10_000;
+        const TIME_NS: u64 = 7;
+        let mut gear = gun_kit_gear(SHOTS, RELOAD_MS, TIME_NS);
+        gear.draw(0, NOW, TIME_NS);
+        gear.take_loaded(Some(2), NOW);
+        assert_eq!(gear.held_loaded(), Some(SHOTS - 2));
+        gear.take_loaded(Some(u32::from(SHOTS)), NOW);
+        assert_eq!(gear.held_loaded(), Some(0));
+        gear.take_loaded(None, NOW + RELOAD_MS - 1);
+        gear.tick_hands(NOW + RELOAD_MS, 0);
+        assert_eq!(gear.held_loaded(), Some(SHOTS), "an empty clip waits once");
+        gear.take_loaded(None, NOW + RELOAD_MS);
+        assert_eq!(gear.held_loaded(), Some(0));
     }
 
     /// An action's load passes what the weapon holds, a shot takes one of it, an emptied weapon
@@ -2825,7 +3058,7 @@ pub(crate) mod tests {
         gear.draw(0, NOW, TIME_NS);
         assert!(gear.load_held(AmmoLoad::Count(MORTAR_SHOTS), NOW));
         assert_eq!(gear.held_loaded(), Some(MORTAR_SHOTS));
-        assert!(gear.fire(NOW));
+        gear.take_loaded(ONE_SHOT, NOW);
         assert_eq!(gear.held_loaded(), Some(MORTAR_SHOTS - 1));
         assert!(gear.load_held(AmmoLoad::Count(0), NOW));
         gear.tick_hands(NOW + RELOAD_MS - 1, 0);
@@ -2836,12 +3069,14 @@ pub(crate) mod tests {
             Some(SHOTS),
             "loaded again after its reload"
         );
-        assert!(gear.fire(NOW + RELOAD_MS));
-        assert!(gear.fire(NOW + RELOAD_MS));
+        gear.take_loaded(None, NOW + RELOAD_MS);
         assert!(gear.load_held(AmmoLoad::Full, NOW + RELOAD_MS));
         gear.tick_hands(NOW + 2 * RELOAD_MS, 0);
         assert_eq!(gear.held_loaded(), Some(SHOTS), "full, no reload left");
     }
+
+    /// One shot out of the loaded ones.
+    const ONE_SHOT: Option<u32> = Some(1);
 
     /// The kit gear with its sword a gun of `shots` shots and a reload of `reload_ms`, armed at
     /// `time_ns`.
@@ -2975,75 +3210,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_attack_with_every_weapon_sheathed_draws_it_into_the_hand_and_tells_the_client() {
-        /// Retail newchar 2026-09-12 at 1792415139441 and 2026-09-18 at 1792695769648, 32 and
-        /// 35 ms after the first attack press of the ship fight: the own paperdoll's sheathed map
-        /// (slots 9, 25 to 29) and attached map (slot 24).
-        const RETAIL_SHEATHED: SlotBits = SlotBits([0, 2, 0, 62, 0, 0, 0]);
-        const RETAIL_ATTACHED: SlotBits = SlotBits([0, 0, 0, 1, 0, 0, 0]);
-        const NOW_NS: u64 = 1_792_695_769_624_369_200;
-        const LATER_NS: u64 = NOW_NS + 1;
-        let kits = kits();
-        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        assert_eq!(gear.take_change(), None);
-        assert!(gear.draw_to_attack(NOW_NS));
-        let states = gear.take_change().expect("the client is told");
-        let public = states.paperdoll.public.as_ref().expect("public");
-        assert_eq!(public.sheathed, Some(RETAIL_SHEATHED));
-        assert_eq!(
-            public.attached,
-            Some(RETAIL_ATTACHED),
-            "in the hand at once"
-        );
-        assert_eq!(
-            gear.hands().ammo,
-            [
-                Some(LoadedAmmo {
-                    count: 0,
-                    time_ns: 0
-                }),
-                Some(LoadedAmmo {
-                    count: 0,
-                    time_ns: NOW_NS
-                }),
-            ],
-            "only the other option is stamped (retail a2=0 at the server time)"
-        );
-        assert!(!gear.draw_to_attack(LATER_NS), "a drawn weapon stays");
-        assert_eq!(gear.take_change(), None);
-    }
-
-    #[test]
-    fn an_attack_with_every_weapon_sheathed_draws_the_selected_option() {
-        const SECOND_OPTION: u32 = slot::MAIN_HAND_OPTION_1 + 1;
-        const NOW_NS: u64 = 5;
-        let kits = kits();
-        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        assert!(gear.add(kits.item(STAFF).expect("staff"), 1, ItemReason::GmGive));
-        assert_eq!(
-            gear.equip(0, SECOND_OPTION, 1, instance(STAFF), none_disabled),
-            Ok(STAFF.to_owned())
-        );
-        // Selected on another sim, every weapon sheathed: the second option is drawn.
-        let mut moved =
-            Gear::carried_in(&kits, CHARACTER, &gear.carried(), None, Some(SECOND_OPTION));
-        assert!(moved.draw_to_attack(NOW_NS));
-        assert_eq!(moved.drawn(), Some(SECOND_OPTION));
-        assert_eq!(moved.main_weapon().map(|(item, _)| item), Some(STAFF));
-        assert_eq!(
-            moved.hands().ammo[0].map(|ammo| ammo.time_ns),
-            Some(NOW_NS),
-            "the first option is the other one"
-        );
-        // An empty selected option draws nothing.
-        let mut empty =
-            Gear::carried_in(&kits, CHARACTER, &gear.carried(), None, Some(SECOND_OPTION));
-        assert!(empty.remove(STAFF, NOW_NS, ItemReason::GmGive));
-        assert!(!empty.draw_to_attack(NOW_NS));
-        assert_eq!(empty.drawn(), None);
-    }
-
-    #[test]
     fn a_put_away_gun_is_stamped_when_it_is_loaded_again() {
         /// The retail blunderbuss: `MaxLoadedAmmo` 2, `AutoReloadAmmoSeconds` 1.46.
         const SHOTS: u8 = 2;
@@ -3079,28 +3245,6 @@ pub(crate) mod tests {
         assert_eq!(gear.active(), slot::MAIN_HAND_OPTION_1 + 1);
     }
 
-    #[test]
-    fn a_put_away_sheathes_the_weapon_and_stamps_its_option() {
-        const DRAWN_NS: u64 = 1;
-        const AWAY_NS: u64 = 2;
-        let stamps = |gear: &Gear| gear.hands().ammo.map(|ammo| ammo.map(|ammo| ammo.time_ns));
-        let mut gear = starter_gear().expect("gear");
-        assert!(gear.draw_to_attack(DRAWN_NS));
-        assert!(gear.take_change().is_some());
-        assert!(gear.put_away(AWAY_NS));
-        let away = gear.take_change().expect("the client is told");
-        let public = away.paperdoll.public.as_ref().expect("public");
-        assert_eq!(public.sheathed, Some(SlotBits([0, 2, 0, 63, 0, 0, 0])));
-        assert_eq!(public.attached, Some(SlotBits([0; 7])));
-        assert_eq!(
-            stamps(&gear),
-            [Some(AWAY_NS), Some(DRAWN_NS)],
-            "the put-away option"
-        );
-        assert_eq!(gear.hands().drawn, None);
-        assert!(!gear.put_away(AWAY_NS), "nothing drawn");
-    }
-
     /// The main hand the player's actions leave: a draw from all sheathed, a swap, a put-away,
     /// another option selected while sheathed, and nothing for a hand the gear holds or an
     /// empty option.
@@ -3125,95 +3269,6 @@ pub(crate) mod tests {
             "from all sheathed: a draw, no swap"
         );
         assert_eq!(gear.main_weapon().map(|(item, _)| item), Some(STAFF));
-    }
-
-    #[test]
-    fn the_sheathe_action_puts_the_weapon_away_at_its_marker_once() {
-        const MARKER_MS: u64 = 400;
-        const NOW: u64 = 10;
-        const AWAY_NS: u64 = 5;
-        let mut gear = starter_gear().expect("gear");
-        assert!(!gear.sheathe(NOW, MARKER_MS), "nothing drawn");
-        assert!(gear.draw_to_attack(1));
-        assert!(gear.take_change().is_some());
-        assert!(gear.sheathe(NOW, MARKER_MS));
-        assert!(!gear.sheathe(NOW + 1, MARKER_MS), "one put-away at a time");
-        gear.tick_hands(NOW + MARKER_MS - 1, AWAY_NS);
-        assert_eq!(gear.drawn(), Some(slot::MAIN_HAND_OPTION_1));
-        gear.tick_hands(NOW + MARKER_MS, AWAY_NS);
-        assert_eq!(gear.drawn(), None);
-        assert_eq!(
-            gear.hands().ammo[0].map(|ammo| ammo.time_ns),
-            Some(AWAY_NS),
-            "stamped as a put-away"
-        );
-        assert!(gear.take_change().is_some(), "the client is told");
-        // A new draw before the marker ends the action.
-        assert!(gear.draw_to_attack(1));
-        assert!(gear.sheathe(NOW, MARKER_MS));
-        assert!(gear.draw(1, NOW, 1));
-        gear.tick_hands(NOW + MARKER_MS, AWAY_NS);
-        assert_eq!(gear.drawn(), Some(slot::MAIN_HAND_OPTION_1 + 1));
-    }
-
-    #[test]
-    fn a_change_of_the_hands_goes_out_as_its_children_alone() {
-        /// Retail newchar 2026-09-18 at 1792695769648: the draw of the attack press sent the
-        /// own paperdoll's `a2`, `sheathed` and `attached`, not the item lists or the bag.
-        const DRAW_NS: u64 = 1_792_695_769_624_369_200;
-        let mut gear = starter_gear().expect("gear");
-        let first = gear.first_states();
-        assert!(
-            first
-                .paperdoll
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.visible_items.is_some())
-        );
-        assert_eq!(gear.take_change(), None, "the first states told the hands");
-        assert!(gear.draw_to_attack(DRAW_NS));
-        let draw = gear.take_change().expect("the client is told");
-        let owner = draw.paperdoll.owner.as_ref().expect("owner");
-        assert_eq!(
-            (
-                owner.main_hand_ammo_1,
-                owner.main_hand_ammo_2.map(|ammo| ammo.time_ns)
-            ),
-            (None, Some(DRAW_NS)),
-            "the stamped option alone"
-        );
-        assert_eq!(
-            (
-                owner.visible_items.as_ref(),
-                owner.loadouts.as_ref(),
-                owner.is_local_player
-            ),
-            (None, None, None)
-        );
-        let public = draw.paperdoll.public.as_ref().expect("public");
-        assert!(public.sheathed.is_some() && public.attached.is_some());
-        assert_eq!(
-            (
-                public.active,
-                public.visible_slots.as_ref(),
-                public.visuals.as_ref()
-            ),
-            (None, None, None),
-            "the selected option did not change; no slot or look list"
-        );
-        assert_eq!(draw.bag, ContainerState::default(), "no bag");
-        assert_eq!(gear.take_change(), None, "once");
-        // A change of the items sends its changed children at a new version.
-        let version = gear.shown_version();
-        assert!(gear.remove(SWORD, DRAW_NS, ItemReason::GmGive));
-        let whole = gear.take_change().expect("change");
-        assert!(
-            whole
-                .paperdoll
-                .owner
-                .is_some_and(|owner| owner.visible_items.is_some())
-        );
-        assert!(gear.shown_version() > version);
     }
 
     /// The bag record that `change` sets in bag slot `bag_slot`.

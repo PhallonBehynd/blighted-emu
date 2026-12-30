@@ -23,33 +23,40 @@
 use std::sync::Arc;
 
 use nw_bus::ConnectionRef;
-use nw_messages::ServerMessage;
 use nw_messages::combat::{DamageDealtMsg, DamageItem, HIT_TAG, NEUTRAL_SCALE};
 use nw_messages::spreadshot::SpreadshotRequestMsg;
+use nw_messages::{BundleMember, MemberState, ServerMessage};
 use nw_sim_core::{MobAttack, Position};
 
 use crate::combat::{AttackOutcome, AttackRefusal};
-use crate::mobs::Capsule;
+use crate::mobs::{Capsule, row_attack};
 use crate::objectives::Event;
-use crate::world::attack::{Pace, amount_of};
-use crate::world::{Body, SimWorld};
+use crate::world::SimWorld;
+use crate::world::attack::{Pace, SpreadReach, amount_of};
 
 /// The body a hit meets on a start object that takes the players' hits (Own rule: a barrel is
 /// about 1 m wide and 1.2 m high; its slice's collision shape is not read).
-const OBJECT_BODY: Capsule = Capsule {
+pub(in crate::world) const OBJECT_BODY: Capsule = Capsule {
     radius_m: 0.5,
     height_m: 1.2,
     half_line_m: crate::mobs::UPRIGHT,
 };
 
+/// the facet entity of the card among `members`
+fn facet_of_card(members: &[BundleMember]) -> Option<u64> {
+    members.iter().find_map(|member| match &member.state {
+        MemberState::GdeMetadata(card) => card
+            .gde_ref
+            .map(|gde_ref| nw_messages::facet_of_raw_id(&gde_ref)),
+        _ => None,
+    })
+}
+
 impl SimWorld {
     /// The start objects an attack of a player can meet: the whole ones that take the players'
-    /// hits, by their numbers, with [`OBJECT_BODY`].
+    /// hits, by their numbers, with their bodies.
     pub(in crate::world) fn object_places(&self) -> Vec<(u64, Position, Capsule)> {
-        self.encounter_objects
-            .player_targets()
-            .map(|(number, at)| (number, at, OBJECT_BODY))
-            .collect()
+        self.encounter_objects.player_targets().collect()
     }
 
     /// The start objects that take the players' hits within `radius_m` of `centre` (a spell
@@ -57,8 +64,8 @@ impl SimWorld {
     pub(in crate::world) fn objects_within(&self, centre: Position, radius_m: f32) -> Vec<u64> {
         self.encounter_objects
             .player_targets()
-            .filter(|(_, at)| at.horizontal_distance(centre) <= radius_m + OBJECT_BODY.radius_m)
-            .map(|(number, _)| number)
+            .filter(|(_, at, body)| at.horizontal_distance(centre) <= radius_m + body.radius_m)
+            .map(|(number, ..)| number)
             .collect()
     }
 
@@ -90,6 +97,7 @@ impl SimWorld {
         let broke = self.encounter_objects.broken_at(target).is_some();
         if broke {
             self.object_kill(number, target, now_ms);
+            self.signal_thing_broken(target, number, now_ms);
         }
         let item = DamageItem {
             tag,
@@ -137,29 +145,31 @@ impl SimWorld {
     }
 
     /// The pellets of the spread shot `request` of the player of `shooter` that name a start
-    /// object that takes the players' hits, within `range_m` of the shooter: each such object
-    /// takes one hit of the shot's row `damage_id` (module doc).
+    /// object that takes the players' hits, within `range_m` of the shooter, a gate that does
+    /// ([`super::super::gates`]) or a spell's thing ([`super::super::spell_things`]): each such object takes one hit of the shot's row `damage_id` (module doc).
     pub(in crate::world) fn pellets_on_objects(
         &mut self,
         shooter: &ConnectionRef,
         request: &SpreadshotRequestMsg,
-        (damage_id, range_m): (&str, f32),
+        (damage_id, reach): (&str, &SpreadReach),
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let Some(from) = self
-            .by_connection
-            .get(shooter)
-            .and_then(|entity| self.world.get::<Body>(*entity))
-            .map(|body| body.motion.position())
-        else {
-            return Vec::new();
-        };
         let mut objects: Vec<u64> = request
             .pellet_hits()
             .filter_map(|hit| self.encounter_objects.player_target_of(hit.facet_entity))
-            .filter(|(_, at)| at.horizontal_distance(from) <= range_m)
-            .map(|(number, _)| number)
+            .filter(|(_, at, body)| reach.meets(&*self.ground, *at, *body))
+            .map(|(number, ..)| number)
             .collect();
+        objects.extend(
+            request
+                .pellet_hits()
+                .filter_map(|hit| self.gate_target_of(hit.facet_entity)),
+        );
+        objects.extend(
+            request
+                .pellet_hits()
+                .filter_map(|hit| self.thing_target_of(hit.facet_entity)),
+        );
         objects.sort_unstable();
         objects.dedup();
         objects
@@ -169,12 +179,37 @@ impl SimWorld {
     }
 
     /// The attack and the place of `source` as the source of a hit: a mob, or a start object
-    /// that hits (a broken barrel, with the attack of its vitals id and level).
+    /// that hits (a broken barrel, or a cannon, with the attack of its vitals id and level).
     pub(in crate::world) fn hit_source(&self, source: u64) -> Option<(MobAttack, Position)> {
         if let Some(mob) = self.mobs.get(source) {
             return Some((mob.attack, mob.position));
         }
-        let (at, vitals_id, level) = self.encounter_objects.defended_source(source)?;
-        Some((self.mobs.gimmick_attack_of(vitals_id, level)?, at))
+        if let Some((at, vitals_id, level)) = self.encounter_objects.defended_source(source) {
+            return Some((self.mobs.gimmick_attack_of(vitals_id, level)?, at));
+        }
+        let (at, vitals_id, level) = self.encounter_objects.vitals_source(source)?;
+        Some((self.mobs.attack_of(vitals_id, level)?, at))
+    }
+
+    /// the attack and the place of an object without vitals, whose hit has the base damage
+    /// `base_damage` of its own (`galleon_explosion`)
+    pub(in crate::world) fn thing_hit_source(
+        &self,
+        thing: u64,
+        base_damage: f64,
+    ) -> Option<(MobAttack, Position)> {
+        let at = self.encounter_objects.place_of(thing)?;
+        Some((row_attack(base_damage), at))
+    }
+
+    /// The facet entity of `entity`: a start object's by its card, any other's by its number.
+    pub(in crate::world) fn facet_of(&self, entity: u64) -> u64 {
+        self.encounter_objects
+            .facet_of(entity)
+            .or_else(|| {
+                let members = self.encounter_roots.members(entity);
+                facet_of_card(members.or_else(|| self.stations.members(entity))?)
+            })
+            .unwrap_or_else(|| nw_messages::facet::facet_entity(entity))
     }
 }

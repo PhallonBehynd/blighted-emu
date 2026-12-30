@@ -69,6 +69,15 @@ pub fn load_shop(edge_config: &Path) -> Result<ShopConfig, GameplayError> {
 /// The gameplay values of world `world` in the config sets that the `edge-http` config at
 /// `edge_config` names.
 pub fn load_gameplay(edge_config: &Path, world: Uuid) -> Result<GameplayConfig, GameplayError> {
+    Ok(GameplayConfig::from_stack(&load_key_stack(
+        edge_config,
+        world,
+    )?)?)
+}
+
+/// The keys of world `world` in the config sets that the `edge-http` config at `edge_config`
+/// names, as the client stacks them.
+pub fn load_key_stack(edge_config: &Path, world: Uuid) -> Result<KeyStack, GameplayError> {
     let config = edge_config_at(edge_config)?;
     if config.world(world).is_none() {
         return Err(GameplayError::UnknownWorld {
@@ -99,7 +108,7 @@ pub fn load_gameplay(edge_config: &Path, world: Uuid) -> Result<GameplayConfig, 
             objects.push(object);
         }
     }
-    Ok(GameplayConfig::from_stack(&KeyStack::merge(&objects))?)
+    Ok(KeyStack::merge(&objects))
 }
 
 #[cfg(test)]
@@ -229,6 +238,25 @@ pub(crate) mod tests {
         );
         let free = load_gameplay(&edge, world()).expect("gameplay");
         assert_eq!(free.fast_travel_costs.disabled, Some(true));
+        std::fs::remove_dir_all(&folder).expect("removed");
+    }
+
+    #[test]
+    fn the_solo_dungeon_switch_of_the_edge_config_reaches_the_sim() {
+        let folder = std::env::temp_dir().join(format!("sim-gameplay-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let retail = load_gameplay(&committed_edge_config(&folder, &AS_COMMITTED), world())
+            .expect("gameplay");
+        assert!(!retail.solo_dungeons());
+        let edge = committed_edge_config(
+            &folder,
+            &[(
+                "[solo_dungeons]\nallowed = false\n",
+                "[solo_dungeons]\nallowed = true\n",
+            )],
+        );
+        let solo = load_gameplay(&edge, world()).expect("gameplay");
+        assert!(solo.solo_dungeons());
         std::fs::remove_dir_all(&folder).expect("removed");
     }
 

@@ -26,8 +26,8 @@ use nw_messages::social::group_data::{
 };
 use nw_messages::social::group_finder::GroupFinderGroupDataState;
 use nw_messages::social::states::{
-    ChatState, GUILD_INVITE_KIND, GroupInviteData, GroupsState, GuildInviteData, GuildsState,
-    NO_GUILD_RANK, SocialState,
+    ChatState, GroupInviteData, GroupsState, GuildInviteData, GuildsState, NO_GUILD_RANK,
+    SocialState,
 };
 use nw_messages::social::{CharacterRef, crest_of_bytes, icon_of_bytes};
 use nw_messages::wire::{MessageError, Writer};
@@ -52,8 +52,6 @@ const NO_RAID: u64 = 0;
 /// The create source of the groups state after a players' raid (Observed: 0 with the zero raid
 /// fields, `Playthrough_Part_18` 6612.115 s, `WURM` 1379.165 s).
 const LEFT_RAID_CREATE_SOURCE: u8 = 0;
-/// The platform id text of an inviter: this server has no platform ids.
-const NO_PLATFORM_ID: &str = "";
 
 /// What the group of a player shows of it: health and mana in percent, and its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +82,8 @@ struct GroupsView {
     group_finder_group_id: [u8; 16],
     /// Whether the player created its Group Finder lobby.
     group_finder_creator: bool,
+    /// When the player may start its next vote to leave a match ([`crate::abandon_votes`]).
+    next_abandon_vote_ns: Option<u64>,
     inbound: Vec<GroupInviteData>,
     outbound: Vec<GroupInviteData>,
 }
@@ -148,6 +148,23 @@ impl SocialWorld {
         self.touch(character);
     }
 
+    /// Takes the group from `character`'s client and sends it as new with the next check.
+    pub(crate) fn show_group_again(&mut self, character: Uuid) {
+        let sim = self
+            .people
+            .get(&character)
+            .and_then(|person| person.online.as_ref())
+            .map(|online| online.sim.clone());
+        if let Some(sim) = sim {
+            let delivery = GroupEntityDelivery {
+                character,
+                view: None,
+            };
+            self.out.push(Effect::GroupEntity { sim, delivery });
+        }
+        self.forget_views(character);
+    }
+
     /// The characters whose states an effect changes.
     fn touched_by(&self, effect: &Effect) -> Vec<Uuid> {
         match effect {
@@ -159,12 +176,12 @@ impl SocialWorld {
                     character, other, ..
                 } => vec![*character, *other],
                 StoreOp::CreateCompany { founder, .. } => vec![*founder],
-                StoreOp::UpdateCompany(company) => self.members_of_company(company.id),
+                StoreOp::UpdateCompany(company) => self.members_of(company.id),
                 StoreOp::SetMember(member) => vec![member.character],
                 StoreOp::RemoveMember { character, .. } => vec![*character],
                 StoreOp::AddInvite(invite) => vec![invite.character, invite.inviter],
                 StoreOp::RemoveInvite { company, character } => {
-                    let mut touched = self.members_of_company(*company);
+                    let mut touched = self.members_of(*company);
                     touched.push(*character);
                     touched
                 }
@@ -197,15 +214,9 @@ impl SocialWorld {
             | Effect::GroupFinderEntity { .. }
             | Effect::RaidEntity { .. }
             | Effect::UpkeepAnswered { .. }
-            | Effect::RaidInviteAnswered { .. } => Vec::new(),
+            | Effect::RaidInviteAnswered { .. }
+            | Effect::RunAbandoned { .. } => Vec::new(),
         }
-    }
-
-    fn members_of_company(&self, company: Uuid) -> Vec<Uuid> {
-        self.companies
-            .get(&company)
-            .map(|company| company.members.clone())
-            .unwrap_or_default()
     }
 
     /// Sends every state that changed of the players this input touched, their group and
@@ -231,8 +242,8 @@ impl SocialWorld {
             if let Some(raid) = person.raid.and_then(|raid| self.raids.get(&raid)) {
                 circle.extend(raid.seats.iter().map(|(member, _)| *member));
             }
-            if let Some((company, _)) = person.company {
-                circle.extend(self.members_of_company(company));
+            if let Some(company) = person.company.and_then(|(id, _)| self.companies.get(&id)) {
+                circle.extend(company.members.iter().copied());
             }
         }
         for character in circle {
@@ -292,6 +303,7 @@ impl SocialWorld {
                     version: Some(version),
                     elements: groups.outbound.clone(),
                 }),
+                next_abandon_vote_ns: groups.next_abandon_vote_ns,
                 ..GroupsState::default()
             };
             out.extend(own(character, SocialStateKind::Groups, |w| state.write(w)));
@@ -476,8 +488,11 @@ impl SocialWorld {
         let group = raid_group
             .or_else(|| self.people.get(&character).and_then(|person| person.group))
             .map_or(NO_ID, |group| *group.as_bytes());
-        let mut invites: Vec<(&[u8; 16], &crate::world::GroupInvite)> =
-            self.group_invites.iter().collect();
+        let mut invites: Vec<(&[u8; 16], &crate::world::GroupInvite)> = self
+            .group_invites
+            .iter()
+            .filter(|(_, invite)| invite.invitee == character || invite.inviter == character)
+            .collect();
         invites.sort_by_key(|(id, invite)| (invite.created_ms, **id));
         let pick = |inbound: bool| -> Vec<GroupInviteData> {
             invites
@@ -512,6 +527,7 @@ impl SocialWorld {
                 .group_finder_lobby_of(character)
                 .map_or(NO_ID, |id| *id.as_bytes()),
             group_finder_creator: self.is_group_finder_creator(character),
+            next_abandon_vote_ns: self.next_abandon_vote_ns(character),
             inbound,
             outbound: pick(false),
         }
@@ -551,13 +567,14 @@ impl SocialWorld {
                     .get(&(company.record.id, character))
                     .copied()
                     .unwrap_or(now_ms);
+                let (inviter_platform, inviter_platform_id) = self.platform_account_of(*inviter);
                 Some(GuildInviteData {
                     guild: *company.record.id.as_bytes(),
                     name: company.record.name.clone(),
                     crest: crest_of_bytes(&company.record.crest),
                     inviter: text_of(inviter),
-                    kind: GUILD_INVITE_KIND,
-                    inviter_platform: NO_PLATFORM_ID.to_owned(),
+                    inviter_platform,
+                    inviter_platform_id,
                     created_ns: created_ms.saturating_mul(NANOS_PER_MS),
                 })
             })
@@ -837,7 +854,6 @@ pub(crate) fn vitals_of(input: &nw_bus::PlayerVitals) -> GroupVitals {
 
 #[cfg(test)]
 mod tests {
-    use nw_messages::offset_from;
     use nw_messages::payload::MemberState;
     use nw_messages::social::group_data::{FLAG_CONNECTED, FLAG_LEADER, GROUP_DATA_TYPE_INDEX};
     use nw_messages::social::groups::{
@@ -1024,6 +1040,24 @@ mod tests {
         world
     }
 
+    /// An invite of a player of the own group sends both their group as new, and no error.
+    #[test]
+    fn an_invite_inside_the_own_group_shows_the_group_again() {
+        let mut world = group_of_two("sim-a", "sim-a");
+        let mut args = text(&character(2).hyphenated().to_string());
+        args.extend([0; 17]);
+        let effects = call(&mut world, 1, "sim-a", GROUP_INVITE_TYPE_INDEX, &args, NOW_MS);
+        for member in [character(1), character(2)] {
+            let sent = entities(&effects, member);
+            assert!(
+                matches!(sent.as_slice(), [None, Some(_)]),
+                "{member}: gone, then new"
+            );
+            assert_eq!(own_states(&effects, member, SocialStateKind::Groups).len(), 1);
+        }
+        assert!(world.group_invites.is_empty());
+    }
+
     #[test]
     fn group_vitals_change_the_group_entity_of_every_member() {
         let mut world = group_of_two("sim-a", "sim-a");
@@ -1110,7 +1144,7 @@ mod tests {
             assert_eq!(
                 state.places[1].place,
                 GroupPlace {
-                    relative: offset_from(at, at),
+                    relative: Some([0x7f; 3]),
                     absolute: Some(at),
                 },
                 "{member}"
@@ -1138,10 +1172,7 @@ mod tests {
         );
         let anchor = position(east_of_start(0.0));
         assert_eq!(after.places[1].place.absolute, Some(anchor));
-        assert_eq!(
-            after.places[1].place.relative,
-            offset_from(anchor, position(east_of_start(NEAR_M)))
-        );
+        assert_eq!(after.places[1].place.relative, Some([0xbf, 0x7f, 0x7f]));
         let mut expected = GroupDataState::default();
         expected.places[1].place.relative = after.places[1].place.relative;
         assert_eq!(after.change_from(&before), Some(expected));
@@ -1157,7 +1188,7 @@ mod tests {
         assert_eq!(
             state.places[1].place,
             GroupPlace {
-                relative: offset_from(far, far),
+                relative: Some([0x7f; 3]),
                 absolute: Some(far),
             }
         );

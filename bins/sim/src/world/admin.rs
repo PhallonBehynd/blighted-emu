@@ -8,13 +8,19 @@ use std::sync::Arc;
 
 use crate::mobs::ring;
 use bevy_ecs::component::Component;
-use nw_bus::{AdminAction, AdminCommand, AdminReply, ConnectionRef, ITEM_INDEX_PREFIX, Point};
+use nw_bus::{
+    AdminAction, AdminCommand, AdminReply, ConnectionRef, ITEM_INDEX_PREFIX, Point, STACK_CHANGED,
+    StackTake,
+};
+use nw_content::perks::RarityScales;
 use nw_content::starter::KitItem;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::paperdoll::slot;
 use nw_world::records::VitalsSpawn;
 
 use super::attack::Vitals;
 use super::gear::{ANY_BAG_SLOT, EquipRefusal, Gear, ItemReason, unix_ns};
+use super::rolled_loot::rolled_values;
 use super::{Placement, Player, QuestRefusal, SimWorld};
 
 /// How far above a GM teleport's asked point a floor may be and still be the one it lands on
@@ -52,9 +58,13 @@ impl SimWorld {
     /// Carries out `action` at `now_ms`, as [`SimWorld::admin`].
     pub(super) fn admin_action(&mut self, action: &AdminAction, now_ms: u64) -> AdminReply {
         match action {
-            AdminAction::TeleportPlayer { entity, to } => {
-                self.teleport_player(*entity, *to, now_ms)
-            }
+            AdminAction::TeleportPlayer { entity, to, layer } => match layer {
+                Some(layer) if self.settings.layer != Some(*layer) => {
+                    self.send_to_layer(*entity, *layer, *to)
+                }
+                _ => self.teleport_player(*entity, *to, now_ms),
+            },
+            AdminAction::ChatLine { .. } => AdminReply::NotMine,
             AdminAction::Heal { entity } => self.admin_heal(*entity),
             AdminAction::Kill { entity } => self.kill_player(*entity, now_ms),
             AdminAction::ExitInstance { entity } => self.admin_exit_instance(*entity),
@@ -64,7 +74,12 @@ impl SimWorld {
                 item,
                 quantity,
             } => self.give_item(*entity, item, *quantity),
-            AdminAction::TakeItem { entity, item } => self.admin_take_item(*entity, item),
+            AdminAction::TakeItem {
+                entity,
+                item,
+                stack,
+            } => self.admin_take_item(*entity, item, *stack),
+            AdminAction::ListItems { entity } => self.admin_list_items(*entity),
             AdminAction::GearUp { entity } => self.gear_up(*entity),
             AdminAction::WearItem {
                 entity,
@@ -136,6 +151,9 @@ impl SimWorld {
                 coins,
                 items,
             } => self.take_goods(*character, *coins, items),
+            AdminAction::MoveBlock { .. } => AdminReply::Failed {
+                reason: "the blocks are the director's".to_owned(),
+            },
             AdminAction::Kick { .. } | AdminAction::KickAccount { .. } => AdminReply::Failed {
                 reason: "a kick is the server loop's".to_owned(),
             },
@@ -203,6 +221,7 @@ impl SimWorld {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
         };
+        self.raise_for_move(entity);
         let drop_start = nw_sim_core::Position {
             x: to.x,
             y: to.y,
@@ -213,6 +232,8 @@ impl SimWorld {
         let position =
             nw_sim_core::landing_place(&*self.ground, drop_start, self.settings.ocean_level_m)
                 .unwrap_or(drop_start);
+        // without it the client falls through the level it has not loaded yet
+        self.send_loading_screen(target, entity);
         self.place_player(target, position, None, Placement::Drop, now_ms);
         AdminReply::Done
     }
@@ -290,8 +311,22 @@ impl SimWorld {
         reply
     }
 
+    /// Brings the fallen (dead or downed) player `entity` back as a GM heal does, before a GM
+    /// move. Its client keeps the death screen at a move, and the sim moves no dead player out
+    /// of an instance ([`SimWorld::instance_transfers`]). Owner report 2026-12-19: a player dead
+    /// in a quest trial could not be sent out.
+    fn raise_for_move(&mut self, entity: u64) {
+        let fallen = self
+            .player_by_number(entity)
+            .is_some_and(|target| self.world.get::<Vitals>(target).is_some_and(Vitals::fallen));
+        if fallen {
+            self.admin_heal(entity);
+        }
+    }
+
     /// Sends the player back from this instance sim to where it entered from
-    /// ([`SimWorld::exit_instance`]); done also when its way out has already started.
+    /// ([`SimWorld::exit_instance`]), alive ([`SimWorld::raise_for_move`]); done also when its
+    /// way out has already started.
     fn admin_exit_instance(&mut self, entity: u64) -> AdminReply {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
@@ -301,6 +336,7 @@ impl SimWorld {
                 reason: NOT_IN_INSTANCE.to_owned(),
             };
         }
+        self.raise_for_move(entity);
         self.exit_instance(target);
         if self
             .world
@@ -316,7 +352,8 @@ impl SimWorld {
     }
 
     /// Takes all of the player's health as a hit of itself, so its client sees the death. A kill
-    /// is the GM's will over god mode: it ends god mode (the log line says so), which stays off.
+    /// is the GM's will over god mode: it ends god mode (the log line says so), which stays off, and
+    /// the shield of a cutscene.
     fn kill_player(&mut self, entity: u64, now_ms: u64) -> AdminReply {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
@@ -334,6 +371,7 @@ impl SimWorld {
             self.world.entity_mut(target).remove::<GodMode>();
             tracing::info!(player = entity, "GM kill: god mode is off");
         }
+        self.end_cutscene_shield(target);
         match self.apply_hit(entity, entity, health, 0, now_ms) {
             Some(_) => AdminReply::Done,
             None => AdminReply::Failed {
@@ -396,7 +434,8 @@ impl SimWorld {
     /// highest gear score ([`nw_content::item_rolls::ItemRolls::best_of_kind`]): a test bot at
     /// the top of the game, so its gear never limits a kill. Of a kind that has a weapon with a
     /// light attack, only such a weapon goes; a kind with none (tools, shields) takes its best
-    /// item. So a character that wears a weapon with no attack gets one that attacks.
+    /// item. So a character that wears a weapon with no attack gets one that attacks. Each new
+    /// item rolls its perks as a drop does (live 2026-12-26: the earring had none).
     ///
     /// Bug, game VM 2026-11-28: a destroyer got `2hGreatAxeT5Damned` and
     /// `2hGreatHammerT5Damned`, the highest gear scores of the great axe and war hammer kinds.
@@ -435,7 +474,13 @@ impl SimWorld {
                     .unwrap_or_default()
             },
         );
-        for (slot_id, worn) in gear.worn_items() {
+        // A quick slot keeps its stack: live 2026-12-26 one `Toy_FrenzyPotion` took the place of
+        // 100 `PotionHealthT4`, and after its use the potion key did nothing for the night.
+        let gear_worn = gear
+            .worn_items()
+            .into_iter()
+            .filter(|(slot_id, _)| !slot::QUICK_SLOTS.contains(slot_id));
+        for (slot_id, worn) in gear_worn {
             let rolls = &content.item_rolls;
             let Some(best) = rolls
                 .best_of_kind(&worn, |row| attacks(&row.item_id))
@@ -444,11 +489,18 @@ impl SimWorld {
             else {
                 continue;
             };
-            let Some(mut item) = content.kits.item(&best.item_id).cloned() else {
+            let Some(item) = content.kits.item(&best.item_id) else {
                 continue;
             };
-            item.gear_score = content.item_rolls.clamp_gear_score(&best.item_id, u32::MAX);
-            if let Err(refusal) = gear.wear_new(&item, slot_id) {
+            let dice = &mut self.dice;
+            let rolled = rolled_values(rolls.roll(
+                &best.item_id,
+                u32::MAX,
+                &[],
+                &RarityScales::GAME_DATA,
+                &mut |below| dice.below(below),
+            ));
+            if let Err(refusal) = gear.wear_rolled(&content.kits, (item, &rolled), slot_id) {
                 return AdminReply::Failed {
                     reason: format!("{} not worn: {refusal:?}", best.item_id),
                 };
@@ -518,13 +570,55 @@ impl SimWorld {
         }
     }
 
+    /// The items a player wears and carries.
+    fn admin_list_items(&mut self, entity: u64) -> AdminReply {
+        let Some(target) = self.player_by_number(entity) else {
+            return AdminReply::NotMine;
+        };
+        let gear = self
+            .world
+            .get::<Player>(target)
+            .and_then(|player| player.gear.as_ref());
+        match gear {
+            Some(gear) => AdminReply::Items {
+                items: gear.carried(),
+            },
+            None => AdminReply::Failed {
+                reason: NO_BAG.to_owned(),
+            },
+        }
+    }
+
     /// `!take <item id>` removes every stack of the item, worn or in the bag. `!take #<item index>`
-    /// removes only the first bag stack of the item: a worn one and the other stacks stay.
-    fn admin_take_item(&mut self, entity: u64, item_id: &str) -> AdminReply {
+    /// removes only the first bag stack of the item: a worn one and the other stacks stay. With
+    /// `stack` (the admin tool's remove), that many of the item leave that one stack.
+    fn admin_take_item(
+        &mut self,
+        entity: u64,
+        item_id: &str,
+        stack: Option<StackTake>,
+    ) -> AdminReply {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
         };
         let time_ns = unix_ns(self.server_ms);
+        if let Some(StackTake { place, quantity }) = stack {
+            let taken = self
+                .world
+                .get_mut::<Player>(target)
+                .is_some_and(|mut player| {
+                    player.gear.as_mut().is_some_and(|gear| {
+                        gear.take_at(place, item_id, quantity, time_ns, ItemReason::GmGive)
+                    })
+                });
+            return if taken {
+                AdminReply::Done
+            } else {
+                AdminReply::Failed {
+                    reason: STACK_CHANGED.to_owned(),
+                }
+            };
+        }
         let one_bag_stack = item_id.starts_with(ITEM_INDEX_PREFIX);
         let named = if one_bag_stack {
             self.named_item(item_id).map(|item| item.item_id.clone())
@@ -566,8 +660,8 @@ impl SimWorld {
         }
     }
 
-    /// Spawns `count` GM mobs of `vitals` at `level` on a ring around `at` (GM commands, scripts
-    /// and events), with the design overrides `ai`; their entity numbers, or why none spawned. The level must have a row of the
+    /// Spawns `count` GM mobs of `vitals` at `level` on a ring around `at` (GM commands, GM
+    /// scripts and events), with the design overrides `ai`; their entity numbers, or why none spawned. The level must have a row of the
     /// mob level table (`VitalsLevelData`); the count is 1 to `[admin] max_gm_spawn`.
     pub(super) fn spawn_gm(
         &mut self,
@@ -580,12 +674,31 @@ impl SimWorld {
         self.spawn_gm_of_category(vitals, None, level, at, count, ai)
     }
 
+    /// [`Self::spawn_gm_of_category`] for a script, a boss fight or a match: its mobs stay dead
+    /// ([`crate::mobs::Mobs::hold_gm`]) and go once the world buried them
+    /// ([`Self::bury_corpses`]), or when their holder takes them away.
+    pub(super) fn spawn_held(
+        &mut self,
+        vitals: &str,
+        category: Option<&str>,
+        level: u32,
+        at: Point,
+        count: u32,
+        ai: Option<&SpawnAi>,
+    ) -> Result<Vec<u64>, String> {
+        let entities = self.spawn_gm_of_category(vitals, category, level, at, count, ai)?;
+        for entity in &entities {
+            self.mobs.hold_gm(*entity);
+        }
+        Ok(entities)
+    }
+
     /// [`Self::spawn_gm`] with the vitals category `category` of the mob's spawner slice
     /// (`m_vitalsCategoryTableRowId`), which a kill task counts as the mob's spawn category:
     /// the C10A_Q3 tyrant slice `worldevent_ai_10a_q3_spectraltyrant` spawns vitals row
     /// `CK_Spectral_Lost_Fire` of category `CK_Spectral_Lost_Fire_Q3_WaveEvent`, the enemy of
     /// the task `C10A_Q3_KillTyrant`.
-    pub(super) fn spawn_gm_of_category(
+    fn spawn_gm_of_category(
         &mut self,
         vitals: &str,
         category: Option<&str>,
@@ -666,12 +779,16 @@ fn take_first_bag_stack(gear: &mut Gear, item_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use nw_bus::{AdminAction, AdminCommand, AdminReply, Point};
+    use nw_bus::{
+        AdminAction, AdminCommand, AdminReply, CarriedItem, ItemPlace, Point, STACK_CHANGED,
+        StackTake,
+    };
     use uuid::Uuid;
 
     use super::*;
     use crate::combat::test_support::{TEST_LEVEL, TEST_MOB};
-    use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+    use crate::world::tests::{NOW, SERVER_TIME, admit_at, messages_to, tick, world_with_spawns};
+    use nw_messages::ServerMessage;
 
     const PLAYER: u64 = 41;
     const TARGET: Point = Point {
@@ -689,7 +806,11 @@ mod tests {
     }
 
     fn teleport(entity: u64, to: Point) -> AdminCommand {
-        command(AdminAction::TeleportPlayer { entity, to })
+        command(AdminAction::TeleportPlayer {
+            entity,
+            to,
+            layer: None,
+        })
     }
 
     fn admitted() -> SimWorld {
@@ -739,6 +860,19 @@ mod tests {
         assert_eq!(
             (player.x, player.y, player.z),
             (TARGET.x, TARGET.y, TARGET.z)
+        );
+    }
+
+    #[test]
+    fn a_teleport_shows_the_loading_screen() {
+        let mut world = admitted();
+        world.admin(&teleport(PLAYER, TARGET), NOW);
+        let messages = messages_to(&tick(&mut world, NOW).messages, PLAYER);
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, ServerMessage::TeleportWithLoadingScreen(_))),
+            "{messages:?}"
         );
     }
 
@@ -931,6 +1065,47 @@ mod tests {
         ));
     }
 
+    /// A GM teleport of a dead player brings it back to life at the new place: a dead client
+    /// keeps its death screen.
+    #[test]
+    fn a_teleport_of_a_dead_player_moves_it_alive() {
+        let mut world = admitted();
+        let full = health(&mut world);
+        assert_eq!(
+            world.admin(&command(AdminAction::Kill { entity: PLAYER }), NOW),
+            AdminReply::Done
+        );
+        assert_eq!(health(&mut world), 0);
+        assert_eq!(
+            world.admin(&teleport(PLAYER, TARGET), NOW),
+            AdminReply::Done
+        );
+        assert_eq!(health(&mut world), full);
+        let (players, _, _) = world.snapshot();
+        let player = players
+            .iter()
+            .find(|player| player.entity == PLAYER)
+            .expect("player");
+        assert!(!player.dead);
+        assert_eq!((player.x, player.y), (TARGET.x, TARGET.y));
+    }
+
+    #[test]
+    fn a_kill_goes_through_the_shields_of_a_cutscene_and_a_dodge() {
+        let mut world = admitted();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.cutscene_shielded = true;
+            player.action_shields = nw_messages::Shields::one(true);
+        }
+        assert_eq!(
+            world.admin(&command(AdminAction::Kill { entity: PLAYER }), NOW),
+            AdminReply::Done
+        );
+        assert_eq!(health(&mut world), 0);
+    }
+
     #[test]
     fn kill_then_heal_brings_the_player_back() {
         let mut world = admitted();
@@ -1053,16 +1228,23 @@ mod tests {
         use nw_content::perks::PerkTable;
 
         use crate::player_content::PlayerContent;
-        use crate::world::gear::tests::{BACKSTORY, CHARACTER, SWORD, kits_with};
+        use crate::world::gear::tests::{BACKSTORY, CHARACTER, POTION, SWORD, kits_with};
 
         const LONGSWORD: &str = "Infix_Enrage_1hLongsword";
         const TOP: u32 = 800;
+        const TOY: &str = "Toy_FrenzyPotion";
+        const TOY_TOP: u32 = 200;
+        const POTIONS: u32 = 100;
         const KIT_SWORD_TOP: u32 = 60;
+        const PERK: &str = "PerkID_Infix_Weapon_OnCrit_LightningBolt";
+        const MOB_SWORD: &str = "MobSwordT5";
+        const MOB_SWORD_TOP: u32 = 1500;
         let sword_classes = || {
             ["EquippableMainHand", "Weapon", "Melee", "Sword"]
                 .map(str::to_owned)
                 .to_vec()
         };
+        let potion_classes = || ["Consumable", "Potion"].map(str::to_owned).to_vec();
         let mut world = admitted();
         let gear_up = command(AdminAction::GearUp { entity: PLAYER });
         assert_eq!(
@@ -1071,12 +1253,19 @@ mod tests {
                 reason: NO_BAG.to_owned()
             }
         );
-        let kits = kits_with(&[(LONGSWORD, "Weapon+EquippableMainHand+Sword+Melee")]);
+        let kits = kits_with(&[
+            (LONGSWORD, "Weapon+EquippableMainHand+Sword+Melee"),
+            (MOB_SWORD, "Weapon+EquippableMainHand+Sword+Melee"),
+            (TOY, "Consumable+Potion"),
+        ]);
         // The long sword is a sword of the kit sword's row: both have the sword's attacks, so
         // the top gear score of the kind wins.
         let mut source = crate::combat::test_support::test_source();
         let sword_row = source.weapons[0].0.clone();
-        source.item_stats.push((LONGSWORD.to_owned(), sword_row));
+        source
+            .item_stats
+            .push((LONGSWORD.to_owned(), sword_row.clone()));
+        source.item_stats.push((MOB_SWORD.to_owned(), sword_row));
         world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
             nw_content::combat::CombatData::build(
                 source,
@@ -1091,16 +1280,39 @@ mod tests {
                 [
                     ItemRollRow {
                         item_id: SWORD.to_owned(),
+                        named: true,
                         classes: sword_classes(),
                         max_gear_score: KIT_SWORD_TOP,
                         ..ItemRollRow::default()
                     },
                     ItemRollRow {
                         item_id: LONGSWORD.to_owned(),
+                        named: true,
                         classes: sword_classes(),
                         tier: 5,
                         min_gear_score: 726,
                         max_gear_score: TOP,
+                        fixed: vec![PERK.to_owned()],
+                        ..ItemRollRow::default()
+                    },
+                    ItemRollRow {
+                        item_id: MOB_SWORD.to_owned(),
+                        classes: sword_classes(),
+                        tier: 5,
+                        max_gear_score: MOB_SWORD_TOP,
+                        ..ItemRollRow::default()
+                    },
+                    ItemRollRow {
+                        item_id: POTION.to_owned(),
+                        named: true,
+                        classes: potion_classes(),
+                        ..ItemRollRow::default()
+                    },
+                    ItemRollRow {
+                        item_id: TOY.to_owned(),
+                        named: true,
+                        classes: potion_classes(),
+                        max_gear_score: TOY_TOP,
                         ..ItemRollRow::default()
                     },
                 ],
@@ -1109,12 +1321,17 @@ mod tests {
             ..PlayerContent::default()
         });
         let entity = world.player_by_number(PLAYER).expect("player");
-        world.world.get_mut::<Player>(entity).expect("player").gear =
-            Some(Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit"));
+        let mut starter = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
+        let potion_slot = slot::QUICK_SLOTS[0];
+        let potion = kits.item(POTION).expect("potion");
+        starter.renew(potion, (POTIONS, potion_slot), 0, ItemReason::GmGive);
+        world.world.get_mut::<Player>(entity).expect("player").gear = Some(starter);
         assert_eq!(world.admin(&gear_up, NOW), AdminReply::Done);
         let player = world.world.get::<Player>(entity).expect("player");
         let gear = player.gear.as_ref().expect("gear");
+        assert_eq!(gear.worn_item(potion_slot), Some(POTION), "no toy for it");
         assert_eq!(gear.main_weapon(), Some((LONGSWORD, TOP)));
+        assert!(gear.worn_perks().contains(&(PERK, TOP)), "with its perks");
         assert_eq!(gear.bag_count(SWORD), 1, "the kit sword went into the bag");
         assert!(
             gear.worn_items()
@@ -1129,7 +1346,6 @@ mod tests {
      {
         use nw_content::item_rolls::{ItemRollRow, ItemRolls};
         use nw_content::perks::PerkTable;
-        use nw_messages::paperdoll::slot;
 
         use crate::player_content::PlayerContent;
         use crate::world::gear::tests::{BACKSTORY, CHARACTER, SWORD, kits_with};
@@ -1204,6 +1420,7 @@ mod tests {
             command(AdminAction::TakeItem {
                 entity: PLAYER,
                 item,
+                stack: None,
             })
         };
         assert!(
@@ -1260,6 +1477,77 @@ mod tests {
     }
 
     #[test]
+    fn a_gm_reads_the_items_and_takes_from_one_stack() {
+        use crate::player_content::PlayerContent;
+        use crate::world::gear::tests::{POTION, SWORD, kits, starter_gear};
+
+        const GIVEN: u32 = 5;
+        const TAKEN: u32 = 2;
+        let mut world = admitted();
+        world.content = Arc::new(PlayerContent {
+            kits: kits(),
+            ..PlayerContent::default()
+        });
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.world.get_mut::<Player>(entity).expect("player").gear = starter_gear();
+        let potion = command(AdminAction::GiveItem {
+            entity: PLAYER,
+            item: POTION.to_owned(),
+            quantity: GIVEN,
+        });
+        assert_eq!(world.admin(&potion, NOW), AdminReply::Done);
+        let listed = |world: &mut SimWorld| {
+            let list = command(AdminAction::ListItems { entity: PLAYER });
+            let AdminReply::Items { items } = world.admin(&list, NOW) else {
+                panic!("no item list");
+            };
+            items
+        };
+        let take = |item: &str, place, quantity| {
+            command(AdminAction::TakeItem {
+                entity: PLAYER,
+                item: item.to_owned(),
+                stack: Some(StackTake { place, quantity }),
+            })
+        };
+        let changed = AdminReply::Failed {
+            reason: STACK_CHANGED.to_owned(),
+        };
+        let carried = |items: &[CarriedItem], id: &str| {
+            items
+                .iter()
+                .find(|item| item.item_id == id)
+                .map(|item| (item.place, item.quantity))
+        };
+        let (bag, held) = carried(&listed(&mut world), POTION).expect("the potions");
+        assert_eq!(
+            world.admin(&take(POTION, bag, held + 1), NOW),
+            changed,
+            "no more than the stack holds"
+        );
+        assert_eq!(world.admin(&take(SWORD, bag, TAKEN), NOW), changed);
+        assert_eq!(
+            world.admin(&take(&POTION.to_ascii_uppercase(), bag, TAKEN), NOW),
+            AdminReply::Done
+        );
+        assert_eq!(
+            carried(&listed(&mut world), POTION),
+            Some((bag, held - TAKEN))
+        );
+        let (worn, _) = carried(&listed(&mut world), SWORD).expect("the kit sword");
+        assert!(matches!(worn, ItemPlace::Worn(_)));
+        assert_eq!(world.admin(&take(SWORD, worn, 1), NOW), AdminReply::Done);
+        assert_eq!(carried(&listed(&mut world), SWORD), None);
+        assert_eq!(world.admin(&take(SWORD, worn, 1), NOW), changed);
+        let gear = world
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref())
+            .expect("gear");
+        assert_eq!(gear.main_weapon(), None, "the sword left the hand");
+    }
+
+    #[test]
     fn a_player_without_a_bag_is_told_apart_from_a_full_bag() {
         let mut world = admitted();
         let reply = world.admin(
@@ -1305,6 +1593,39 @@ mod tests {
             AdminReply::Done
         );
         assert!(world.mobs.gm_mobs().is_empty());
+    }
+
+    #[test]
+    fn a_game_master_s_mob_respawns_and_a_held_one_stays_dead() {
+        let mut world = world_with_spawns(Vec::new());
+        let AdminReply::Spawned { entities } = world.admin(
+            &command(AdminAction::SpawnMobs {
+                vitals: TEST_MOB.to_owned(),
+                level: TEST_LEVEL,
+                at: TARGET,
+                count: 1,
+            }),
+            NOW,
+        ) else {
+            panic!("no mob spawned");
+        };
+        let held = world
+            .spawn_held(TEST_MOB, None, TEST_LEVEL, TARGET, 1, None)
+            .expect("a held mob");
+        for mob in entities.iter().chain(&held) {
+            world.mobs.get_mut(*mob).expect("mob").health.take(u32::MAX);
+            world.mobs.died(*mob, NOW);
+        }
+        let later = NOW + world.combat.mob_respawn_ms;
+        world.tick(later, SERVER_TIME + later).expect("tick");
+        assert!(
+            world
+                .mobs
+                .health(entities[0])
+                .is_some_and(|health| health > 0)
+        );
+        assert_eq!(world.mobs.health(held[0]), Some(0));
+        assert_eq!(world.mobs.corpses().collect::<Vec<_>>(), [(held[0], NOW)]);
     }
 
     #[test]

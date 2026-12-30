@@ -52,7 +52,7 @@ pub fn walk(config_path: &Path, report_path: &Path, only: Option<&str>) -> Resul
         instance_spawns: instance_spawns(&config, &level, &content_dir)?,
         ..level.content.quest_guide.clone()
     };
-    let mut world = offline_world(&config, &level)?;
+    let mut world = offline_world(&config, &level, false)?;
     let lower_only = only.map(str::to_lowercase);
     let quests: Vec<(String, String)> = level
         .content
@@ -122,24 +122,35 @@ fn instance_spawns(
     Ok(spawns)
 }
 
-/// A world of `level` under `config` that runs offline: a sim of its own, with no database and
-/// no bus (the quest walk's).
-pub(crate) fn offline_world(config: &SimConfig, level: &LoadedLevel) -> Result<SimWorld, RunError> {
-    let (settings, combat, spawn_ai) = world_parts(config, level)?;
-    let me = SimSlot {
+/// The slot of an offline world's sim ([`offline_world`]).
+pub(crate) fn offline_slot() -> Result<SimSlot, RunError> {
+    Ok(SimSlot {
         id: BusId::try_from(WALK_SIM.to_owned()).map_err(RunError::WalkId)?,
         generation: START_MS,
-    };
+    })
+}
+
+/// A world of `level` under `config` that runs offline: a sim of its own, with no database and
+/// no bus (the quest walk's). Its mobs walk by the walk map when `walk_map` is on.
+pub(crate) fn offline_world(
+    config: &SimConfig,
+    level: &LoadedLevel,
+    walk_map: bool,
+) -> Result<SimWorld, RunError> {
+    let (settings, combat, spawn_ai) = world_parts(config, level)?;
+    let me = offline_slot()?;
+    let ground = level.world_ground(walk_map);
     let mut world = SimWorld::new(
         settings,
         WorldIds::random(START_MS).map_err(RunError::WorldIds)?,
-        level.ground.clone(),
+        ground.ground,
         me,
         combat,
         Arc::clone(&level.content),
     );
     world.set_mob_ai(spawn_ai);
-    world.set_mob_ground(level.mob_ground.clone());
+    world.set_entity_states(ground.entity_states, ground.stated_ground);
+    world.set_mob_ground(ground.mob_ground, ground.mob_solids);
     world.set_design(&level.design);
     Ok(world)
 }
@@ -513,8 +524,70 @@ pub(crate) mod tests {
                     .expect("level"),
             )
         }));
-        let world = offline_world(&config, &level).expect("world");
+        let world = offline_world(&config, &level, false).expect("world");
         (config, level, world)
+    }
+
+    /// Every vitals spawn the open world runs, and every spawn an instance sim of each game
+    /// mode's level stands, has a look: the mob prefab table holds a prefab for every creature
+    /// slice of the paks (made from the slice when no capture showed it), a spawn on a capital's
+    /// slice, or on a slice that it places inside it, shows that slice, and an object without a
+    /// slice of its own does not stand, so a client sees each mob. Before 2026-12-20 these
+    /// levels had 223,282 spawns of 288 kinds without one, sent with an asset id no client can
+    /// find.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_spawn_kind_has_a_look() {
+        use std::collections::BTreeSet;
+
+        use crate::config::SimRole;
+        use crate::run::{
+            SpawnedWorld, level_sim_spawns, level_spawn_looks, world_with_encounters,
+        };
+
+        let (config, level, _) = retail_config_and_world("looks");
+        let (_, combat, _) = world_parts(&config, &level).expect("parts");
+        let looks = &level.content.mob_looks;
+        let mut without = looks.without_look(combat.spawns.iter(), &level.content.spawn_looks);
+        let build = load_client_build(&config.client_build_config).expect("client build");
+        let layout = ContentLayout::open(nw_content::layout::repo_layout().content_dir(), &build)
+            .expect("layout");
+        let folders: BTreeSet<&str> = level
+            .content
+            .instances
+            .modes()
+            .map(|mode| mode.map.folder.as_str())
+            .filter(|folder| *folder != config.level)
+            .collect();
+        for folder in folders {
+            let Ok(SpawnedWorld {
+                world_file,
+                random_encounters,
+                alias_spawners,
+            }) = world_with_encounters(&layout, folder)
+            else {
+                continue;
+            };
+            let spawn_looks = level_spawn_looks(
+                alias_spawners.as_ref(),
+                &world_file,
+                random_encounters.as_ref(),
+                looks,
+            );
+            let spawns = level_sim_spawns(
+                folder,
+                SimRole::Instance,
+                &world_file,
+                &spawn_looks,
+                &level.content,
+                &vec![None; world_file.vitals.len()],
+            )
+            .spawns;
+            for (vitals_id, (count, at)) in looks.without_look(spawns.iter(), &spawn_looks) {
+                without.entry(vitals_id).or_insert((0, at)).0 += count;
+            }
+        }
+        assert!(without.is_empty(), "kinds without a look: {without:?}");
     }
 
     /// The quests of the 2026-12-11 recheck whose walk faults came from the walk, walked on the
@@ -536,7 +609,8 @@ pub(crate) mod tests {
         const NEEDS_RUN: &str = "needs a run of game mode DungeonGreatCleave01";
         const NO_BAIT: &str = "no source of BaitMaudlinbugT1";
         const ARTIFACT_CRAFT_STEP: &str = "Task_Craft_";
-        const ARTIFACT_EQUIP_STEP: &str = "Task_Equip_";
+        // Local rule: an artifact becomes its perk charms, so no player wears one and the equip
+        // step has no end (`content/`, `ACharm_*`).
         let wanted: [(&str, Outcome, Option<&str>); 13] = [
             ("9804_C_0001_RankUp", Outcome::Broken, Some(NO_HANDOFF)),
             ("9804_M_0001_RankUp", Outcome::Broken, Some(NO_HANDOFF)),
@@ -597,9 +671,10 @@ pub(crate) mod tests {
                 walked.outcome,
                 walked.stop.as_deref().unwrap_or("")
             );
-            let at_own_step = walked.stop.as_deref().is_some_and(|said| {
-                said.contains(ARTIFACT_CRAFT_STEP) || said.contains(ARTIFACT_EQUIP_STEP)
-            });
+            let at_own_step = walked
+                .stop
+                .as_deref()
+                .is_some_and(|said| said.contains(ARTIFACT_CRAFT_STEP));
             if at_own_step {
                 wrong.push(format!("{walked:?}"));
             }

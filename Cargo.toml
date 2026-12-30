@@ -66,6 +66,8 @@ tauri-build = { version = "2.7.4" }
 tauri-plugin-updater = { version = "2.14.1" }
 # Windows launcher only: a message box for errors before its window opens (it has no console).
 rfd = { version = "0.18.0", default-features = false }
+# Windows launcher only: Steam's install folder from the registry (Find paths).
+windows-registry = { version = "0.6.1", default-features = false, features = ["std"] }
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["proc-macro"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 quick-xml = { version = "0.42.0", default-features = false, features = ["serialize"] }
@@ -77,7 +79,7 @@ rayon = { version = "1.12.0" }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "rustls-no-provider"] }
 rustls = { version = "0.23.31", default-features = false, features = ["ring", "std", "tls12"] }
 socket2 = { version = "0.6.5", default-features = false, features = ["all"] }
-serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
+serde = { version = "1.0.229", default-features = false, features = ["std", "derive", "rc"] }
 serde_json = { version = "1.0.145", default-features = false, features = ["std"] }
 sha2 = { version = "0.11.1", default-features = false }
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "tls-none"] }
@@ -106,7 +108,6 @@ nw-dtls = { path = "crates/nw-dtls", version = "0.1.0" }
 nw-formats = { path = "crates/nw-formats", version = "0.1.0" }
 nw-login = { path = "crates/nw-login", version = "0.1.0" }
 client-bot = { path = "bins/client-bot", version = "0.1.0" }
-old-client-bot = { path = "bins/old-client-bot", version = "0.1.0" }
 nw-oodle = { path = "crates/nw-oodle", version = "0.1.0" }
 nw-protocol = { path = "crates/nw-protocol", version = "0.1.0" }
 nw-messages = { path = "crates/nw-messages", version = "0.1.0" }
@@ -142,10 +143,12 @@ opt-level = 3
 opt-level = 3
 
 # The sim tests' build (`scripts/sim-tests.sh`). The libraries at opt-level 2: the level and AI
-# data reads and the collision index build took most of the test time unoptimised. The sim crates
-# at 0: they are the ones a movement change rebuilds. Measured 2026-12-15 (rebuild after a change
-# to nw-sim-core, then the fast group): this profile 51 s + 54 s; opt-level 0 everywhere
-# 56 s + 172 s; 1 everywhere 117 s + 34 s; 2 everywhere 160 s + 36 s.
+# data reads and the collision index build took most of the test time unoptimised. The sim crate
+# at 0: it is the one a movement change rebuilds. Measured 2026-12-15 (rebuild after a change
+# to nw-sim-core, then the fast group): the sim crates at 0 51 s + 54 s; opt-level 0 everywhere
+# 56 s + 172 s; 1 everywhere 117 s + 34 s; 2 everywhere 160 s + 36 s. nw-sim-core at 2 since
+# 2026-12-21: it runs the players' script, whose template took 41 s to build at 0 and takes 6 s
+# at 2, in each test process.
 [profile.sim-test]
 inherits = "test"
 opt-level = 2
@@ -157,4 +160,4 @@ debug = false
 opt-level = 0
 
 [profile.sim-test.package.nw-sim-core]
-opt-level = 0
+opt-level = 2

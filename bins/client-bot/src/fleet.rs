@@ -22,6 +22,8 @@ use reqwest::Client;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::store::Catalog;
+
 /// Check: 99 % of the ticks took at most one tick.
 pub const TICKS_FAST: &str = "tick p99 within one tick";
 /// Check: no sim refused a move.
@@ -94,6 +96,8 @@ pub struct FleetSettings {
     /// Whether a bot that the server closed, or whose run failed, logs in again while its time
     /// in the world lasts ([`RECONNECT_PAUSE`]).
     pub reconnect: bool,
+    /// How long a bot stays in the game before it logs out and in again; `None`: to the end.
+    pub relog_after: Option<Duration>,
 }
 
 /// The pause from a closed connection, or a failed login, to the next login of a bot that
@@ -112,6 +116,14 @@ pub trait FleetBot: Send + 'static {
     /// answer names one). A bot that needs no character id ignores it.
     fn admitted(&mut self, _character: Option<&str>) {}
 
+    /// Whether the bot wants the offers of the store ([`Self::read_store`]).
+    fn wants_store(&self) -> bool {
+        false
+    }
+
+    /// The offers of the store, or why the client got none.
+    fn read_store(&mut self, _store: Result<Catalog, String>) {}
+
     /// One tick of the REP run, `since` the registration.
     ///
     /// # Errors
@@ -127,6 +139,11 @@ pub trait FleetBot: Send + 'static {
     /// The connection ended (`why`) and the bot logs in again: it starts from a new world, as
     /// a client that came back. A bot that keeps nothing ignores it.
     fn reconnecting(&mut self, _why: &str) {}
+
+    /// Whether the bot stopped itself: it reports and does not log in again.
+    fn stopped(&self) -> bool {
+        false
+    }
 
     /// The report of a run that ended.
     fn report(self, outcome: &RepOutcome) -> Self::Report;
@@ -241,6 +258,17 @@ pub struct FleetRun<R> {
     pub unread_metrics: usize,
 }
 
+impl<R> FleetRun<R> {
+    /// The checks of the sims, read from `metrics_urls`; none with no page asked, for a run
+    /// without metrics says nothing of the sims.
+    pub fn sim_checks(&self, metrics_urls: &[String]) -> Vec<Check> {
+        if metrics_urls.is_empty() {
+            return Vec::new();
+        }
+        self.sims.checks(self.unread_metrics, metrics_urls).into()
+    }
+}
+
 /// How many bots stopped with each error, by error text.
 pub fn error_kinds<'a>(errors: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, usize> {
     let mut kinds = BTreeMap::new();
@@ -347,10 +375,11 @@ pub async fn run_fleet<B: FleetBot>(
         }
         let (http, fleet, new_client) = (http.clone(), Arc::clone(&fleet), Arc::clone(&new_client));
         let bot = new_bot(n);
-        let hold = fleet
-            .duration
-            .map_or_else(|| Hold::UntilStopped(stop.clone()), Hold::For);
-        bots.spawn(async move { run_bot(&http, &fleet, n, &*new_client, bot, hold).await });
+        let stay = Stay {
+            ends: fleet.duration.map(|time| Instant::now() + time),
+            stop: stop.clone(),
+        };
+        bots.spawn(async move { run_bot(&http, &fleet, n, &*new_client, bot, stay).await });
         tokio::select! {
             () = tokio::time::sleep(pause) => {}
             // An error means the sender is gone: nobody can stop the run, so only the pause ends.
@@ -370,47 +399,95 @@ pub async fn run_fleet<B: FleetBot>(
     }
 }
 
+/// How long a bot plays: until its time is over or the run is told to stop.
+#[derive(Debug, Clone)]
+struct Stay {
+    ends: Option<Instant>,
+    stop: watch::Receiver<bool>,
+}
+
+impl Stay {
+    /// The hold of the next connection, and whether the bot logs in again after it: with
+    /// `relog_after` it logs out in between while enough time is left.
+    fn hold(&self, relog_after: Option<Duration>) -> (Hold, bool) {
+        let Some(ends) = self.ends else {
+            return (Hold::UntilStopped(self.stop.clone()), false);
+        };
+        let left = ends.saturating_duration_since(Instant::now());
+        let relog_after = relog_after.filter(|stay| *stay + RECONNECT_PAUSE < left);
+        let hold = Hold::AtMost(relog_after.unwrap_or(left), self.stop.clone());
+        (hold, relog_after.is_some())
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    /// Whether no time is left for one more login.
+    fn is_over(&self) -> bool {
+        self.is_stopped()
+            || self
+                .ends
+                .is_some_and(|ends| Instant::now() + RECONNECT_PAUSE >= ends)
+    }
+
+    /// Waits [`RECONNECT_PAUSE`], or until the run is told to stop.
+    async fn pause(&mut self) {
+        let stopped = async {
+            let nobody_can_stop = self.stop.wait_for(|stop| *stop).await.is_err();
+            if nobody_can_stop {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(RECONNECT_PAUSE) => {}
+            () = stopped => {}
+        }
+    }
+}
+
 async fn run_bot<B: FleetBot>(
     http: &Client,
     fleet: &FleetSettings,
     n: usize,
     new_client: &(dyn Fn(LoginToken) -> Result<RepClient, RepError> + Send + Sync),
     mut bot: B,
-    hold: Hold,
+    mut stay: Stay,
 ) -> B::Report {
-    let ends = match &hold {
-        Hold::For(time) => Some(Instant::now() + *time),
-        Hold::UntilStopped(_) => None,
-    };
     let mut got_in = false;
     loop {
-        let this_hold = match &hold {
-            Hold::UntilStopped(stop) => Hold::UntilStopped(stop.clone()),
-            Hold::For(_) => Hold::For(ends.map_or(Duration::ZERO, |ends| {
-                ends.saturating_duration_since(Instant::now())
-            })),
-        };
-        let ran =
-            connect_and_run(http, fleet, n, new_client, &mut bot, this_hold, &mut got_in).await;
+        let (hold, relogs) = stay.hold(fleet.relog_after);
+        let ran = connect_and_run(http, fleet, n, new_client, &mut bot, hold, &mut got_in).await;
+        if bot.stopped() {
+            return bot.report(&ran.unwrap_or_default());
+        }
         let why = match after_run(ran, fleet.reconnect, !got_in) {
+            AfterRun::Report(outcome)
+                if relogs && !outcome.closed_by_server && !stay.is_stopped() =>
+            {
+                LOGGED_OUT.to_owned()
+            }
             AfterRun::Report(outcome) => return bot.report(&outcome),
             AfterRun::Fail(error) => return B::failed(error),
             AfterRun::Again(why) => why,
         };
-        let over = match &hold {
-            Hold::UntilStopped(stop) => *stop.borrow(),
-            Hold::For(_) => ends.is_some_and(|ends| Instant::now() + RECONNECT_PAUSE >= ends),
-        };
-        if over {
+        if stay.is_over() {
             return B::failed(why);
         }
-        tokio::time::sleep(RECONNECT_PAUSE).await;
+        stay.pause().await;
+        if stay.is_stopped() {
+            // Out of the game when the run ends: what it did until then still counts.
+            return bot.report(&RepOutcome::default());
+        }
         bot.reconnecting(&why);
     }
 }
 
 /// The reason a bot logs in again after a connection the server closed.
 pub const CLOSED_BY_SERVER: &str = "closed by the server";
+
+/// The reason after a logout of its own.
+pub const LOGGED_OUT: &str = "logged out";
 
 /// What a bot does after one connection.
 #[derive(Debug)]
@@ -461,6 +538,15 @@ async fn connect_and_run<B: FleetBot>(
         .await
         .map_err(|error| error.to_string())?;
     bot.admitted(admission.token.character_id.as_deref());
+    if bot.wants_store() {
+        let store = match &admission.token.persona_id {
+            Some(persona) => Catalog::load(http, &fleet.game_url, persona)
+                .await
+                .map_err(|error| format!("the store was not read: {}", error.without_url())),
+            None => Err("the login answer names no persona".to_owned()),
+        };
+        bot.read_store(store);
+    }
     let client = new_client(login_token(&admission.token)).map_err(|error| error.to_string())?;
     let socket = socket(fleet.udp_buffer_bytes).map_err(|error| error.to_string())?;
     run_rep_on(
@@ -539,6 +625,7 @@ pub mod test_support {
             metrics_urls: vec!["http://127.0.0.1:9102/metrics".to_owned()],
             udp_buffer_bytes: 1 << 20,
             reconnect: false,
+            relog_after: None,
         }
     }
 }
@@ -550,6 +637,25 @@ mod tests {
 
     use super::test_support::test_fleet;
     use super::*;
+
+    #[test]
+    fn a_run_with_no_metrics_page_has_no_check_of_the_sims() {
+        let run = |unread_metrics| FleetRun::<()> {
+            unread_metrics,
+            ..FleetRun::default()
+        };
+        assert!(run(0).sim_checks(&[]).is_empty());
+        let urls = ["http://127.0.0.1:1/metrics".to_owned()];
+        let read = |unread| {
+            run(unread)
+                .sim_checks(&urls)
+                .into_iter()
+                .find(|check| check.name == METRICS_READ)
+                .map(|check| check.passed)
+        };
+        assert_eq!(read(0), Some(true));
+        assert_eq!(read(1), Some(false));
+    }
 
     #[test]
     fn a_reconnecting_bot_logs_in_again_after_a_close_or_a_failure_once_in() {
@@ -673,6 +779,46 @@ mod tests {
         .await
         .expect("a stopped fleet ends");
         assert!(run.bots.is_empty(), "{} bots started", run.bots.len());
+    }
+
+    #[test]
+    fn a_stop_ends_a_timed_stay_and_its_relogs() {
+        const PLAYS: Duration = Duration::from_secs(600);
+        const RELOG: Duration = Duration::from_secs(60);
+        let (stop, stopped) = watch::channel(false);
+        let stay = Stay {
+            ends: Some(Instant::now() + PLAYS),
+            stop: stopped,
+        };
+        let (relog_hold, relogs) = stay.hold(Some(RELOG));
+        assert!(relogs);
+        assert!(relog_hold.is_over(Some(RELOG)));
+        let (hold, relogs) = stay.hold(None);
+        assert!(!relogs);
+        assert!(!hold.is_over(Some(RELOG)) && !stay.is_over());
+        stop.send(true).expect("a receiver is left");
+        assert!(hold.is_over(Some(RELOG)) && stay.is_over());
+        let (_, relogs) = stay.hold(Some(PLAYS));
+        assert!(!relogs, "no time is left for a second login");
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_pause_before_the_next_login() {
+        const FAR_LESS: Duration = Duration::from_secs(2);
+        let (stop, stopped) = watch::channel(false);
+        let mut stay = Stay {
+            ends: None,
+            stop: stopped,
+        };
+        let waits = tokio::spawn(async move {
+            stay.pause().await;
+            stay.is_stopped()
+        });
+        stop.send(true).expect("a receiver is left");
+        let stopped = tokio::time::timeout(FAR_LESS, waits)
+            .await
+            .expect("the pause ends");
+        assert!(stopped.expect("joined"));
     }
 
     #[test]

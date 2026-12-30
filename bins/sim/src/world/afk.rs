@@ -56,7 +56,7 @@ impl AfkWatch {
     /// Follows the player at `at` at sim ms `now_ms` under `rule`.
     fn step(&mut self, rule: AfkMode, at: Position, now_ms: u64) -> AfkStep {
         let before = self.rule.replace(rule);
-        // The client may still hold a warning of the sim it came from (player report, 2026-12-27:
+        // The client may still hold a warning of the sim it came from (a player, 2026-12-27:
         // warned in an expedition, the countdown went on in the town): the first tick here takes
         // any warning back.
         self.warned |= before.is_none();

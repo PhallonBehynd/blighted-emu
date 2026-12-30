@@ -10,18 +10,7 @@
 <body class="live-page game">
   <nav class="rail" aria-label="Pages">
     <span class="brand">Blighted Emu</span>
-    <a href="/">Home</a>
-    <a href="/live" aria-current="page">Live</a>
-    <a href="/live3d">Live 3D</a>
-    <a href="/studio">Studio</a>
-    <a href="/records">Records</a>
-    <a href="/scripts">Scripts</a>
-    <a href="/todo">To-do</a>
-    <a href="/gm">GM</a>
-    <a href="/gear">Gear</a>
-    <a href="/staff">Staff</a>
-    <a href="/web/map.html">Map</a>
-    <a href="/web/captures.html">Captures</a>
+    <script src="/web/nav.js"></script>
     <span class="bar-end">
       <span class="status error" id="status" role="status"></span>
       <span class="stream" id="socket" data-state="connecting">connecting</span>
@@ -40,8 +29,23 @@
         </aside>
         <canvas id="map" class="map"></canvas>
         <div class="map-tools">
+          <label id="world-layer-box" hidden>World <select id="world-layer" aria-label="World layer"></select></label>
           <label><input type="checkbox" id="trails" checked> Trails</label>
-          <label><input type="checkbox" id="sleeping"> Sleeping mob spawns</label>
+          <details class="map-layers-menu">
+            <summary>Layers</summary>
+            <div class="game-panel map-layers" aria-label="Layers">
+              <label>Ground
+                <select id="layer">
+                  <option value="tiles">Map</option>
+                  <option value="relief">Relief</option>
+                  <option value="both">Relief over map</option>
+                </select>
+              </label>
+              <label><input type="checkbox" value="vitals" class="spawn-kind"> <i class="swatch" data-kind="vitals"></i> Mob spawns</label>
+              <label><input type="checkbox" value="gatherables" class="spawn-kind"> <i class="swatch" data-kind="gatherables"></i> Gatherables</label>
+              <label><input type="checkbox" value="landmarks" class="spawn-kind"> <i class="swatch" data-kind="landmarks"></i> Landmarks</label>
+            </div>
+          </details>
           <button type="button" id="fit">Whole world</button>
           <button type="button" id="big-map" aria-pressed="false">Big map</button>
         </div>
@@ -141,6 +145,15 @@
             <h2 class="drawer-title">Server details</h2>
           <section class="servers" id="pages" aria-label="Metrics pages"></section>
           <div class="facts minor" id="tiles-more"></div>
+          <div class="gm-panel">
+            <h2>Map blocks</h2>
+            <p class="hint">Gives a block of the map to another sim while the world runs. The players in it stay in the game. Right-click the map to pick a block.</p>
+            <form class="gm" id="gm-move-block">
+              <select id="gm-block" aria-label="map block"></select>
+              <select id="gm-block-to" aria-label="sim that takes the block"></select>
+              <button type="submit">Move the block</button>
+            </form>
+          </div>
           <div class="cpu-line">
             <p class="cpu-help">CPU use: how hard each program works. 100 % is one full CPU core. "Bots" is the fake players, not server work. Unknown: the program is not running.</p>
             <div class="facts minor" id="cpu"></div>

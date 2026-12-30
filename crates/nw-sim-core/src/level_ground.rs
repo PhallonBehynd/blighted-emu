@@ -9,9 +9,9 @@
 //! them, else its terrain's.
 //!
 //! A mob's level ground ([`LevelGround::with_marks`]) stands on the solids of the mobs' `AI`
-//! filter and knows the level designers' navigation marks: a mob does not stand inside a solid,
-//! on a floor a mark takes away, or in water deeper than a swimming body's feet (Inferred: no
-//! mob of the AI data swims, and a body this deep swims, [`SWIM_DEPTH_M`]).
+//! filter and knows the level designers' navigation marks: a mob does not stand inside a solid
+//! or on a floor a mark takes away. Deep water is a wall only for a kind that does not swim
+//! ([`crate::walk_map::SizedGround`]).
 
 use std::sync::Arc;
 
@@ -20,13 +20,20 @@ use nw_content::layout::ContentLayout;
 use nw_world::WorldFile;
 use nw_world::collision::LevelCollision;
 use nw_world::collision_index::{
-    CollisionIndex, FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG, NavMarkIndex, RestTops,
+    CollisionIndex, EntityStates, FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG, NavMarkIndex,
+    RestTops,
 };
 use nw_world::roads::RoadMap;
 use nw_world::water::WaterMap;
 
-use crate::character::{STEP_UP_M, SWIM_DEPTH_M};
-use crate::movement::{CapsuleContact, Ground, Position};
+use crate::character::STEP_UP_M;
+use crate::movement::{
+    CapsuleContact, ContactSolid, FLOOR_RAY_ABOVE_M, FLOOR_RAY_M, FloorPlane, Ground, Position,
+};
+
+/// How far a rest may lie over the feet that already rest there, m: the rounding of a rest
+/// found again at the same place.
+const REST_TOLERANCE_M: f32 = 1e-3;
 
 /// The ground a player walks on in `level` of the content of `layout`
 /// ([`LevelGround::of_player`]): its terrain, its level collision without the solids that only
@@ -93,8 +100,8 @@ impl<T: Ground> LevelGround<T> {
         }
     }
 
-    /// The same ground as a mob's: with the navigation marks of `marks`, and its solids and
-    /// water closed to a standing mob ([`Ground::no_stand`]).
+    /// The same ground as a mob's: with the navigation marks of `marks`, and its solids
+    /// closed to a standing mob ([`Ground::no_stand`]).
     #[must_use]
     pub fn with_marks(self, marks: Arc<NavMarkIndex>) -> Self {
         Self {
@@ -117,6 +124,16 @@ impl<T: Ground> LevelGround<T> {
     pub fn with_roads(self, roads: Arc<RoadMap>) -> Self {
         Self {
             roads: Some(roads),
+            ..self
+        }
+    }
+
+    /// The same ground whose stated solids stand by `states`
+    /// ([`CollisionIndex::with_entity_states`]).
+    #[must_use]
+    pub fn with_entity_states(self, states: Arc<EntityStates>) -> Self {
+        Self {
+            collision: Arc::new(self.collision.with_entity_states(states)),
             ..self
         }
     }
@@ -170,6 +187,20 @@ impl<T: Ground> LevelGround<T> {
     }
 }
 
+/// A level's ground that can stand by other states of its stated solids: the ground of one
+/// player for whom an entity of the level turned alone.
+pub trait StatedGround: Ground {
+    /// The same ground, shared and not copied, whose stated solids stand by `states`
+    /// ([`LevelGround::with_entity_states`]).
+    fn over_states(&self, states: Arc<EntityStates>) -> Arc<dyn Ground + Send + Sync>;
+}
+
+impl<T: Ground + Clone + Send + Sync + 'static> StatedGround for LevelGround<T> {
+    fn over_states(&self, states: Arc<EntityStates>) -> Arc<dyn Ground + Send + Sync> {
+        Arc::new(self.clone().with_entity_states(states))
+    }
+}
+
 impl<T: Ground> Ground for LevelGround<T> {
     fn height_at(&self, x: f32, y: f32) -> Option<f32> {
         self.terrain.height_at(x, y)
@@ -183,22 +214,25 @@ impl<T: Ground> Ground for LevelGround<T> {
     /// terrain, else the terrain; the terrain too far over the feet to be stepped onto is no
     /// floor where a structure is under them (a body under an overhang of the terrain).
     fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
-        let terrain = self.terrain.floor_at(x, y, z);
-        match (self.collision.floor_at(x, y, z), terrain) {
-            (Some(structure), Some(terrain)) if terrain <= z + FLOOR_SEARCH_ABOVE_M => {
-                Some(structure.max(terrain))
-            }
-            (Some(structure), _) => Some(structure),
-            (None, terrain) => terrain,
+        match self.terrain.floor_at(x, y, z) {
+            Some(terrain) if terrain <= z + FLOOR_SEARCH_ABOVE_M => self
+                .collision
+                .floor_over([x, y, z], terrain)
+                .or(Some(terrain)),
+            terrain => self.collision.floor_at(x, y, z).or(terrain),
         }
     }
 
     /// [`Self::floor_at`] for a round bottom of radius `radius_m`: the structures' rest
     /// ([`CollisionIndex::round_floor_at`]) when it is above the terrain's, else the terrain's,
     /// the structures' rest on an edge or a corner with its feet at most `rise_m` over the floor
-    /// under the centre and that rim at most a radius over the feet `z` (the centre of the bottom
-    /// sphere there); never under the floor under the centre. A gap that is narrower than the
-    /// round bottom counts as closed ([`Self::over_gap`]).
+    /// under the centre, or no higher than the feet `z`, and that rim at most a radius over `z`
+    /// (the centre of the bottom sphere there); never under the floor under the centre.
+    ///
+    /// A body that walks off a drop deeper than `rise_m` rests on the rim until its bottom slides
+    /// off. Observed (own client trace 2026-12-13, records 482 to 484): the client's feet follow
+    /// the rim with its middle 0.19 m past it, 0.69 m over the floor.
+    /// A gap narrower than the round bottom counts as closed ([`Self::over_gap`]).
     fn round_floor_at(&self, x: f32, y: f32, z: f32, radius_m: f32, rise_m: f32) -> Option<f32> {
         let under_centre = self.floor_at(x, y, z);
         let under_centre = match under_centre {
@@ -208,7 +242,9 @@ impl<T: Ground> Ground for LevelGround<T> {
                 .or(under_centre),
         };
         let tops = RestTops {
-            rim_feet: under_centre.map_or(z + FLOOR_SEARCH_ABOVE_M, |floor| floor + rise_m),
+            rim_feet: under_centre.map_or(z + FLOOR_SEARCH_ABOVE_M, |floor| {
+                (floor + rise_m).max(z + REST_TOLERANCE_M)
+            }),
             rim: z + radius_m,
         };
         let terrain = self.terrain.round_floor_at(x, y, z, radius_m, rise_m);
@@ -227,6 +263,26 @@ impl<T: Ground> Ground for LevelGround<T> {
 
     fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
         self.terrain.round_height_at(x, y, radius_m)
+    }
+
+    /// the higher of the terrain's plane and the first solid's on the ray
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        let top_m = feet.z + FLOOR_RAY_ABOVE_M;
+        let solid = self
+            .collision
+            .entering_hit(
+                [feet.x, feet.y, top_m],
+                [feet.x, feet.y, top_m - FLOOR_RAY_M],
+            )
+            .map(FloorPlane::of);
+        let terrain = self
+            .terrain
+            .plane_under(feet)
+            .filter(|plane| plane.height_m <= top_m);
+        solid
+            .into_iter()
+            .chain(terrain)
+            .max_by(|a, b| a.height_m.total_cmp(&b.height_m))
     }
 
     /// A wall: a wall of the terrain's ground, or the first solid surface of the structures on
@@ -295,8 +351,35 @@ impl<T: Ground> Ground for LevelGround<T> {
             reach_m,
             contacts,
         );
+        let own = contacts.len();
         self.terrain
             .capsule_contacts(line, radius_m, reach_m, contacts);
+        for solid in contacts[own..]
+            .iter_mut()
+            .filter_map(|contact| contact.solid.as_mut())
+        {
+            solid.grounds_under += 1;
+        }
+    }
+
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        if let Some(grounds_under) = solid.grounds_under.checked_sub(1) {
+            let solid = ContactSolid {
+                grounds_under,
+                ..solid
+            };
+            return self.terrain.solid_top(solid, over, behind, depth_m);
+        }
+        let [over, behind] = [over, behind].map(|at| [at.x, at.y, at.z]);
+        self.collision
+            .body_top(solid.body, over, behind, depth_m)
+            .map(FloorPlane::of)
     }
 
     fn road_share(&self, x: f32, y: f32) -> f32 {
@@ -310,6 +393,13 @@ impl<T: Ground> Ground for LevelGround<T> {
         self.water.as_ref().map_or_else(
             || self.terrain.water_surface(x, y, sea_level_m),
             |water| water.surface_at(x, y),
+        )
+    }
+
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.water.as_ref().map_or_else(
+            || self.terrain.water_at_feet(at, sea_level_m),
+            |water| water.surface_at_height(at.x, at.y, at.z),
         )
     }
 
@@ -327,8 +417,7 @@ impl<T: Ground> Ground for LevelGround<T> {
     }
 
     /// A mob's ground only ([`Self::with_marks`]): the knee (a step above the feet) inside a
-    /// solid, a mark under the feet, or the feet deeper under the water map's surface than a
-    /// swimming body's.
+    /// solid, or a mark under the feet.
     fn no_stand(&self, feet: Position) -> bool {
         let Some(marks) = &self.marks else {
             return self.terrain.no_stand(feet);
@@ -337,11 +426,6 @@ impl<T: Ground> Ground for LevelGround<T> {
         self.collision
             .contains([feet.x, feet.y, feet.z + STEP_UP_M])
             || marks.takes_floor(at)
-            || self
-                .water
-                .as_ref()
-                .and_then(|water| water.surface_at(feet.x, feet.y))
-                .is_some_and(|surface| surface - feet.z > SWIM_DEPTH_M)
             || self.terrain.no_stand(feet)
     }
 }
@@ -411,8 +495,8 @@ mod tests {
                 "a gap of {width_m} is open: {wide}"
             );
         }
-        // Over the outer edge of a deck, nothing on its other side holds.
-        let past_edge = floor(0.2, 10.4, DECK_Z);
+        // Past the outer edge of a deck, nothing on its other side holds.
+        let past_edge = floor(0.2, 10.6, DECK_Z);
         assert!(past_edge < DECK_Z - 1.0, "{past_edge}");
         // Below the decks the crack is no floor.
         let below = floor(0.2, 0.0, DECK_Z - 5.0);
@@ -478,6 +562,47 @@ mod tests {
         LevelGround::new(FlatGround(TERRAIN_Z), Arc::new(collision))
     }
 
+    /// A solid object over the level: a contact with the level's step names the step, not the
+    /// object's body of the same number.
+    #[test]
+    fn a_contact_with_the_ground_under_names_its_own_solid() {
+        use crate::character::PLAYER_RADIUS_M;
+        const STEP_M: f32 = 0.3;
+        const OBJECT_M: f32 = 0.2;
+        const OVER_M: f32 = 0.4;
+        const REACH_M: f32 = 0.05;
+        const EDGE_X: f32 = -5.0;
+        let level = step_on_terrain(STEP_M);
+        let object = step_on_terrain(OBJECT_M);
+        let ground = LevelGround::new(level, Arc::clone(&object.collision));
+        let place = |x: f32, over_m: f32| Position {
+            x,
+            y: 0.0,
+            z: TERRAIN_Z + over_m,
+        };
+        let beside = EDGE_X - PLAYER_RADIUS_M;
+        let mut contacts = Vec::new();
+        ground.capsule_contacts(
+            [place(beside, 0.1), place(beside, 1.0)],
+            PLAYER_RADIUS_M,
+            REACH_M,
+            &mut contacts,
+        );
+        let tops: std::collections::HashMap<u8, f32> = contacts
+            .iter()
+            .filter_map(|contact| {
+                let solid = contact.solid.expect("a level's solid");
+                let (over, behind) = (place(beside, OVER_M), place(EDGE_X + 0.1, OVER_M));
+                let top = ground.solid_top(solid, over, behind, OVER_M)?;
+                Some((solid.grounds_under, top.height_m - TERRAIN_Z))
+            })
+            .collect();
+        assert_eq!(tops.len(), 2, "{contacts:?}");
+        for (grounds_under, top_m) in [(0, OBJECT_M), (1, STEP_M)] {
+            assert!((tops[&grounds_under] - top_m).abs() < TOLERANCE, "{tops:?}");
+        }
+    }
+
     /// The round bottom 0.2 m off the step's west edge rests on the edge when the step is
     /// lower than a plain step, and on the terrain beside a taller one; it never stands under
     /// the floor under its centre.
@@ -509,6 +634,39 @@ mod tests {
         assert!(
             (rest(&tall, 0.0, on_top) - on_top).abs() < TOLERANCE,
             "on its top: the floor under the centre"
+        );
+    }
+
+    /// A body on a tall step rests on its edge with its middle past it, until the edge touches its
+    /// bottom steeper than [`MAX_WALKABLE_SLOPE_DEG`] (0.385 m past it). The drop is the client's
+    /// own (trace 2026-12-13, record 483: 0.19 m past the rim, 0.69 m over the floor, and still on
+    /// the ground).
+    #[test]
+    fn a_body_that_walks_off_a_tall_step_rests_on_its_edge() {
+        use crate::character::PLAYER_RADIUS_M;
+        const DROP_M: f32 = 0.69;
+        const PAST_RIM_M: f32 = 0.19;
+        const OFF_THE_RIM_M: f32 = 0.4;
+        let ground = step_on_terrain(DROP_M);
+        let top = TERRAIN_Z + DROP_M;
+        let rest = |past_m: f32, z: f32| {
+            ground
+                .round_floor_at(-5.0 - past_m, 0.0, z, PLAYER_RADIUS_M, STEP_UP_M)
+                .expect("a rest")
+        };
+        let on_rim = top - PLAYER_RADIUS_M
+            + (PLAYER_RADIUS_M * PLAYER_RADIUS_M - PAST_RIM_M * PAST_RIM_M).sqrt();
+        let walked_off = rest(PAST_RIM_M, top);
+        assert!(
+            (walked_off - on_rim).abs() < TOLERANCE,
+            "on the rim: {walked_off}"
+        );
+        let again = rest(PAST_RIM_M, walked_off);
+        assert!((again - on_rim).abs() < TOLERANCE, "it stays: {again}");
+        let slid_off = rest(OFF_THE_RIM_M, walked_off);
+        assert!(
+            (slid_off - TERRAIN_Z).abs() < TOLERANCE,
+            "slid off the rim: {slid_off}"
         );
     }
 
@@ -627,6 +785,7 @@ mod tests {
         const SEA_M: f32 = 40.0;
         let lake = WaterNode {
             height: LAKE_M,
+            floor_height: LAKE_M - 2.0,
             flags: LAKE,
         };
         let water = Arc::new(WaterMap {
@@ -640,6 +799,66 @@ mod tests {
         assert_eq!(ground.water_surface(10.0, 1.0, SEA_M), None, "dry");
         let shown = LevelGround::new(&ground, Arc::new(CollisionIndex::default()));
         assert_eq!(shown.water_surface(1.0, 1.0, SEA_M), Some(LAKE_M));
+        let boundary = Position {
+            x: 1.0,
+            y: 1.0,
+            z: LAKE_M - 2.0,
+        };
+        let below = Position {
+            z: boundary.z.next_down(),
+            ..boundary
+        };
+        assert_eq!(shown.water_at_feet(boundary, SEA_M), Some(LAKE_M));
+        assert_eq!(shown.water_at_feet(below, SEA_M), None);
+        assert_eq!(crate::character::swim_height_at(&shown, below, SEA_M), None);
+        assert_eq!(
+            crate::Footing::of(&shown, below, SEA_M).water,
+            crate::footing::WaterDepth::None
+        );
+        assert_eq!(
+            crate::Footing::of(&shown, boundary, SEA_M).water,
+            crate::footing::WaterDepth::Deep
+        );
+    }
+
+    // retail spiders and rats live at 180 m under a column from 215.9 to 216.9 m
+    #[test]
+    fn a_mob_that_does_not_swim_stands_under_the_floor_of_the_water_and_not_in_it() {
+        use crate::character::SWIM_DEPTH_M;
+        use crate::walk_map::{KindBody, MOB_BODY, SizedGround};
+        use nw_world::water::{WaterNode, WaterRegion};
+        const REGION_M: f32 = 4.0;
+        const LAKE_M: f32 = 216.9;
+        const BED_M: f32 = LAKE_M - 5.0;
+        const CAVE_M: f32 = 180.3;
+        const LAKE: u32 = 0x07;
+        let lake = WaterNode {
+            height: LAKE_M,
+            floor_height: BED_M,
+            flags: LAKE,
+        };
+        let water = Arc::new(WaterMap {
+            level: "newworld_vitaeeterna".to_owned(),
+            region_size_m: REGION_M,
+            regions: vec![WaterRegion::from_nodes(0, 0, vec![lake]).expect("one leaf")],
+        });
+        let mob = ship()
+            .with_water(water)
+            .with_marks(Arc::new(NavMarkIndex::default()));
+        let closed_for = |swims, z| {
+            let body = KindBody {
+                swims,
+                ..MOB_BODY.radius_m.into()
+            };
+            SizedGround::new(&mob, body).no_stand(Position { x: 1.0, y: 1.0, z })
+        };
+        let closed = |z| closed_for(false, z);
+        assert!(!closed(CAVE_M), "in the cave");
+        assert!(!closed(BED_M.next_down()), "just under the bed");
+        assert!(closed(BED_M), "on the bed");
+        assert!(closed(LAKE_M - SWIM_DEPTH_M - TOLERANCE), "deep");
+        assert!(!closed(LAKE_M - SWIM_DEPTH_M + TOLERANCE), "wading");
+        assert!(!closed_for(true, BED_M), "a kind that swims is on the bed");
     }
 
     /// Live 2026-12-12 (sim records 21023 to 21040, client trace): strafing at a table's edge
@@ -649,24 +868,27 @@ mod tests {
     #[cfg(feature = "local-data")]
     #[test]
     fn a_strafe_at_a_table_edge_stops_with_the_client_and_keeps_the_standing_fit() {
-        use crate::character::{CapsuleShape, Intent, capsule_fits};
+        use crate::character::{CapsuleShape, Intent, ScriptedStep, capsule_fits, yaw_axes};
+        use crate::test_support::sprint_step;
         use crate::{Character, CharacterInput};
         /// The records' frame, s.
         const FRAME_S: f32 = 1.0 / 30.0;
         /// The most the stop may lie off the client's place, m. The face is 71° steep and the
-        /// client's round bottom meets it under the plain step; the capsule slide stops ours
-        /// 0.020 m off the client's (2026-12-14; the ray walls 0.015 m, the upright lines only
-        /// 0.06 m). Our feet stand 0.011 m over the client's there, and the client's bottom
+        /// client's round bottom meets it under the plain step; with the client's own steps the
+        /// capsule slide stops ours 0.016 m off the client's (worked out on the level's faces,
+        /// 2026-12-23), nearly all of it along the face. Our feet stand 0.011 m over the client's there, and the client's bottom
         /// middle stays 0.417 m off the face where ours reaches the radius: that last 0.007 m is
         /// open.
         const MATCH_M: f32 = 0.025;
-        /// The client's place at the first record of the strafe (the server's stood 0.025 m
-        /// lower).
+        /// The client's place before the strafe.
         const START: Position = Position {
-            x: 9176.636,
-            y: 9407.96,
-            z: 545.379,
+            x: 9176.64,
+            y: 9407.938,
+            z: 545.374,
         };
+        /// how far the client went in each record before it met the face, m (records 21023 to
+        /// 21029)
+        const CLIENT_STEPS_M: [f32; 7] = [0.0224, 0.0405, 0.0602, 0.0791, 0.0990, 0.1186, 0.1499];
         /// Each record's right key and camera yaw.
         const RECORDS: [(i8, f32); 18] = [
             (1, 1.941_783_5),
@@ -694,18 +916,23 @@ mod tests {
             crate::test_support::installed_player_ground(nw_content::layout::OPEN_WORLD_LEVEL);
         let mut character = Character::new(START);
         for (record, (right, yaw)) in RECORDS.into_iter().enumerate() {
-            character.step(
-                CharacterInput {
-                    intent: Intent {
-                        right,
-                        ..Intent::default()
-                    },
-                    yaw,
-                    dt_s: FRAME_S,
+            let input = CharacterInput {
+                intent: Intent {
+                    right,
+                    ..Intent::default()
                 },
-                &ground,
-                0.0,
-            );
+                yaw,
+                dt_s: FRAME_S,
+            };
+            let mut step = sprint_step(input, character.velocity());
+            if let Some(step_m) = CLIENT_STEPS_M.get(record) {
+                let (_, right_way) = yaw_axes(yaw);
+                step = ScriptedStep {
+                    move_m: right_way.map(|part| part * step_m),
+                    ..step
+                };
+            }
+            character.step_scripted(input, step, &ground, 0.0);
             let at = character.position();
             assert!(
                 capsule_fits(&ground, at, CapsuleShape::Default),

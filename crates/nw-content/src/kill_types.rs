@@ -12,30 +12,32 @@ use crate::Tables;
 
 /// Separates the categories of a `VitalsCategories` cell.
 const CATEGORY_SEPARATOR: char = ',';
-/// Joins a kill type to the rest of a longer vitals id (`Legion_Legionnaire` names
-/// `Legion_Legionnaire_FTUE`).
-const ID_PART_SEPARATOR: char = '_';
+/// A vitals id that the level spawns in the place of a second one, and that second one. The tasks
+/// of the Eternal Pool's boss key name `BearElemental_Named_ELITE_05WC10`; the level and three
+/// retail recordings (capture list 901, 1026 and 1027) spawn its invulnerable form only.
+const STANDS_FOR: [(&str, &str); 1] = [(
+    "BearElemental_Named_ELITE_05WC10_Invulnerable",
+    "BearElemental_Named_ELITE_05WC10",
+)];
 
 /// Whether `enemy` names a mob of `vitals_id`, `categories` and spawn categories
 /// `spawn_categories` (CRC-32s of the lowercase ids, [`KillTypes::spawn_categories`]): one of
-/// its categories or its vitals id, or the start of its vitals id (live-tutorial note:
-/// `Legion_Legionnaire` counts `Legion_Legionnaire_FTUE`), or its spawner's category or that
-/// category's group (`Barbary_Lion_16BS12`, `Periville`). Case does not matter.
+/// its categories or its vitals id, or its spawner's category or that category's group
+/// (`Barbary_Lion_16BS12`, `Periville`). Case does not matter.
+///
+/// The start of an id does not count. The client's help text of `KillEnemyType` asks for a vitals
+/// category (`0x143a8ee20`), and a retail kill of `Dynasty_Empress_Pedestal` did not count for
+/// `Dynasty_Empress` (capture list 957, 2,038.10 s).
 pub fn kills_count(
     enemy: &str,
     vitals_id: &str,
     categories: &[String],
     spawn_categories: &[u32],
 ) -> bool {
-    let names = |name: &str| {
-        name.eq_ignore_ascii_case(enemy)
-            || name.len() > enemy.len()
-                && name.is_char_boundary(enemy.len())
-                && name[..enemy.len()].eq_ignore_ascii_case(enemy)
-                && name[enemy.len()..].starts_with(ID_PART_SEPARATOR)
-    };
-    names(vitals_id)
-        || categories.iter().any(|category| names(category))
+    vitals_id.eq_ignore_ascii_case(enemy)
+        || categories
+            .iter()
+            .any(|category| category.eq_ignore_ascii_case(enemy))
         || spawn_categories.contains(&lowercase_crc32(enemy))
 }
 
@@ -56,6 +58,9 @@ pub struct KillTypes {
     /// The group of each vitals category (`GroupVitalsCategoryID`), by CRC-32 of the lowercase
     /// ids.
     groups: HashMap<u32, u32>,
+    /// The text tag of the name of each vitals category and of each vitals id (`DisplayName`), by
+    /// CRC-32 of the lowercase ids.
+    names: [HashMap<u32, String>; 2],
 }
 
 impl KillTypes {
@@ -92,6 +97,58 @@ impl KillTypes {
                     Some((row.vitals_category_id.clone(), group))
                 }),
         )
+        .with_names(
+            tables
+                .vitals_category_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .map(|row| (row.vitals_category_id.as_str(), row.display_name.as_deref())),
+            tables
+                .vitals_level_variant_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .map(|row| (row.vitals_id.as_str(), row.display_name.as_deref()))
+                .chain(
+                    tables
+                        .vitals_base_data
+                        .iter()
+                        .flat_map(|table| &table.rows)
+                        .map(|row| (row.vitals_id.as_str(), row.display_name.as_deref())),
+                ),
+        )
+    }
+
+    /// These kill types with the names (id, `DisplayName`) of the `categories` and of the `vitals`;
+    /// of two rows of one id the later one counts.
+    pub fn with_names<'a>(
+        mut self,
+        categories: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+        vitals: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Self {
+        fn named<'a>(
+            rows: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+        ) -> HashMap<u32, String> {
+            rows.into_iter()
+                .filter_map(|(id, name)| {
+                    let name = name.filter(|name| !name.is_empty())?;
+                    Some((lowercase_crc32(id), name.to_owned()))
+                })
+                .collect()
+        }
+        self.names = [named(categories), named(vitals)];
+        self
+    }
+
+    /// The text tag of the name of a mob of vitals id `vitals_id` from a spawner of category
+    /// `spawn_category`: the category's, else its own. Observed (retail, 167 death recaps whose
+    /// killer the recording shows): `@VC_Damned_Rifleman_M-F_03GC09_ELITE`, and for a category
+    /// without a name `@IceGolem_VitalsName`.
+    pub fn name_of(&self, vitals_id: u32, spawn_category: Option<u32>) -> Option<&str> {
+        let [categories, vitals] = &self.names;
+        spawn_category
+            .and_then(|category| categories.get(&category))
+            .or_else(|| vitals.get(&vitals_id))
+            .map(String::as_str)
     }
 
     /// These kill types with the level variants `variants` (variant vitals id, base vitals id):
@@ -143,11 +200,18 @@ impl KillTypes {
             by_vitals: rows
                 .into_iter()
                 .map(|(vitals_id, cell)| {
-                    let categories = categories_of(&cell);
+                    let mut categories = categories_of(&cell);
+                    categories.extend(
+                        STANDS_FOR
+                            .iter()
+                            .filter(|(id, _)| id.eq_ignore_ascii_case(&vitals_id))
+                            .map(|(_, second)| (*second).to_owned()),
+                    );
                     (lowercase_crc32(&vitals_id), (vitals_id, categories))
                 })
                 .collect(),
             groups: HashMap::new(),
+            names: Default::default(),
         }
     }
 
@@ -177,8 +241,33 @@ impl KillTypes {
 mod tests {
     use super::*;
 
+    /// Build 25810808: the elite rifleman has a name by its category, the ice golem only its own.
     #[test]
-    fn kill_types_name_categories_and_id_starts() {
+    fn a_mob_has_the_name_of_its_category_else_its_own() {
+        let types = KillTypes::default().with_names(
+            [("Rifleman_Elite", Some("@VC_Rifleman")), ("IceGolem", None)],
+            [
+                ("Rifleman_60", Some("@Rifleman_VitalsName")),
+                ("IceGolem_60", Some("@IceGolem_VitalsName")),
+            ],
+        );
+        let name = |vitals: &str, category: Option<&str>| {
+            types.name_of(lowercase_crc32(vitals), category.map(lowercase_crc32))
+        };
+        assert_eq!(
+            name("rifleman_60", Some("rifleman_elite")),
+            Some("@VC_Rifleman")
+        );
+        assert_eq!(name("rifleman_60", None), Some("@Rifleman_VitalsName"));
+        assert_eq!(
+            name("icegolem_60", Some("icegolem")),
+            Some("@IceGolem_VitalsName")
+        );
+        assert_eq!(name("bear", None), None);
+    }
+
+    #[test]
+    fn kill_types_name_categories_and_ids_not_their_starts() {
         let categories = categories_of("Corrupted_Sailor_1H_Club_FTUE, Hostile,Corrupted");
         assert!(kills_count(
             "corrupted",
@@ -186,17 +275,25 @@ mod tests {
             &categories,
             &[]
         ));
-        assert!(kills_count(
+        // Retail: the pedestal's kill does not count for the empress, and the tutorial's
+        // legionnaire counts by the category its card carries.
+        assert!(!kills_count(
+            "Dynasty_Empress",
+            "Dynasty_Empress_Pedestal",
+            &categories_of("Dynasty_Empress_Pedestal,Hostile,Dynasty"),
+            &[]
+        ));
+        assert!(!kills_count(
             "Legion_Legionnaire",
             "Legion_Legionnaire_FTUE",
             &[],
             &[]
         ));
-        assert!(!kills_count(
-            "Legion_Legion",
+        assert!(kills_count(
+            "Legion_Legionnaire",
             "Legion_Legionnaire_FTUE",
             &[],
-            &[]
+            &[lowercase_crc32("legion_legionnaire")]
         ));
         assert!(!kills_count(
             "Damned_Commander_FTUE",
@@ -204,6 +301,16 @@ mod tests {
             &categories,
             &[]
         ));
+    }
+
+    #[test]
+    fn the_bear_of_the_eternal_pool_counts_for_its_key() {
+        let types = KillTypes::build([(
+            "BearElemental_Named_ELITE_05WC10_Invulnerable".to_owned(),
+            "BearElemental_Named_ELITE_05WC10_Invulnerable,Hostile".to_owned(),
+        )]);
+        let bear = lowercase_crc32("bearelemental_named_elite_05wc10_invulnerable");
+        assert!(types.spawn_counts("BearElemental_Named_ELITE_05WC10", bear, bear));
     }
 
     #[test]

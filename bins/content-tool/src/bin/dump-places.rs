@@ -41,6 +41,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s.variant
         )?;
     }
+    for t in &world.teleporters {
+        writeln!(out, "T\t{t:?}")?;
+    }
     for s in &world.stations {
         writeln!(out, "K\t{s:?}")?;
     }

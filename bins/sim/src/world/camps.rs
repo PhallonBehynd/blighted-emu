@@ -493,10 +493,14 @@ impl SimWorld {
     }
 
     /// Takes the camp entity of player `entity` out of the world, when it has one, with its
-    /// build: a build that ran leaves the builder state idle.
+    /// build: a build that ran leaves the builder state idle, and a later save (the death of a
+    /// body whose client left) does not name the unbuilt camp.
     pub(super) fn despawn_camp(&mut self, entity: Entity) {
         let camp = self.world.get_mut::<Player>(entity).and_then(|mut player| {
             let build = player.travel.camp_build.take();
+            if build.is_some() {
+                player.travel.forget_placed_camp();
+            }
             if build.is_some_and(|build| matches!(build.stage, BuildStage::Committing { .. })) {
                 player.travel.builder_changed(building(false));
             }
@@ -564,7 +568,7 @@ impl SimWorld {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.travel.camp = Some(camp);
             player.travel.camp_blocked_due = true;
-            player.travel.builder_changed(placed_deployables(true));
+            player.travel.builder_changed(placed_deployables(ONE_CAMP));
         }
     }
 }
@@ -602,6 +606,14 @@ pub(super) struct CampBuild {
 }
 
 impl CampBuild {
+    /// The `playerBuilderState` of its owner: building while the owner commits resources.
+    pub(super) const fn builder_state(&self) -> u8 {
+        match self.stage {
+            BuildStage::Committing { .. } => BUILDER_BUILDING,
+            _ => BUILDER_IDLE,
+        }
+    }
+
     /// The build of a camp of `costs` placed at `now_ms`, whose group holds its list at
     /// `list_version`.
     fn placed(costs: &[(String, u32)], list_version: u64, now_ms: u64) -> Self {
@@ -688,11 +700,16 @@ pub(super) fn completion_blocked(camp: &CampEntity) -> ServerMessage {
     })
 }
 
-/// The builder state (2270) that counts `placed` camps of a player.
-pub(super) const fn placed_deployables(placed: bool) -> BuilderState {
+/// How many deployables a player with its camp has.
+const ONE_CAMP: u8 = 1;
+/// How many one has with no camp.
+pub(super) const NO_DEPLOYABLES: u8 = 0;
+
+/// The builder state (2270) that counts the `placed` structures of a player.
+pub(super) const fn placed_deployables(placed: u8) -> BuilderState {
     BuilderState {
         builder: None,
-        placed: Some(if placed { 1 } else { 0 }),
+        placed: Some(placed),
     }
 }
 
@@ -724,7 +741,7 @@ impl SimWorld {
                 now_ms,
             ));
             player.travel.camp_blocked_due = true;
-            player.travel.builder_changed(placed_deployables(true));
+            player.travel.builder_changed(placed_deployables(ONE_CAMP));
         }
     }
 
@@ -1405,6 +1422,21 @@ pub(super) mod tests {
         assert_eq!(bodies[0], RETAIL_FIRST_COMMIT);
         assert_eq!(bodies[1], RETAIL_SECOND_COMMIT);
         assert_eq!(bodies[5], RETAIL_FLINT_COMMIT);
+    }
+
+    /// The owner builds only while the resources go in.
+    #[test]
+    fn the_builder_state_is_building_while_the_owner_commits() {
+        const INTERACTION: u64 = 4;
+        let mut build = CampBuild::placed(&costs(), RETAIL_VERSION_BEFORE, 0);
+        assert_eq!(build.builder_state(), BUILDER_IDLE);
+        build.stage = BuildStage::Committing {
+            interaction: INTERACTION,
+            commit_ms: 0,
+        };
+        assert_eq!(build.builder_state(), BUILDER_BUILDING);
+        build.stage = BuildStage::Completing { complete_ms: 0 };
+        assert_eq!(build.builder_state(), BUILDER_IDLE);
     }
 
     #[test]

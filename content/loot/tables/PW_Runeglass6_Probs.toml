@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_Runeglass6_Probs"
+base = "ReekwaterRandPerkItem_Probs"
+max_roll = 1
+item = { 1 = "0", 2 = "0", 3 = "0", 4 = "0" }

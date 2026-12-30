@@ -19,6 +19,7 @@ pub mod game;
 pub mod host;
 pub mod keys;
 pub mod launcher;
+pub mod layers;
 pub mod look;
 #[cfg(test)]
 mod memory;
@@ -35,7 +36,9 @@ mod scripted_client;
 pub mod secrets;
 pub mod shop;
 pub mod signature;
+pub mod solo_dungeons;
 pub mod stats;
+pub mod steam_ticket;
 pub mod store;
 #[cfg(test)]
 mod test_http;

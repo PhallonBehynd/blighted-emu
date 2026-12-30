@@ -32,10 +32,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
+use nw_content::character_points::{STANDING_GAIN_BONUS, standing_bonus_share, territory_pool_crc};
 use nw_content::factions::faction_name;
 use nw_content::progression::{Mastery, MasteryKind, RankPerks};
 use nw_content::rewards::{EventGrant, Reward};
 use nw_content::tradeskill_xp::{NEUTRAL_MODIFIER, gather_reward};
+use nw_formats::objectstream::lowercase_crc32;
 
 use super::game_event_log::{GrantedEvent, PVP_XP, UMBRAL_CURRENCY};
 use super::gear::ItemReason;
@@ -63,6 +65,13 @@ pub(super) const AZOTH_CURRENCY: &str = "Azoth_Currency";
 /// The `CategoricalProgressionId` of azoth salt (retail `fort_capping_pvp_flagged`: list
 /// entry 57 of the 911 at login).
 pub(super) const AZOTH_SALT_CURRENCY: &str = "AzothSalt_Currency";
+/// The character experience earned while flagged for PvP that pays azoth salt once, before the
+/// server's experience multiplier.
+const FLAGGED_SALT_EXPERIENCE: u32 = 30_000;
+/// The azoth salt of one such payment.
+const FLAGGED_SALT: f64 = 1_500.0;
+/// The name of the payment in the log.
+const FLAGGED_SALT_EVENT: &str = "FlaggedExperience";
 
 /// The game event of an elite chest.
 const ELITE_CHEST_EVENT: &str = "Gather_LootContainer_EliteChest";
@@ -339,13 +348,20 @@ impl SimWorld {
         }
         if let Some((item, quantity)) = &reward.item {
             let loot = vec![(item.clone(), quantity.saturating_mul(times))];
-            granted.items = self.give_loot_listed(number, loot, ItemReason::GameEvent, now_ms);
+            // Its rolls hold the event's `LootTags` (`HercyneRaid_Reward`: `HercyneCompletion`).
+            let tags = content
+                .mode_rewards
+                .get(event)
+                .map_or(&[][..], |reward| reward.loot_tags.as_slice());
+            let why = ItemReason::GameEvent;
+            granted.items = self.give_loot_tagged(number, loot, tags, why, now_ms);
         }
     }
 
     /// Player `number` gets the territory standing of game event `event` once (a quest's turn-in
-    /// or a quest task's event; its coins and experience come with the quest's reward).
-    pub(super) fn grant_event_standing(&mut self, number: u64, event: &str) {
+    /// or a quest task's event; its coins and experience come with the quest's reward). Gives the
+    /// standing paid.
+    pub(super) fn grant_event_standing(&mut self, number: u64, event: &str) -> f64 {
         let content = Arc::clone(&self.content);
         let Some(standing) = content
             .event_grants
@@ -353,12 +369,14 @@ impl SimWorld {
             .map(|grant| grant.territory_standing)
             .filter(|standing| *standing > 0.0)
         else {
-            return;
+            return 0.0;
         };
-        if let Some(territory) = self.current_territory(number) {
-            let kind = GainKind::Standing;
-            self.gain_categorical(number, event, &territory, kind, standing, ONE_FIRING);
-        }
+        let Some(territory) = self.current_territory(number) else {
+            return 0.0;
+        };
+        let kind = GainKind::Standing;
+        self.gain_categorical(number, event, &territory, kind, standing, ONE_FIRING);
+        standing
     }
 
     /// Player `number` gets the categorical progression, the azoth, the faction's reputation and
@@ -497,9 +515,18 @@ impl SimWorld {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
-        let bonus = player
+        let effects = player
             .status_effects
             .gain_scale(&content.status_effects, id, kind);
+        // A standing gain is of territory `id`: its own standing points raise it.
+        let points = if matches!(kind, GainKind::Standing) {
+            player
+                .masteries
+                .territory_point_level(territory_pool_crc(id), lowercase_crc32(STANDING_GAIN_BONUS))
+        } else {
+            0
+        };
+        let bonus = effects * (1.0 + standing_bonus_share(points));
         let gain = event_gain(
             per_firing,
             times,
@@ -519,6 +546,32 @@ impl SimWorld {
         self.season_event(entity, progression);
         for rank_event in rank_events {
             self.fire_game_event(number, &rank_event, self.last_now_ms);
+        }
+    }
+
+    /// Pays [`FLAGGED_SALT`] azoth salt for each [`FLAGGED_SALT_EXPERIENCE`] character experience
+    /// a player earned while flagged for PvP; the rest goes on counting. The game's text of the
+    /// currency names "earning XP while flagged" as a source, and its server reads
+    /// `javelin.azoth-salt-on-xp-threshold` and `javelin.xp-threshold-for-azoth-salt`, whose
+    /// values are not known: both numbers are the user's (2026-12-29).
+    pub(super) fn give_flagged_salt(&mut self) {
+        let mut query = self.world.query::<(Entity, &Player)>();
+        let due: Vec<Entity> = query
+            .iter(&self.world)
+            .filter(|(_, player)| {
+                !player.frozen && player.masteries.flagged_experience() >= FLAGGED_SALT_EXPERIENCE
+            })
+            .map(|(entity, _)| entity)
+            .collect();
+        for entity in due {
+            let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+                continue;
+            };
+            let number = player.number;
+            let times = player.masteries.take_flagged_steps(FLAGGED_SALT_EXPERIENCE);
+            tracing::info!(target: "play", player = number, times, salt = FLAGGED_SALT, "azoth salt for experience earned while flagged");
+            let (id, kind) = (AZOTH_SALT_CURRENCY, GainKind::Progression);
+            self.gain_categorical(number, FLAGGED_SALT_EVENT, id, kind, FLAGGED_SALT, times);
         }
     }
 
@@ -572,6 +625,28 @@ impl SimWorld {
             })
             .map(|id| id.to_string())
             .find(|id| self.content.progression.categorical(id).is_some())
+    }
+
+    /// What the points of territory standing bonus `bonus` give player `number` in the territory
+    /// it is in ([`standing_bonus_share`]); 0 outside every territory.
+    pub(super) fn standing_bonus(&mut self, number: u64, bonus: &str) -> f64 {
+        let Some(territory) = self.current_territory(number) else {
+            return 0.0;
+        };
+        self.player_by_number(number).map_or(0.0, |entity| {
+            self.standing_bonus_in(entity, &territory, bonus)
+        })
+    }
+
+    /// What the points of territory standing bonus `bonus` give player `entity` in territory
+    /// `territory`.
+    pub(super) fn standing_bonus_in(&self, entity: Entity, territory: &str, bonus: &str) -> f64 {
+        let points = self.world.get::<Player>(entity).map_or(0, |player| {
+            player
+                .masteries
+                .territory_point_level(territory_pool_crc(territory), lowercase_crc32(bonus))
+        });
+        standing_bonus_share(points)
     }
 
     /// The rank of tradeskill `id` of player `entity` and what it gives; rank 0's for a
@@ -764,6 +839,60 @@ mod tests {
         let saved = BTreeMap::from([("Cooking".to_owned(), 1)]);
         assert_eq!(arrival_masteries(&saved, Some(ARCHETYPE), &content), saved);
         assert!(arrival_masteries(&BTreeMap::new(), None, &content).is_empty());
+    }
+
+    /// One card of standing gain gives 5 % more in its own territory, and none elsewhere.
+    #[test]
+    fn a_standing_card_raises_the_standing_gained_in_its_territory_only() {
+        const OTHER: u16 = 12;
+        let mut world = world_with_spawns(Vec::new());
+        let content = PlayerContent {
+            progression: Progression::default().with_progressions([WINDSWARD, OTHER].map(|id| {
+                ProgressionSource {
+                    id: id.to_string(),
+                    max_level: 300,
+                    auto_rank_up: false,
+                    ranks: vec![(0, 100_000)],
+                }
+            })),
+            ..PlayerContent::default()
+        };
+        world.content = Arc::new(content);
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.masteries = std::mem::take(&mut player.masteries).with_territory_points(&[(
+                territory_pool_crc(&WINDSWARD.to_string()),
+                lowercase_crc32(STANDING_GAIN_BONUS),
+                1,
+            )]);
+        }
+        for (territory, gained) in [(WINDSWARD, 1_050), (OTHER, 1_000)] {
+            let id = territory.to_string();
+            world.gain_categorical(PLAYER, "test", &id, GainKind::Standing, 1_000.0, 1);
+            let mastery = world
+                .content
+                .progression
+                .categorical(&id)
+                .expect("standing")
+                .clone();
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert_eq!(
+                player.masteries.experience(&mastery),
+                gained,
+                "territory {id}"
+            );
+        }
+        assert_eq!(
+            world.standing_bonus(PLAYER, STANDING_GAIN_BONUS),
+            0.0,
+            "in no territory"
+        );
+        world.territory_changed(entity, WINDSWARD, true);
+        assert!((world.standing_bonus(PLAYER, STANDING_GAIN_BONUS) - 0.05).abs() < 1e-9);
     }
 
     #[test]
@@ -1174,6 +1303,56 @@ mod tests {
             .map(|reward| (reward.item, reward.quantity))
             .collect();
         assert_eq!(rewards, [(PAINTING_CRC, ONE_FIRING)]);
+    }
+
+    /// The loot table of an event's item reward is rolled with the event's `LootTags`.
+    #[test]
+    fn the_table_of_an_event_holds_the_event_s_loot_tags() {
+        use nw_content::game_mode_rewards::{ModeReward, ModeRewards};
+        use nw_content::loot::{LootRow, LootSource, LootTables};
+        const EVENT: &str = "HercyneRaid_Reward";
+        const ITEM: &str = "HercyneRaidMaterial";
+        const TAG: &str = "hercynecompletion";
+        let given = |loot_tags: Vec<String>| {
+            let reward = Reward {
+                item: Some(("[LTID]Raid".to_owned(), ONE_FIRING)),
+                ..Reward::default()
+            };
+            let mut world = world_with_event_reward(EVENT, reward, ITEM);
+            let row = |id: &str, cell: &str| LootRow {
+                id: id.to_owned(),
+                cells: [(1, cell.to_owned())].into(),
+                ..LootRow::default()
+            };
+            let content = Arc::make_mut(&mut world.content);
+            content.loot = LootTables::build(LootSource {
+                rows: vec![
+                    LootRow {
+                        and_or: Some("AND".to_owned()),
+                        conditions: Some("HercyneCompletion".to_owned()),
+                        ..row("Raid", ITEM)
+                    },
+                    row("Raid_Qty", "1"),
+                    LootRow {
+                        max_roll: Some(1),
+                        ..row("Raid_Probs", "0")
+                    },
+                ],
+                bucket_items: Vec::new(),
+            });
+            content.mode_rewards = ModeRewards::build([(
+                EVENT.to_owned(),
+                ModeReward {
+                    loot_tags,
+                    ..ModeReward::default()
+                },
+            )]);
+            world.grant_event(PLAYER, EVENT, ONE_FIRING, NOW);
+            let entity = world.player_by_number(PLAYER).expect("player");
+            bag_count(&world, entity, ITEM)
+        };
+        assert_eq!(given(Vec::new()), 0);
+        assert_eq!(given(vec![TAG.to_owned()]), ONE_FIRING);
     }
 
     /// Player report 2026-12-25: a salvaged vial (`AzothVialT1`, event `AzothGrant`) gave none.

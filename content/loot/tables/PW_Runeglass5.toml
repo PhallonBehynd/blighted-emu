@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_Runeglass5"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "Runeglass_Gem_Opal_Ranged", 2 = "Runeglass_Gem_Ruby_Heal", 3 = "Runeglass_Gem_Ruby_Stamina", 4 = "Runeglass_Gem_Ruby_Mana", 5 = "Runeglass_Gem_Ruby_Fire", 6 = "Runeglass_Gem_Ruby_Ice", 7 = "Runeglass_Gem_Ruby_Void", 8 = "Runeglass_Gem_Ruby_Lightning", 9 = "Runeglass_Gem_Ruby_Nature", 10 = "Runeglass_Gem_Ruby_Arcane", 11 = "Runeglass_Gem_Ruby_Melee", 12 = "Runeglass_Gem_Ruby_Ranged", 13 = "Runeglass_Gem_Sapphire_Heal", 14 = "Runeglass_Gem_Sapphire_Stamina", 15 = "Runeglass_Gem_Sapphire_Mana", 16 = "Runeglass_Gem_Sapphire_Fire", 17 = "Runeglass_Gem_Sapphire_Ice", 18 = "Runeglass_Gem_Sapphire_Void", 19 = "Runeglass_Gem_Sapphire_Lightning", 20 = "Runeglass_Gem_Sapphire_Nature", 21 = "Runeglass_Gem_Sapphire_Arcane", 22 = "Runeglass_Gem_Sapphire_Melee", 23 = "Runeglass_Gem_Sapphire_Ranged", 24 = "Runeglass_Gem_Topaz_Heal", 25 = "Runeglass_Gem_Topaz_Stamina", 26 = "Runeglass_Gem_Topaz_Mana", 27 = "Runeglass_Gem_Topaz_Fire", 28 = "Runeglass_Gem_Topaz_Ice", 29 = "Runeglass_Gem_Topaz_Void", 30 = "Runeglass_Gem_Topaz_Lightning" }

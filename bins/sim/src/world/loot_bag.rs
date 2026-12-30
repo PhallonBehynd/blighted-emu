@@ -11,7 +11,7 @@
 //! and the bag fades 1.25 s later and goes. A bag nobody may loot (an empty roll; 5,171 of the
 //! 7,827 bags lived 6.0 to 6.5 s) starts its fade 4,967 ms after it spawned and goes 1.25 s
 //! later. Only the killer rolls: how retail shares a group's loot is Unknown. The 7,827 bags are
-//! the scans of 695 ledgers (`local-data/scratch-work/loot/bagtime`).
+//! the scans of 695 ledgers (`blighted-emu-tools/scratch-work/loot/bagtime`).
 //!
 //! **A free-for-all drop** ([`BagForm::Cursed`]): a player that dies with the free-for-all flag
 //! on drops a share of its cursed items at its body ([`super::faction`]). Observed (retail
@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ItemState;
-use nw_bus::{CarriedLoot, CarriedLootRange, LootLimitCount, Point, StoredPoint};
+use nw_bus::{CarriedLoot, CarriedLootRange, HandoverBag, LootLimitCount, Point, StoredPoint};
 use nw_content::loot::{LootContext, LootRoll};
 use nw_content::loot_limits::{LimitCount, LootLimitCounts, LootLimitRules};
 use nw_content::perks::{chance_hit, rarity};
@@ -61,13 +61,13 @@ use nw_messages::{
 use nw_sim_core::Position;
 use uuid::Uuid;
 
+use super::bag_gather::{bag_glow, bag_taken, filled_bag, interactor_target};
 use super::crafting::{NO_GUILD_ID, NO_PERMISSION_OPTIONS, NO_RAID};
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY, node_key};
-use super::gear::{BagEntry, ItemReason, MovedStack, unix_ns};
+use super::gear::{BagEntry, ItemReason, MAX_CONTAINER_SLOTS, MovedStack, unix_ns};
 use super::item_calls::moved_stacks;
 use super::slots::Slot;
 use super::soulmarks;
-use super::statics::{bag_glow, bag_taken, filled_bag, interactor_target};
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::ObjectiveRun;
 
@@ -142,7 +142,7 @@ const TUTORIAL_CHEST_RANGE: EntryRange = EntryRange {
 /// The components of a free-for-all drop's group that a loot bag's do not name (Observed, see the
 /// module doc; retail spawn order c6, c8, c0, c1, c5, c2, c7): its ownership, and its delayed
 /// events of life (180 s) and fade. Its container (c2), interact (c3) and loot glow (c6) are the
-/// beach bag's ([`super::statics::filled_bag`]).
+/// beach bag's ([`super::bag_gather::filled_bag`]).
 const CURSED_OWNERSHIP_COMPONENT: u64 = 5;
 const CURSED_LIFE_EVENT_COMPONENT: u64 = 7;
 const CURSED_FADE_EVENT_COMPONENT: u64 = 8;
@@ -450,25 +450,88 @@ impl LootBags {
     ) -> [u8; RAW_ID_LEN] {
         values.resize(items.len(), None);
         let id = self.next_id(sim);
-        let serial = self.next;
-        self.next += 1;
-        self.bags.insert(
-            BAG_ENTITY_BASE + serial,
-            LootBag {
-                id,
-                position,
-                owner,
-                form,
-                items,
-                values,
-                spawned_ms: now_ms,
-                stage: Stage::Lying,
-                stage_ms: now_ms,
-                faded_at_ms: None,
-                version: 0,
-            },
-        );
+        self.lay(LootBag {
+            id,
+            position,
+            owner,
+            form,
+            items,
+            values,
+            spawned_ms: now_ms,
+            stage: Stage::Lying,
+            stage_ms: now_ms,
+            faded_at_ms: None,
+            version: 0,
+        });
         id
+    }
+
+    /// The loot bags that wait for their owners at the places `inside`, at `now_ms`: they lie
+    /// on another sim from now on.
+    pub(super) fn hand_over(
+        &mut self,
+        inside: impl Fn(Position) -> bool,
+        now_ms: u64,
+    ) -> Vec<HandoverBag> {
+        self.bags
+            .extract_if(.., |_, bag| {
+                bag.stage == Stage::Lying
+                    && bag.form == BagForm::Loot
+                    && bag.owner.is_some()
+                    && inside(bag.position)
+            })
+            .filter_map(|(_, bag)| {
+                let values = bag.values.into_iter().chain(std::iter::repeat(None));
+                Some(HandoverBag {
+                    id: bag.id,
+                    position: Point::from(bag.position),
+                    owner: bag.owner?,
+                    items: bag
+                        .items
+                        .into_iter()
+                        .zip(values)
+                        .map(|((item, count), value)| (item, count, value))
+                        .collect(),
+                    lies_for_ms: now_ms.saturating_sub(bag.spawned_ms),
+                })
+            })
+            .collect()
+    }
+
+    /// Bag `bag` of another sim lies here from `now_ms` on.
+    pub(super) fn take_over(&mut self, bag: HandoverBag, now_ms: u64) {
+        let (items, values) = bag
+            .items
+            .into_iter()
+            .map(|(item, count, value)| ((item, count), value))
+            .unzip();
+        self.lay(LootBag {
+            id: bag.id,
+            position: Position::from(bag.position),
+            owner: Some(bag.owner),
+            form: BagForm::Loot,
+            items,
+            values,
+            spawned_ms: now_ms.saturating_sub(bag.lies_for_ms),
+            stage: Stage::Lying,
+            stage_ms: now_ms,
+            faded_at_ms: None,
+            version: 0,
+        });
+    }
+
+    /// Where the free-for-all drops lie.
+    pub(super) fn cursed_places(&self) -> impl Iterator<Item = Position> + '_ {
+        self.bags
+            .values()
+            .filter(|bag| matches!(bag.form, BagForm::Cursed(_)))
+            .map(|bag| bag.position)
+    }
+
+    /// Puts `bag` into the world.
+    fn lay(&mut self, bag: LootBag) {
+        self.bags.insert(BAG_ENTITY_BASE + self.next, bag);
+        self.next += 1;
     }
 
     /// The items of every bag that `player` may loot, bag by bag.
@@ -597,6 +660,28 @@ impl LootBags {
             bag.enter(Stage::Taken, now_ms);
         }
         Some(((item_id, taken), values))
+    }
+
+    /// Whether bag `id` of `player` can take one more stack.
+    pub(super) fn has_room(&self, id: &[u8; RAW_ID_LEN], player: u64) -> bool {
+        self.bags
+            .values()
+            .find(|bag| bag.open_to(id, TakeBy::Owner(player)))
+            .is_some_and(|bag| bag.items.len() < MAX_CONTAINER_SLOTS)
+    }
+
+    /// `player` puts `stack` into its bag `id` ([`Self::has_room`]), as its last entry.
+    pub(super) fn put_in(&mut self, id: &[u8; RAW_ID_LEN], player: u64, stack: MovedStack) {
+        let Some(bag) = self
+            .bags
+            .values_mut()
+            .find(|bag| bag.open_to(id, TakeBy::Owner(player)))
+        else {
+            tracing::error!(?stack, "no bag for the item given");
+            return;
+        };
+        bag.items.push((stack.item_id, stack.quantity));
+        bag.values.push(stack.values);
     }
 
     /// The bags' stages move on at `now_ms`, and faded bags go.
@@ -823,12 +908,20 @@ impl PlayerLoot {
             .collect()
     }
 
-    /// Its loot limit counts, for a save or a handoff.
     /// Its count on loot limit `id` at Unix nanosecond `now_ns` (0 once its reset passed).
     pub(super) fn limit_count(&self, id: &str, now_ns: u64) -> u64 {
         self.limits.count(id, now_ns)
     }
 
+    /// Whether its count on loot limit `id` (any case) is at the limit at Unix nanosecond
+    /// `now_ns`.
+    pub(super) fn limit_reached(&self, rules: &LootLimitRules, id: &str, now_ns: u64) -> bool {
+        self.limits
+            .reached(rules, now_ns)
+            .contains(&id.to_lowercase())
+    }
+
+    /// Its loot limit counts, for a save or a handoff.
     pub(super) fn limit_counts(&self) -> Vec<LootLimitCount> {
         self.limits
             .counts()
@@ -1199,7 +1292,7 @@ pub(super) fn storage_of(
 
 /// The stored record of entry `index` of bag `bag`: its master row, quantity and own values
 /// (retail: sync reason 17, in no container, counter 0, a new instance id).
-fn stored_record(
+pub(super) fn stored_record(
     bag: [u8; RAW_ID_LEN],
     index: u64,
     (item, quantity, rolled): &(&KitItem, u32, Option<RolledRecord>),
@@ -1246,7 +1339,7 @@ pub(super) fn cursed_records(
 
 /// The master rows of `items` with their quantities and the record values of the own `values`
 /// of each (an item `kits` does not know is left out; a missing entry is `None`).
-fn rolled_items<'a>(
+pub(super) fn rolled_items<'a>(
     kits: &'a StarterKits,
     items: &[(String, u32)],
     values: &[Option<ItemState>],
@@ -1520,9 +1613,9 @@ impl SimWorld {
         let rolled = match drop {
             Some(drop) => {
                 let reached = self.reached_loot_limits(killer);
-                // A mutated instance adds its loot tags and its injected creature tables; the
-                // killer's territories add theirs.
-                let mut tags = self.mutation_loot_tags(&drop.tags);
+                // An expedition adds its loot tags (a mutated one its own, and its injected
+                // creature tables); the killer's territories add theirs.
+                let mut tags = self.instance_loot_tags(&drop.tags);
                 tags.extend(self.territory_loot_tags(killer));
                 // The killer's held effects add their luck (`GlobalRollMod`) and loot tags.
                 let bonuses = self.loot_bonuses(killer, &tags, None);

@@ -7,7 +7,7 @@
 //! the structures and mounted alike (`nw_world::collision_index::CollisionIndex::round_floor_at`
 //! holds the numbers).
 
-use crate::movement::{CapsuleContact, Ground, Position};
+use crate::movement::{CapsuleContact, ContactSolid, FloorPlane, Ground, Position};
 
 /// `ground` with its floors where a round bottom of radius `radius_m` rests, within `rise_m`
 /// ([`Ground::round_floor_at`]); every other answer is the ground's own.
@@ -48,6 +48,10 @@ impl<G: Ground + ?Sized> Ground for RoundBottom<'_, G> {
         self.ground.round_height_at(x, y, radius_m)
     }
 
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        self.ground.plane_under(feet)
+    }
+
     fn blocked(&self, from: Position, to: Position) -> bool {
         self.ground.blocked(from, to)
     }
@@ -71,12 +75,26 @@ impl<G: Ground + ?Sized> Ground for RoundBottom<'_, G> {
             .capsule_contacts(line, radius_m, reach_m, contacts);
     }
 
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.ground.solid_top(solid, over, behind, depth_m)
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.ground.road_share(x, y)
     }
 
     fn water_surface(&self, x: f32, y: f32, sea_level_m: f32) -> Option<f32> {
         self.ground.water_surface(x, y, sea_level_m)
+    }
+
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.ground.water_at_feet(at, sea_level_m)
     }
 
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {

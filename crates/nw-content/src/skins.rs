@@ -26,6 +26,11 @@
 //! look).** Each armor slot holds the CRC-32 of the lowercase `ArmorAppearanceDefinitions`
 //! `ItemID` the character shows there, of its gender (`m_DynastyWarriorHeavy_Chest`): store
 //! skins appear in them, so a worn skin counts over its item ([`SkinCatalog::published_look`]).
+//!
+//! **Gendered skin calls (Observed: `Hive_Transmog`).** An armor skin enable (5692) names the
+//! CRC-32 of the gendered `ItemID` (`m_DynastyWarriorHeavy_Head`, 7 of 7 calls), never the
+//! collection's `AppearanceName` one; the owned and fit checks take its collection skin
+//! ([`SkinCatalog::collection_skin`]).
 
 use std::collections::HashMap;
 
@@ -202,6 +207,9 @@ pub struct SkinCatalog {
     skin_looks: HashMap<u32, GenderedLook>,
     /// The collected skin of each gendered armor id.
     collected: HashMap<u32, u32>,
+    /// The collection skin of each gendered armor appearance whose `AppearanceName` is another
+    /// id (CRC-32 of the lowercase `ItemID` to that of the lowercase name).
+    collection_skins: HashMap<u32, u32>,
 }
 
 /// The appearance CRCs of one armor look, male and female.
@@ -230,7 +238,17 @@ impl SkinCatalog {
             .into_iter()
             .map(|(item_id, name)| (item_id.to_lowercase(), name))
             .collect();
-        let mut catalog = Self::default();
+        let mut catalog = Self {
+            collection_skins: names
+                .iter()
+                .filter_map(|(item_id, name)| {
+                    let (gendered, skin) =
+                        (lowercase_crc32(item_id), lowercase_crc32(name.as_ref()?));
+                    (gendered != skin).then_some((gendered, skin))
+                })
+                .collect(),
+            ..Self::default()
+        };
         for row in &source.items {
             let weapon = row.classes.iter().any(|part| {
                 WEAPON_SLOTS
@@ -312,6 +330,16 @@ impl SkinCatalog {
         self.by_item.get(&item_id.to_lowercase()).copied()
     }
 
+    /// Every armor skin: its id in the collection, the place of its slot in [`PUBLISHED_SLOTS`]
+    /// and the gendered ids that put it on (male, female).
+    pub fn armor_skins(&self) -> impl Iterator<Item = (u32, usize, [u32; 2])> {
+        self.armor_looks.iter().filter_map(|(item_id, (slot, _))| {
+            let skin = self.by_item.get(item_id)?;
+            let look = self.skin_looks.get(skin)?;
+            Some((*skin, *slot, [look.male, look.female]))
+        })
+    }
+
     /// The skins every character has.
     pub fn free(&self) -> &[u32] {
         &self.free
@@ -332,16 +360,36 @@ impl SkinCatalog {
             };
             let shown = self
                 .skin_looks
-                .get(&self.collected_id(skin))
+                .get(&self.collection_skin(skin))
                 .unwrap_or(item_look);
             look[*slot] = shown.of(female);
         }
         look
     }
 
-    /// The id the collection holds for `skin`, which may be the gendered id a client sends.
+    /// [`Self::published_look`] of `worn` (item id, applied skin or 0, the dye it shows: a color
+    /// of each mask channel R, G, B, A), followed by the dye of each slot, R in its lowest byte.
+    pub fn published_look_and_dyes<'a>(
+        &self,
+        worn: impl IntoIterator<Item = (&'a str, u32, [u8; 4])>,
+        female: bool,
+    ) -> Vec<u32> {
+        let mut dyes = [0; PUBLISHED_SLOTS.len()];
+        let mut bare = Vec::new();
+        for (item_id, skin, dye) in worn {
+            if let Some((slot, _)) = self.armor_looks.get(&item_id.to_lowercase()) {
+                dyes[*slot] = u32::from_le_bytes(dye);
+            }
+            bare.push((item_id, skin));
+        }
+        let mut look = self.published_look(bare, female).to_vec();
+        look.extend(dyes);
+        look
+    }
+
+    /// The id the collection holds for `skin` ([`Self::collection_skin`]).
     pub fn collected_id(&self, skin: u32) -> u32 {
-        self.collected.get(&skin).copied().unwrap_or(skin)
+        self.collection_skin(skin)
     }
 
     /// Whether `skin` (gendered or collected id) is a skin of this build.
@@ -349,10 +397,22 @@ impl SkinCatalog {
         self.kinds.contains_key(&self.collected_id(skin))
     }
 
-    /// Whether `skin` goes on an item of `classes`.
+    /// The collection skin of `skin`: its own, or the one a gendered armor appearance stands
+    /// for ([module notes](self)).
+    pub fn collection_skin(&self, skin: u32) -> u32 {
+        // The store looks name their skin in the look table alone.
+        self.collection_skins
+            .get(&skin)
+            .or_else(|| self.collected.get(&skin))
+            .copied()
+            .unwrap_or(skin)
+    }
+
+    /// Whether `skin` (a collection skin or a gendered armor appearance) goes on an item of
+    /// `classes`.
     pub fn fits(&self, skin: u32, classes: &[String]) -> bool {
         self.kinds
-            .get(&self.collected_id(skin))
+            .get(&self.collection_skin(skin))
             .is_some_and(|kind| skin_kind(classes).as_deref() == Some(kind.as_str()))
     }
 }
@@ -510,10 +570,9 @@ mod tests {
                 ),
                 row("PotionHealthT1", "Consumable+Potion", None, None),
             ],
-            armor_appearances: vec![(
-                "Conquistador_Chest_T2".to_owned(),
-                Some("Conquistador_Chest".to_owned()),
-            )],
+            armor_appearances: ["Conquistador_Chest_T2", "f_Conquistador_Chest_T2"]
+                .map(|item_id| (item_id.to_owned(), Some("Conquistador_Chest".to_owned())))
+                .to_vec(),
             free_items: vec!["Skin_Head_HideHelmet".to_owned(), "NoSuchItem".to_owned()],
             looks: [("m_Dynasty_Chest", false), ("f_Dynasty_Chest", true)]
                 .map(|(id, female)| LookRow {
@@ -611,6 +670,54 @@ mod tests {
             &parts(Some("Weapon+EquippableTwoHand+GreatSword+Melee"))
         ));
         assert!(!catalog.fits(0, &parts(Some("EquippableChest"))));
+    }
+
+    #[test]
+    fn a_gendered_appearance_stands_for_its_collection_skin() {
+        let catalog = catalog();
+        let chest = lowercase_crc32("Conquistador_Chest");
+        for gendered in ["Conquistador_Chest_T2", "f_Conquistador_Chest_T2"] {
+            assert_eq!(catalog.collection_skin(lowercase_crc32(gendered)), chest);
+            assert!(catalog.fits(
+                lowercase_crc32(gendered),
+                &parts(Some("EquippableChest+Armor+Light"))
+            ));
+        }
+        assert_eq!(
+            catalog.collection_skin(chest),
+            chest,
+            "a collection skin is its own"
+        );
+        let bow = lowercase_crc32("2hBowT3");
+        assert_eq!(catalog.collection_skin(bow), bow);
+    }
+
+    #[test]
+    fn the_retail_gendered_skin_calls_name_collected_skins() {
+        // Observed (`Hive_Transmog`): the skins of the 7 armor enables (5692) and the slot of
+        // each (`m_DynastyWarriorHeavy_Head`, `m_FrontWasteDeluxe_chest`, `_head`, `_legs`,
+        // `_feet`, `_gloves`, `m_SeanceMaskLeatherTeeth_head`).
+        const CALLS: [(u32, &str); 7] = [
+            (0xb051_8525, "EquippableHead"),
+            (0x9852_c157, "EquippableChest"),
+            (0xb7ed_cf81, "EquippableHead"),
+            (0xed06_7a97, "EquippableLegs"),
+            (0x2ee9_6dd2, "EquippableFeet"),
+            (0xba27_bcd4, "EquippableHands"),
+            (0x49a0_0f2e, "EquippableHead"),
+        ];
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let catalog = SkinCatalog::from_tables(&bundle.tables);
+        for (call, slot) in CALLS {
+            let skin = catalog.collection_skin(call);
+            assert_ne!(skin, call, "{call:#010x} is a gendered appearance");
+            assert!(
+                catalog.by_item.values().any(|given| *given == skin),
+                "{call:#010x} stands for a skin an item gives"
+            );
+            let armor = parts(Some(&format!("{slot}+Armor+Heavy")));
+            assert!(catalog.fits(call, &armor), "{call:#010x} fits its {slot}");
+        }
     }
 
     #[test]

@@ -12,6 +12,9 @@
 //! (an encounter's fog wall, an event's walls: not on initialize) are kept apart as
 //! [`DeferredSlice`]s, which the server adds while it shows them. The level entity that places
 //! each body of the level as it loads is a [`BodyEntity`]: what a shot that meets the body names.
+//! A body of the level as it loads that stands in one state of its entity only (a gatherable's
+//! `Healthy` or `Depleted` entity, a solid that a timeline moves) is a [`StatedBody`]: the server
+//! leaves it out while its entity is in the other state.
 //! The file is the shared header of
 //! `nw_content::container` with magic `NWCO`, then a postcard body of one [`LevelCollision`].
 //! [`crate::collision_index::CollisionIndex`] answers the floor and ray queries.
@@ -33,7 +36,7 @@ pub const COLLISION_MAGIC: [u8; 4] = *b"NWCO";
 pub const COLLISION_FORMAT_VERSION: u16 = 1;
 /// Version of the record types. Raise it when a type in this module changes; the golden test
 /// fails until it is raised.
-pub const COLLISION_SCHEMA_VERSION: u32 = 6;
+pub const COLLISION_SCHEMA_VERSION: u32 = 9;
 /// Header fields of the collision file.
 pub const COLLISION_CONTAINER: ContainerSpec = ContainerSpec {
     magic: COLLISION_MAGIC,
@@ -46,18 +49,6 @@ const HULL_PLANE_TOLERANCE_M: f32 = 1e-4;
 /// Rows of an [`Affine`].
 const ROWS: usize = 3;
 
-/// The level entities of the open world's six `Gimmick_BreakingWallsCannon_Interact` slices
-/// (build 25810808). Each places two solids: the cannon, a mesh, and the wall it breaks, a
-/// cylinder.
-const BREAKING_WALLS_CANNONS: [u64; 6] = [
-    7_046_652_614_008_253_019,
-    16_841_124_898_242_056_779,
-    14_190_590_833_091_911_875,
-    8_359_394_861_099_184_675,
-    2_825_939_159_730_509_219,
-    7_897_631_433_474_148_699,
-];
-
 /// The solid shapes of one level.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LevelCollision {
@@ -69,10 +60,6 @@ pub struct LevelCollision {
     pub bodies: Vec<Body>,
     /// The solids of the slices that spawners place later, each where its spawner places it.
     pub deferred: Vec<DeferredSlice>,
-    /// Always empty since 2026-11-29: the quest trigger volumes of a level are in its quest
-    /// volume file ([`crate::quest_volumes`]). The field stays so that the collision files of
-    /// this schema still read; it goes with the next change of the record types.
-    pub volumes: Vec<QuestVolume>,
     /// The placed shapes that block the mobs' `AI` filter and not the `Player` filter.
     pub ai_bodies: Vec<Body>,
     /// The bodies (by index into [`Self::bodies`]) that block the `Player` filter and not the
@@ -83,6 +70,98 @@ pub struct LevelCollision {
     /// The level entity of each body of [`Self::bodies`] that one places, by body index in
     /// increasing order ([`Self::entity_of`]).
     pub entities: Vec<BodyEntity>,
+    /// The bodies of [`Self::bodies`] and [`Self::ai_bodies`] that stand in one state of their
+    /// level entity only, sorted by body ([`Self::stands_of`]).
+    pub stated: Vec<StatedBody>,
+    /// The level entities whose harvest plays a timeline that turns some of their stated solids
+    /// off and on or moves the players out of a gap, sorted by entity ([`Self::timeline_of`]).
+    pub timelines: Vec<StateTimeline>,
+}
+
+/// What the timelines that a level entity's harvest plays do to the solids: when they turn
+/// some of its stated solids ([`StatedBody`], standing while it is healthy) off and on, and
+/// where they move the players in a volume.
+///
+/// A timeline clip `DeactivateEntity` or `ActivateEntity` turns the entity its layer binds off
+/// or on from the clip's start, and the entity stays so until another clip turns it.
+/// Observed (timeline `gimmick_breakingwallscannon_01` of the Fire Cannon, which plays from the
+/// gather's end): layer `Debris_Collision` holds a `DeactivateEntity` clip of the wall
+/// (`Scratchrock_Mine_Debris` and its static collider) from 2.45 s and an `ActivateEntity`
+/// clip from 29.8 s; layer `Debris_Reset_Player_Teleport` holds an `ActivateEntity` clip of the
+/// slice's `Teleporter_Volume` (inactive as the level loads) from 29.65 s and a
+/// `DeactivateEntity` clip from 29.85 s. The volume is a detection cylinder of the players
+/// (`OnlyPlayerTarget`) whose teleport component names the slice's `Player_Teleporter_Point`.
+/// Inferred: a clip turns its entity for good, not only until its end, since each layer turns
+/// its entity back with a clip of the other kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StateTimeline {
+    /// The entity's GDE id ([`Stands::entity`]).
+    pub entity: u64,
+    /// The stated solids that a timeline turns, by their turns; the entity's other stated
+    /// solids go at the harvest.
+    pub solids: Vec<TimedSolids>,
+    /// The volumes whose players a timeline moves.
+    pub teleports: Vec<GapTeleport>,
+}
+
+/// Stated solids of a [`StateTimeline`] that a timeline turns at the same times.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimedSolids {
+    /// The bodies, each a [`StatedBody`] that stands while the entity is healthy.
+    pub bodies: Vec<BodySource>,
+    /// When they turn, by time.
+    pub turns: Vec<SolidsTurn>,
+}
+
+/// A turn of [`TimedSolids`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SolidsTurn {
+    /// Seconds from the harvest.
+    pub at_s: f32,
+    /// Whether they stand from then on.
+    pub stands: bool,
+}
+
+/// A volume of a [`StateTimeline`] whose players go to a point while it is on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GapTeleport {
+    /// Seconds from the harvest from which and until which the volume is on.
+    pub on_s: [f32; 2],
+    /// The volume in the world.
+    pub volume: crate::dungeon_scripts::Detector,
+    /// Where a player in it goes (world metres): the place of the entity its teleport component
+    /// names.
+    pub to: [f32; 3],
+}
+
+/// A body of the level as it loads that stands only while its level entity is in one gatherable
+/// state ([`Stands`]).
+///
+/// A slice with a gatherable controller holds a `Healthy` and a `Depleted` entity, and a solid in
+/// each stands only in that state, as in a [`DeferredSlice`] (level-collision note section 5.2).
+/// A solid that a timeline of its slice moves (an entity a `LayerEntityAssignments` of its
+/// timeline binds) stands while its entity is healthy and is gone while the entity is depleted.
+/// Observed (retail `12a_msq_08_destroyrune`, own places 93.8 to 98 s): the Fire Cannon's
+/// timeline binds the wall's `Scratchrock_Mine_Debris` and its static collider (layer
+/// `Debris_Collision`, clips 2.45 to 29.8 s and 29.8 to 30 s), and the player walked through
+/// the wall 2 to 4 s after the cannon fired, while the cannon was depleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatedBody {
+    /// The body.
+    pub body: BodySource,
+    /// When it stands.
+    pub stands: Stands,
+}
+
+/// The level entity whose state a [`StatedBody`] follows, and the state it stands in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stands {
+    /// The entity's GDE id: a capital's ([`crate::capitals::capital_id`]), a spawned slice's
+    /// ([`crate::slice_data::spawned_gde_id`]) or a distribution row's
+    /// ([`crate::slice_data::distribution_gde_id`]).
+    pub entity: u64,
+    /// The state it stands in.
+    pub state: SliceState,
 }
 
 /// The level entity that places a body of [`LevelCollision::bodies`]: a capital, or a slice that
@@ -152,8 +231,8 @@ pub enum QueryFilter {
     Ai,
 }
 
-/// Where a body of [`LevelCollision::bodies_for`] is in its level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a body of [`LevelCollision::stated_bodies_for`] is in its level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BodySource {
     /// A body of [`LevelCollision::bodies`], by index.
     Level(u32),
@@ -347,10 +426,13 @@ pub struct DeferredSlice {
     pub healthy: Vec<Body>,
     /// Its placed shapes that stand only while it is depleted (its `Depleted` entity).
     pub depleted: Vec<Body>,
+    /// Those of its shapes above that no mob stops at (a torso boss's shield, whose filter
+    /// blocks the players only).
+    pub passed_by_mobs: Vec<Body>,
 }
 
-/// The gatherable state of a deferred slice's entity: which of its shapes stand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The gatherable state of a slice's entity: which of its shapes stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SliceState {
     /// Healthy: as it spawns (gatherable state 4, a closed gate).
     Healthy,
@@ -457,17 +539,46 @@ impl LevelCollision {
             .map(|index| self.entities[index].id)
     }
 
-    /// The bodies that block `filter` as the level loads.
-    pub fn bodies_for(&self, filter: QueryFilter) -> Vec<Body> {
+    /// The bodies that block `filter` as the level loads, each with the state it stands in
+    /// ([`Self::stated`]); `None` for a body that stands in every state.
+    pub fn stated_bodies_for(&self, filter: QueryFilter) -> Vec<(Body, Option<StatedBody>)> {
         self.body_sources_for(filter)
-            .map(|source| match source {
-                BodySource::Level(index) => self.bodies[index as usize],
-                BodySource::AiOnly(index) => self.ai_bodies[index as usize],
+            .map(|source| {
+                let stated = self.stands_of(source).map(|stands| StatedBody {
+                    body: source,
+                    stands,
+                });
+                (self.body(source), stated)
             })
             .collect()
     }
 
-    /// Where each body of [`Self::bodies_for`] is in this level, in the same order.
+    /// The body at `source`.
+    fn body(&self, source: BodySource) -> Body {
+        match source {
+            BodySource::Level(index) => self.bodies[index as usize],
+            BodySource::AiOnly(index) => self.ai_bodies[index as usize],
+        }
+    }
+
+    /// The state the body at `source` stands in; `None` for a body that stands in every state.
+    pub fn stands_of(&self, source: BodySource) -> Option<Stands> {
+        self.stated
+            .binary_search_by_key(&source, |stated| stated.body)
+            .ok()
+            .map(|index| self.stated[index].stands)
+    }
+
+    /// The timeline that the harvest of the level entity `entity` plays, when it changes the
+    /// solids.
+    pub fn timeline_of(&self, entity: u64) -> Option<&StateTimeline> {
+        self.timelines
+            .binary_search_by_key(&entity, |timeline| timeline.entity)
+            .ok()
+            .map(|index| &self.timelines[index])
+    }
+
+    /// Where each body of [`Self::stated_bodies_for`] is in this level, in the same order.
     pub fn body_sources_for(&self, filter: QueryFilter) -> impl Iterator<Item = BodySource> + '_ {
         let (passed, own): (std::collections::HashSet<u32>, &[Body]) = match filter {
             QueryFilter::Player => (std::collections::HashSet::new(), &[]),
@@ -500,42 +611,12 @@ impl LevelCollision {
         write_file(path, &self.to_bytes(client_build)?)
     }
 
-    /// Reads and checks the collision file of `level` of `layout`. The walls that a cannon
-    /// breaks stand in no body's way ([`Self::open_breakable_walls`]).
+    /// Reads and checks the collision file of `level` of `layout`.
     pub fn load(layout: &ContentLayout, level: &str) -> Result<Self, ContainerError> {
-        let mut read = Self::from_bytes(
+        Self::from_bytes(
             &read_file(&layout.level_file(COLLISION, level))?,
             layout.client_build(),
-        )?;
-        read.open_breakable_walls();
-        Ok(read)
-    }
-
-    /// Takes the walls of the breaking walls vignettes ([`BREAKING_WALLS_CANNONS`]) out of every
-    /// index over this level: their place gets no inverse, which an index leaves out. Live
-    /// 2026-12-25 17:12:42 UTC (`12A_MSQ_08_DestroyRune`): the cannon was fired and the client
-    /// showed the tunnel at 7815, 3601 open, but the server's cylinder still held the player.
-    /// How long the client keeps the wall away is Unknown, so the server never holds a body by
-    /// it; the client itself stops its player at a wall it shows. The number of walls.
-    pub fn open_breakable_walls(&mut self) -> usize {
-        let walls: Vec<usize> = self
-            .entities
-            .iter()
-            .filter(|entity| BREAKING_WALLS_CANNONS.contains(&entity.id))
-            .map(|entity| entity.body as usize)
-            .filter(|body| {
-                self.bodies.get(*body).is_some_and(|body| {
-                    matches!(
-                        self.geometries.get(body.geometry as usize),
-                        Some(Geometry::Cylinder { .. })
-                    )
-                })
-            })
-            .collect();
-        for wall in &walls {
-            self.bodies[*wall].place = [[0.0; 4]; ROWS];
-        }
-        walls.len()
+        )
     }
 }
 
@@ -686,52 +767,6 @@ mod tests {
 
     const BUILD: &str = "25810808";
     const TOLERANCE: f32 = 1e-5;
-
-    #[test]
-    fn a_wall_that_a_cannon_breaks_holds_no_body_and_the_cannon_does() {
-        const HALF_M: f32 = 1.0;
-        let body = |geometry| Body {
-            geometry,
-            place: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-            ],
-        };
-        let mut level = LevelCollision {
-            geometries: vec![
-                Geometry::Box {
-                    half_extents: [HALF_M; 3],
-                },
-                Geometry::Cylinder {
-                    from: [0.0, 0.0, -HALF_M],
-                    to: [0.0, 0.0, HALF_M],
-                    radius: HALF_M,
-                },
-            ],
-            bodies: vec![body(0), body(1), body(1)],
-            entities: vec![
-                BodyEntity {
-                    body: 0,
-                    id: BREAKING_WALLS_CANNONS[0],
-                },
-                BodyEntity {
-                    body: 1,
-                    id: BREAKING_WALLS_CANNONS[0],
-                },
-                BodyEntity { body: 2, id: 1 },
-            ],
-            ..LevelCollision::default()
-        };
-        assert_eq!(level.open_breakable_walls(), 1);
-        let index = crate::collision_index::CollisionIndex::new(level);
-        assert_eq!(
-            index.body_count(),
-            2,
-            "the cannon and another object's cylinder"
-        );
-    }
-
     /// postcard body of [`sample`]. If this test fails, the record types changed: raise
     /// `COLLISION_SCHEMA_VERSION` and replace these bytes with the new body.
     const GOLDEN_BODY: &[u8] = &[
@@ -748,14 +783,17 @@ mod tests {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0,
-        0, 0, 0, 1, 25, 84, 114, 105, 103, 103, 101, 114, 86, 111, 108, 95, 49, 54, 95, 83, 101,
-        97, 114, 99, 104, 86, 97, 117, 108, 116, 1, 0, 0, 64, 64, 0, 0, 128, 64, 0, 0, 0, 63, 0, 0,
-        0, 0, 0, 0, 128, 191, 0, 0, 0, 0, 0, 0, 200, 66, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 72, 67, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 240, 65, 1, 2, 0, 0, 128, 63, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 0, 195, 164, 161, 130, 196, 179, 152, 138, 140, 1,
+        0, 0, 0, 1, 1, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128,
+        63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 2, 0, 0,
+        128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 128, 63, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 1, 0, 195, 164, 161, 130, 196, 179, 152, 138,
+        140, 1, 1, 1, 0, 195, 164, 161, 130, 196, 179, 152, 138, 140, 1, 1, 1, 195, 164, 161, 130,
+        196, 179, 152, 138, 140, 1, 1, 1, 1, 0, 2, 0, 0, 32, 64, 0, 0, 0, 238, 65, 1, 1, 0, 0, 236,
+        65, 0, 0, 238, 65, 2, 0, 0, 0, 64, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 0, 0,
+        0, 0, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64,
     ];
     /// The capital id of the start beach watchtower ([`crate::capitals::capital_id`]).
     const WATCHTOWER: u64 = 0x8c14_619c_4048_5243;
@@ -812,17 +850,10 @@ mod tests {
                     geometry: 0,
                     place: IDENTITY_AFFINE,
                 }],
-            }],
-            volumes: vec![QuestVolume {
-                tag: "TriggerVol_16_SearchVault".to_owned(),
-                shape: Geometry::Box {
-                    half_extents: [3.0, 4.0, 0.5],
-                },
-                place: [
-                    [0.0, -1.0, 0.0, 100.0],
-                    [1.0, 0.0, 0.0, 200.0],
-                    [0.0, 0.0, 1.0, 30.0],
-                ],
+                passed_by_mobs: vec![Body {
+                    geometry: 1,
+                    place: IDENTITY_AFFINE,
+                }],
             }],
             ai_bodies: vec![Body {
                 geometry: 2,
@@ -838,7 +869,70 @@ mod tests {
                 body: 0,
                 id: WATCHTOWER,
             }],
+            stated: vec![StatedBody {
+                body: BodySource::AiOnly(0),
+                stands: Stands {
+                    entity: WATCHTOWER,
+                    state: SliceState::Depleted,
+                },
+            }],
+            timelines: vec![StateTimeline {
+                entity: WATCHTOWER,
+                solids: vec![TimedSolids {
+                    bodies: vec![BodySource::AiOnly(0)],
+                    turns: vec![
+                        SolidsTurn {
+                            at_s: 2.5,
+                            stands: false,
+                        },
+                        SolidsTurn {
+                            at_s: 29.75,
+                            stands: true,
+                        },
+                    ],
+                }],
+                teleports: vec![GapTeleport {
+                    on_s: [29.5, 29.75],
+                    volume: crate::dungeon_scripts::Detector {
+                        shape: Geometry::Sphere { radius: 2.0 },
+                        place: IDENTITY_AFFINE,
+                    },
+                    to: [1.0, 2.0, 3.0],
+                }],
+            }],
         }
+    }
+
+    /// The quest volume of the `16` search vault: a box turned a quarter turn.
+    fn turned_volume() -> QuestVolume {
+        QuestVolume {
+            tag: "TriggerVol_16_SearchVault".to_owned(),
+            shape: Geometry::Box {
+                half_extents: [3.0, 4.0, 0.5],
+            },
+            place: [
+                [0.0, -1.0, 0.0, 100.0],
+                [1.0, 0.0, 0.0, 200.0],
+                [0.0, 0.0, 1.0, 30.0],
+            ],
+        }
+    }
+
+    #[test]
+    fn a_stated_body_is_found_by_where_it_is_in_the_level() {
+        let level = sample();
+        assert_eq!(level.stands_of(BodySource::Level(0)), None);
+        assert_eq!(
+            level.stands_of(BodySource::AiOnly(0)),
+            Some(Stands {
+                entity: WATCHTOWER,
+                state: SliceState::Depleted
+            })
+        );
+        assert_eq!(
+            level.stated_bodies_for(QueryFilter::Ai),
+            [(level.ai_bodies[0], Some(level.stated[0]))]
+        );
     }
 
     #[test]
@@ -850,11 +944,20 @@ mod tests {
         assert_eq!(level.entity_of(1), None, "a body of no entity");
     }
 
+    /// The bodies of `filter` in `level`, without their states.
+    fn bodies_for(level: &LevelCollision, filter: QueryFilter) -> Vec<Body> {
+        level
+            .stated_bodies_for(filter)
+            .into_iter()
+            .map(|(body, _)| body)
+            .collect()
+    }
+
     #[test]
     fn the_mobs_bodies_leave_out_the_player_only_ones_and_add_their_own() {
         let level = sample();
-        assert_eq!(level.bodies_for(QueryFilter::Player), level.bodies);
-        assert_eq!(level.bodies_for(QueryFilter::Ai), level.ai_bodies);
+        assert_eq!(bodies_for(&level, QueryFilter::Player), level.bodies);
+        assert_eq!(bodies_for(&level, QueryFilter::Ai), level.ai_bodies);
     }
 
     #[test]
@@ -884,7 +987,7 @@ mod tests {
             "body 0 blocks only the players"
         );
         assert_eq!(
-            level.bodies_for(QueryFilter::Ai),
+            bodies_for(&level, QueryFilter::Ai),
             [level.bodies[1], level.bodies[2], level.ai_bodies[0]]
         );
     }
@@ -925,7 +1028,7 @@ mod tests {
 
     #[test]
     fn a_quest_volume_holds_the_points_of_its_turned_box() {
-        let volume = &sample().volumes[0];
+        let volume = turned_volume();
         assert!(volume.contains([100.0, 200.0, 30.0]), "its centre");
         assert!(
             volume.contains([103.9, 202.9, 30.4]),
@@ -978,7 +1081,7 @@ mod tests {
 
     #[test]
     fn a_turned_box_volume_holds_a_body_along_its_turn() {
-        let turned = &sample().volumes[0];
+        let turned = turned_volume();
         let holds = |x: f32, y: f32| turned.holds_body([x, y, 30.0], BODY.0, BODY.1);
         assert!(holds(104.3, 200.0), "4 m along world x is its y side");
         assert!(!holds(104.5, 200.0));

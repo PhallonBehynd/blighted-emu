@@ -1,0 +1,7 @@
+schema = 1
+kind = "loot_table"
+action = "add"
+id = "PW_Runeglass4"
+base = "ReekwaterRandPerkItem"
+and_or = "OR"
+item = { 1 = "Runeglass_Gem_Moonstone_Mana", 2 = "Runeglass_Gem_Moonstone_Fire", 3 = "Runeglass_Gem_Moonstone_Ice", 4 = "Runeglass_Gem_Moonstone_Void", 5 = "Runeglass_Gem_Moonstone_Lightning", 6 = "Runeglass_Gem_Moonstone_Nature", 7 = "Runeglass_Gem_Moonstone_Arcane", 8 = "Runeglass_Gem_Moonstone_Melee", 9 = "Runeglass_Gem_Moonstone_Ranged", 10 = "Runeglass_Gem_Onyx_Heal", 11 = "Runeglass_Gem_Onyx_Stamina", 12 = "Runeglass_Gem_Onyx_Mana", 13 = "Runeglass_Gem_Onyx_Fire", 14 = "Runeglass_Gem_Onyx_Ice", 15 = "Runeglass_Gem_Onyx_Void", 16 = "Runeglass_Gem_Onyx_Lightning", 17 = "Runeglass_Gem_Onyx_Nature", 18 = "Runeglass_Gem_Onyx_Arcane", 19 = "Runeglass_Gem_Onyx_Melee", 20 = "Runeglass_Gem_Onyx_Ranged", 21 = "Runeglass_Gem_Opal_Heal", 22 = "Runeglass_Gem_Opal_Stamina", 23 = "Runeglass_Gem_Opal_Mana", 24 = "Runeglass_Gem_Opal_Fire", 25 = "Runeglass_Gem_Opal_Ice", 26 = "Runeglass_Gem_Opal_Void", 27 = "Runeglass_Gem_Opal_Lightning", 28 = "Runeglass_Gem_Opal_Nature", 29 = "Runeglass_Gem_Opal_Arcane", 30 = "Runeglass_Gem_Opal_Melee" }
