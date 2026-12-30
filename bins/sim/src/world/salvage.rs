@@ -74,8 +74,12 @@ fn rarity_taken(rarities: u8, rarity: u32) -> bool {
 
 /// The item class of a box, cache or vial that is opened.
 const CONTAINER_CLASS: &str = "LootContainer";
-/// The most containers of one stack opened at once; the others stay closed.
-const CONTAINERS_AT_ONCE: u32 = 500;
+/// The most containers of one stack opened at once; the others stay closed. The client's slider
+/// ends there too (`charms/openmany.py`). Live 2026-12-30: 300 gear caches at once held the client
+/// of a player for more than a minute, the server was done in 0.1 s (user: 50).
+const CONTAINERS_AT_ONCE: u32 = 50;
+/// The chat line for a player who asked for more.
+const REST_STAYS_CLOSED: &str = "You can open 50 at a time. The rest stay closed in your bag.";
 /// The free places kept for what the next container may hold (a charm box: ten stacks).
 const ROOM_FOR_ONE_MORE: usize = 12;
 
@@ -230,6 +234,7 @@ impl SimWorld {
         };
         let mut items = Vec::new();
         let mut hints = BTreeMap::new();
+        let asked = quantity;
         let (mut quantity, mut gained) = (0, BTreeMap::new());
         while quantity < wanted {
             quantity += 1;
@@ -289,6 +294,12 @@ impl SimWorld {
         });
         if taken != Some(true) {
             return Err(SalvageRefusal::Quantity);
+        }
+        if asked > wanted
+            && let Some(player) = self.world.get::<Player>(entity)
+        {
+            let character = player.character;
+            self.queue_system_lines(vec![character], vec![REST_STAYS_CLOSED.to_owned()]);
         }
         self.send_loot_limits(number, LimitsSent::Changed);
         tracing::debug!(player = number, item = %item_id, quantity, ?items, "salvaged");
@@ -739,6 +750,46 @@ mod tests {
             assert_eq!(others.count(), 0, "{id}: nothing else");
             println!("{opened} of {id} opened");
         }
+    }
+
+    /// Of 300 caches asked for at once, 50 open and the others stay closed.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn of_300_caches_50_open_and_the_rest_stay_closed() {
+        const BOX: &str = "ReekwaterRandPerkItemCache";
+        const HELD: u32 = 300;
+        const OPENED: u32 = 50;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let (mut world, entity) = admitted(content(), AchievementRules::default());
+        let content = Arc::make_mut(&mut world.content);
+        content.kits = nw_content::starter::StarterKits::from_tables(tables);
+        content.loot = nw_content::loot::LootTables::from_tables(tables);
+        content.salvage = Salvage::from_tables(tables);
+        content.item_rolls = nw_content::item_rolls::ItemRolls::from_tables(tables);
+        let kits = content.kits.clone();
+        let item = kits.item(BOX).expect("box");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        let gear = player.gear.as_mut().expect("gear");
+        assert!(gear.add(item, HELD, ItemReason::GmGive));
+        let target = SalvageTarget {
+            bag_slot: slot_of(gear, BOX).expect("slot"),
+            instance: None,
+            quantity: Some(HELD),
+        };
+        world.salvage(entity, PLAYER, &[target], NOW);
+        let player = world.world.get::<Player>(entity).expect("player");
+        let gear = player.gear.as_ref().expect("gear");
+        assert_eq!(gear.bag_count(BOX), HELD - OPENED);
+        let charms: u32 = gear
+            .bag_stacks()
+            .iter()
+            .filter(|(_, item, _, _)| item.starts_with("PerkCharm_"))
+            .filter_map(|(slot, _, _, _)| gear.bag_item(*slot))
+            .map(|(_, item)| item.quantity)
+            .sum();
+        assert_eq!(charms, 10 * OPENED, "ten of each opened box");
     }
 
     /// A stack of boxes opened with a nearly full bag: only as many as fit, nothing on the ground.

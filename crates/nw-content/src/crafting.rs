@@ -151,6 +151,11 @@ pub struct RecipeDetails {
     pub skips_item: bool,
 }
 
+/// The two artifact offers of the Well of Fortune. Here they sell the charms of the artifact, of
+/// which a player can use more than one, so the game's one purchase per character is off (user
+/// 2026-12-30). The client's pack has the same rule (`charms/wells.py`).
+const SOLD_AGAIN: [&str; 2] = ["DoubloonApexArtifact", "DoubloonAntiqueArtifact"];
+
 impl RecipeDetails {
     /// Whether a player who has the achievements `has` may craft it: it has the required one,
     /// not the hiding one, and not the one a craft unlocks when that blocks a recraft.
@@ -381,7 +386,8 @@ impl Recipes {
                         unlocks: filled(&row.unlocked_achievement_id),
                         unlock_blocks_recraft: row
                             .unlocked_achievement_blocks_recrafting
-                            .unwrap_or_default(),
+                            .unwrap_or_default()
+                            && !SOLD_AGAIN.contains(&row.recipe_id.as_str()),
                         first_craft_achievement: filled(&row.first_craft_achievement_id),
                         cooldown: RecipeCooldown::from_cells(
                             row.cooldown_seconds,

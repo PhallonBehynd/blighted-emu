@@ -2676,6 +2676,78 @@ mod tests {
         );
     }
 
+    /// The Well of Fortune of the Cutlass Keys sells two artifacts, which do not exist here (user
+    /// 2026-12-26): each gives the charms of both its effects for its 6,000 doubloons, as often as
+    /// a player likes (user 2026-12-30). The client's pack names the same pairs (`charms/wells.py`). Skipped without the
+    /// design files of the charms.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_well_of_fortune_gives_the_charms_its_offers_name() {
+        const COIN: &str = "CK_PVEResource_DoubloonToken";
+        const PRICE: u32 = 6_000;
+        const OFFERS: [(&str, [&str; 2], &str); 2] = [
+            (
+                "DoubloonApexArtifact",
+                ["ACharm_Survive", "ACharm_DarkReinforced"],
+                "Artifact_Set2_HeavyChest",
+            ),
+            (
+                "DoubloonAntiqueArtifact",
+                ["ACharm_GhostlyEmbrace", "ACharm_GhoulsTouch"],
+                "Artifact_Set2_MediumHands",
+            ),
+        ];
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let item_rolls = nw_content::item_rolls::ItemRolls::from_tables(tables);
+        let artifact_charms = item_rolls.artifact_charms();
+        if artifact_charms.is_empty() {
+            return;
+        }
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            recipes: Recipes::from_tables(tables),
+            progression: Progression::of_tables(tables),
+            kits: gear::tests::kits_with(&[]),
+            item_rolls,
+            artifact_charms,
+            ..PlayerContent::default()
+        });
+        let mut admit = admit_at(NUMBER, 0.0, true);
+        admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.by_connection[&connection(NUMBER)];
+        Arc::make_mut(&mut world.content).kits =
+            nw_content::starter::StarterKits::from_tables(tables);
+        world.achievement_rules = super::super::level_flow::AchievementRules::of(
+            &nw_content::achievements::AchievementIndexes::from_tables(tables),
+            &[],
+        );
+        let content = Arc::clone(&world.content);
+        for (recipe, charms, artifact) in OFFERS {
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.station = Some("Specialty_DoubloonShop1".to_owned());
+                let row = content.kits.item(COIN).expect("the coin");
+                let gear = player.gear.as_mut().expect("gear");
+                assert!(gear.add(row, 2 * PRICE, ItemReason::GmGive));
+            }
+            let had = bag_count(&world, entity, COIN);
+            for _ in 0..2 {
+                let crc = lowercase_crc32(recipe);
+                world.craft(entity, NUMBER, crc, 1, 0, &[], &CraftChoice::default(), NOW);
+                world.crafts_due(NOW + CRAFT_MS);
+            }
+            let paid = had - bag_count(&world, entity, COIN);
+            assert_eq!(paid, 2 * PRICE, "{recipe}: two purchases");
+            for charm in charms {
+                assert_eq!(bag_count(&world, entity, charm), 2, "{recipe}: {charm}");
+            }
+            assert_eq!(bag_count(&world, entity, artifact), 0, "{recipe}");
+        }
+    }
+
     /// Every charm made from an artifact's effect (design files `ACharm_*`) comes out of the
     /// station with its matrix and its trade skill at 250, and not a rank lower or without the
     /// matrix; the matrix has a recipe itself. Skipped without those design files.

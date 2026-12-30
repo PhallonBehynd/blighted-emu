@@ -159,3 +159,4 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
 - The last rank of each faction armory sells the arcana cards The Hermit and Echo in place of two gypsum orbs; the third orb offer gives three.
 - Every tick: dead bodies, encounter roots, object solids, timed slices, the boss rotation and worn perks are read only where
   something changed. The live program is built for x86-64-v3 with whole-program optimisation and a measured profile.
+- The Well of Fortune sells the charms of its two artifacts, as often as a player likes; at most 50 containers of a stack open at once.
