@@ -387,21 +387,37 @@ impl SimWorld {
         let answer = gather_answer(number, request, LORE_ACCEPTED, name);
         send_now(&mut self.combat_messages, &player.connection, &[answer]);
         let achievement = note.achievement.clone();
+        drop(player);
+        self.add_lore_page(entity, number, &achievement, now_ms);
+    }
+
+    /// The journal page of achievement `achievement` goes to player `entity` (`number`), found
+    /// in the world or bought.
+    pub(super) fn add_lore_page(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        achievement: &str,
+        now_ms: u64,
+    ) {
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
         let first_read = !player
             .flow
-            .has_achievement(&self.achievement_rules, &achievement);
+            .has_achievement(&self.achievement_rules, achievement);
         player
             .flow
-            .set_achievement(&self.achievement_rules, &achievement);
+            .set_achievement(&self.achievement_rules, achievement);
         tracing::info!(player = number, %achievement, first_read, "lore read");
         self.mark_quests_unsaved(number);
-        self.quest_event(number, Event::AchievementSet(&achievement), now_ms);
+        self.quest_event(number, Event::AchievementSet(achievement), now_ms);
         // The first read fires the note's game event: its experience and standing (Inferred
         // from the achievement row's `GameEventID`; a note read again gives nothing more).
         if first_read
             && let Some(event) = self
                 .achievement_rules
-                .game_event(&achievement)
+                .game_event(achievement)
                 .map(str::to_owned)
         {
             self.fire_game_event(number, &event, now_ms);

@@ -1891,10 +1891,19 @@ impl SimWorld {
             });
         let (offer, priced) = match priced {
             Ok(found) => found,
-            Err(refusal) => return shop_refused(call.conversion, refusal),
+            Err(refusal) => {
+                if matches!(refusal, ShopRefusal::AlreadyOwned)
+                    && self.sells_lore_page(call.conversion)
+                    && let Some(player) = self.world.get::<Player>(entity)
+                {
+                    let character = player.character;
+                    self.queue_system_lines(vec![character], vec![PAGE_OWNED.to_owned()]);
+                }
+                return shop_refused(call.conversion, refusal);
+            }
         };
         let Some(cooldown_ms) = offer.cooldown_ms else {
-            self.pay_purchase(entity, priced);
+            self.pay_purchase(entity, priced, now_ms);
             count_call("shop", true);
             return;
         };
@@ -1946,7 +1955,7 @@ impl SimWorld {
         };
         match priced {
             Ok((entity, priced)) => {
-                self.pay_purchase(entity, priced);
+                self.pay_purchase(entity, priced, claim.now_ms);
                 // Its client gets the whole `gencds` again with the next bundle: our choice,
                 // retail's answer to a purchase with a cooldown is Unknown.
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -2064,8 +2073,18 @@ impl SimWorld {
         })
     }
 
-    /// Carries out a priced purchase of player `entity`.
-    fn pay_purchase(&mut self, entity: Entity, priced: PricedPurchase) {
+    /// Whether the offer of CRC-32 `conversion` sells a page of the journal (an arcana card).
+    fn sells_lore_page(&self, conversion: u32) -> bool {
+        self.content
+            .shops
+            .by_crc(conversion)
+            .and_then(|offer| offer.achievement.as_deref())
+            .is_some_and(|id| self.content.lore_notes.unlocking(id).is_some())
+    }
+
+    /// Carries out a priced purchase of player `entity`. A page of the journal counts as found
+    /// and the buyer is told, as no item shows it.
+    fn pay_purchase(&mut self, entity: Entity, priced: PricedPurchase, now_ms: u64) {
         let rules = &self.achievement_rules;
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
@@ -2077,9 +2096,17 @@ impl SimWorld {
         for (mastery, left) in &priced.points {
             player.masteries.set_balance(mastery, *left);
         }
-        if let Some(achievement) = &priced.achievement {
+        let Some(achievement) = &priced.achievement else {
+            return;
+        };
+        if self.content.lore_notes.unlocking(achievement).is_none() {
             player.flow.set_achievement(rules, achievement);
+            return;
         }
+        let (number, character) = (player.number, player.character);
+        drop(player);
+        self.add_lore_page(entity, number, achievement, now_ms);
+        self.queue_system_lines(vec![character], vec![PAGE_BOUGHT.to_owned()]);
     }
 
     /// Answers a season call in the retail answer form, once the season pass carried it out or
@@ -2728,6 +2755,11 @@ fn record_shop_purchase(
     }
 }
 
+/// Told to the buyer of an arcana card.
+const PAGE_BOUGHT: &str = "The arcana card is now in your journal.";
+/// Told to a player who buys an arcana card again; nothing is paid.
+const PAGE_OWNED: &str = "You already have this arcana card. You did not pay anything.";
+
 /// Logs and counts a refused shop purchase of offer `conversion`.
 fn shop_refused(conversion: u32, refusal: ShopRefusal) {
     count_call("shop", false);
@@ -3098,6 +3130,39 @@ pub(super) mod tests {
         world.shop_purchase(entity, &purchase("Paid", 1), NOW);
         world.shop_purchase(entity, &purchase("Ranked", 1), NOW);
         assert_eq!(wallet(&world, entity), (COINS, TOKENS_HELD));
+    }
+
+    #[test]
+    fn a_bought_arcana_card_is_found_once_and_never_paid_twice() {
+        const CARD: &str = "Lore_unlock_Topic_17_Nighthaven_Title_03_10";
+        let (mut world, entity) = shop_world(&[ItemCurrencyConversionData {
+            item_id: Some("GypsumOrb".to_owned()),
+            item_qty: Some(1),
+            ..offer_row("S_GypsumOrb4")
+        }]);
+        let title = "@Topic_17_Nighthaven_Title_03_10";
+        let note = nw_content::lore::LoreNote::of("Card", title, Some(CARD));
+        Arc::get_mut(&mut world.content)
+            .expect("content")
+            .lore_notes = crate::player_content::LoreNotes::build([note]);
+        world.achievement_rules = crate::world::level_flow::AchievementRules::of(
+            &nw_content::achievements::AchievementIndexes::build([(CARD.to_owned(), 1)]),
+            &[],
+        );
+        let has = |world: &SimWorld| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.flow.has_achievement(&world.achievement_rules, CARD)
+        };
+        assert!(!has(&world));
+        world.shop_purchase(entity, &purchase("S_GypsumOrb4", 1), NOW);
+        assert!(has(&world), "the page is in the journal");
+        assert_eq!(wallet(&world, entity), (700, 30));
+        world.shop_purchase(entity, &purchase("S_GypsumOrb4", 1), NOW);
+        assert_eq!(
+            wallet(&world, entity),
+            (700, 30),
+            "a second one costs nothing"
+        );
     }
 
     #[test]

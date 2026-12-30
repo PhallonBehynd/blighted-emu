@@ -13,6 +13,10 @@
 //! mounts). A row with an `EntitlementId` needs a paid entitlement, which this server never
 //! grants. `BuyProgression3Id` and `BuyProgression3Cost` are empty in every row of the client
 //! data, and no row is `Sold`.
+//!
+//! Rule of this server (2026-12-30): two arcana cards of Nighthaven lie only in places this
+//! server does not run, so the last rank of each faction's armory sells them in place of two of
+//! its three gypsum orbs ([`server_offer`]); the third orb offer gives three.
 
 use std::collections::HashMap;
 
@@ -23,6 +27,37 @@ use crate::generated::ItemCurrencyConversionData;
 
 /// Milliseconds per second: cooldowns are whole seconds.
 const MS_PER_SECOND: u64 = 1_000;
+
+/// The faction armories, as their `ConversionID`s start.
+const ARMORIES: [&str; 3] = ["M", "C", "S"];
+/// The orb offers of an armory's last rank that sell an arcana card here, with the achievement
+/// of the card's journal page: The Hermit and Echo.
+const CARD_OFFERS: [(&str, &str); 2] = [
+    ("GypsumOrb4", "Lore_unlock_Topic_17_Nighthaven_Title_03_10"),
+    ("GypsumOrb5", "Lore_unlock_Topic_17_Nighthaven_Title_03_23"),
+];
+/// The orb offer of an armory's last rank that stays, and how many orbs it gives here.
+const ORB_OFFER: (&str, u32) = ("GypsumOrb3", 3);
+
+/// `offer` as this server sells it. Price, rank and cooldown stay those of the row; a card is
+/// its journal page and no item of the bag.
+fn server_offer(mut offer: ShopOffer) -> ShopOffer {
+    let Some((armory, orb)) = offer.conversion_id.split_once('_') else {
+        return offer;
+    };
+    if !ARMORIES.contains(&armory) {
+        return offer;
+    }
+    if let Some((_, card)) = CARD_OFFERS.iter().find(|(id, _)| *id == orb) {
+        offer.item = None;
+        offer.achievement = Some((*card).to_owned());
+    } else if orb == ORB_OFFER.0
+        && let Some((_, quantity)) = &mut offer.item
+    {
+        *quantity = ORB_OFFER.1;
+    }
+    offer
+}
 
 /// A cost in points of one categorical progression.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +184,7 @@ impl ShopCatalog {
             offers: rows
                 .into_iter()
                 .filter_map(ShopOffer::of)
+                .map(server_offer)
                 .map(|offer| (lowercase_crc32(&offer.conversion_id), offer))
                 .collect(),
         }
@@ -220,6 +256,40 @@ mod tests {
             sell_currency_cost: None,
             sold: 0,
         }
+    }
+
+    #[test]
+    fn the_armories_sell_two_arcana_cards_and_three_orbs_at_once() {
+        let orb = |id: &str| ItemCurrencyConversionData {
+            buy_categorical_progression_cost: Some(10_000),
+            categorical_progression_id: Some("SyndicateTokens".to_owned()),
+            item_id: Some("GypsumOrb".to_owned()),
+            item_qty: Some(1),
+            ..row(id)
+        };
+        let ids = [
+            "S_GypsumOrb2",
+            "S_GypsumOrb3",
+            "C_GypsumOrb4",
+            "M_GypsumOrb5",
+            "X_GypsumOrb4",
+        ];
+        let shops = ShopCatalog::of(&ids.map(orb));
+        let offer = |id: &str| shops.by_crc(lowercase_crc32(id)).expect("offer");
+        let orbs = |count| Some(("GypsumOrb".to_owned(), count));
+        assert_eq!(offer("S_GypsumOrb2").item, orbs(1), "the rank below");
+        assert_eq!(offer("S_GypsumOrb3").item, orbs(3));
+        assert_eq!(offer("X_GypsumOrb4").item, orbs(1), "no armory");
+        for (id, card) in [("C_GypsumOrb4", "10"), ("M_GypsumOrb5", "23")] {
+            let page = format!("Lore_unlock_Topic_17_Nighthaven_Title_03_{card}");
+            assert_eq!(offer(id).achievement, Some(page));
+            assert_eq!(offer(id).item, None);
+        }
+        assert!(
+            shops
+                .offers()
+                .all(|offer| offer.progression_costs[0].points == 10_000)
+        );
     }
 
     /// The client rows of the captured purchases: the stable's horse (`Mount-quest`), a war camp
