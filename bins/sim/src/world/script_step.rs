@@ -1470,7 +1470,7 @@ impl SimWorld {
             interaction,
             // A share of some tenths.
             #[allow(clippy::cast_possible_truncation)]
-            encumbrance: self.encumbrance_share(entity) as f32,
+            encumbrance: self.ticks_encumbrance_share(entity) as f32,
             // off with no gather (`FUN_142c627e0`): the script opens the inventory only then
             gathering_item_valid: gather.is_some_and(|gather| {
                 let wears = |slot| gear.is_some_and(|gear| gear.worn_item(slot).is_some());

@@ -25,6 +25,7 @@ use super::gear::{Gear, HandMove};
 use super::hit_reaction::ReactionCount;
 use super::script_events::ScriptBatch;
 use super::script_step::{self, BodyRun, RecordFacts, WorldFacts};
+use super::travel::FULL_ENCUMBRANCE;
 use super::{
     Body, HandWeapon, INPUT_TIME_KEPT_S, InputOutcome, MAX_INPUT_FRAME_S, MoveError,
     OWN_STATE_LEAD_RETAIL, Placement, Player, SharedSolids, SimWorld, WorldSettings, anti_cheat,
@@ -439,7 +440,7 @@ impl SimWorld {
             characters,
             around: self.script_world(entity)?,
             vitals: *self.world.get::<Vitals>(entity)?,
-            encumbered: self.encumbered(entity),
+            encumbered: self.ticks_encumbrance_share(entity) > FULL_ENCUMBRANCE,
             // The key whose input holds the block or aim pace ([`RightClick::of`]).
             right_click: RightClick::of(self.hand_stance(entity)),
         })

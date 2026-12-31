@@ -177,3 +177,4 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
 - Other players see a rider's mount for the whole ride: bit 0 of `mountRemoteFlags` says that the player is mounted, not that it dashes.
 - A player who falls through a known gap between two rocks of the open world is put back on the surface (`GROUND_GAPS`).
 - The trading post lists every storage of a player: the client's one-town storage limit no longer stops an order; refused orders are logged.
+- The inputs of all players run side by side: they wait until every player has one, at most until a few milliseconds before the next tick (`input_gather.rs`); an input reads the bag weight share of the last tick instead of working it out again.

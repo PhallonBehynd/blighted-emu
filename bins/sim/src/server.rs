@@ -92,6 +92,7 @@ use uuid::Uuid;
 use crate::combat::{AttackOutcome, AttackRefusal, CombatSettings, RemoteHit};
 use crate::forward::{Forward, ForwardTable};
 use crate::gateways::GatewayTracker;
+use crate::input_gather::{InputGather, Waiting};
 use crate::instance_link::InstanceLink;
 use crate::load_gate::{LoadGate, LoadGateConfig};
 use crate::login::WorldIds;
@@ -569,6 +570,8 @@ struct Loop {
     pending_forwards: BTreeMap<BusId, Vec<SimInput>>,
     /// The inputs that wait for the loop.
     waiting_inputs: TurnQueue<ConnectionRef, WaitingInput>,
+    /// How long they wait for each other.
+    input_gather: InputGather,
     /// Connections with a direct input since they came here.
     direct: HashSet<ConnectionRef>,
     ghosts: Publisher<Ghosts>,
@@ -699,6 +702,7 @@ pub async fn serve(
         last_tick_us: 0,
         pending_forwards: BTreeMap::new(),
         waiting_inputs: TurnQueue::default(),
+        input_gather: InputGather::default(),
         direct: HashSet::new(),
         ghosts: Publisher::start(bus.clone(), SIM_QUEUE),
         ghost_round: 0,
@@ -807,10 +811,15 @@ pub async fn serve(
                     Err(error) => tracing::warn!(%error, "bad input batch"),
                 }
             }
-            state.run_inputs();
         });
-        // While inputs wait, the tick does not take its chance among the branches below.
-        let inputs_wait = !state.waiting_inputs.is_empty();
+        // The inputs of several players run side by side when they run together.
+        let held_until_us = state.hold_inputs_until(clock.next_deadline_us());
+        if held_until_us.is_none() {
+            times.time(LoopPart::Inputs, || state.run_inputs());
+        }
+        // While inputs wait for the loop, the tick does not take its chance among the branches
+        // below.
+        let inputs_wait = held_until_us.is_none() && !state.waiting_inputs.is_empty();
         if inputs_wait {
             state.tick(&mut clock, &mut times, &mut tail);
         }
@@ -821,6 +830,9 @@ pub async fn serve(
         );
         tokio::select! {
             () = std::future::ready(()), if inputs_wait => {}
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                state.started + Duration::from_micros(held_until_us.unwrap_or_default()),
+            )), if held_until_us.is_some() => {}
             () = &mut shutdown => break,
             Some(admit) = inbox.admits.next() => times.time(LoopPart::Admits, || match admit {
                 Ok(admit) => state.admit(admit),
@@ -1171,9 +1183,27 @@ impl Loop {
         });
     }
 
+    /// Until when the waiting inputs wait for those of the other players ([`InputGather`]), us
+    /// after the start; `None` when they run now.
+    fn hold_inputs_until(&self, tick_us: u64) -> Option<u64> {
+        if self.waiting_inputs.is_empty() {
+            return None;
+        }
+        let now_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let waiting = Waiting {
+            clients: self.waiting_inputs.clients(),
+            most_of_one: self.waiting_inputs.most_of_one(),
+            players: self.world.players(),
+        };
+        self.input_gather.hold_until(now_us, tick_us, waiting)
+    }
+
     /// Works off the waiting inputs, the clients in turn, for [`INPUT_SHARE`]. The input messages
     /// run in batches ([`SimWorld::client_inputs`]).
     fn run_inputs(&mut self) {
+        if self.waiting_inputs.is_empty() {
+            return;
+        }
         let started = Instant::now();
         while started.elapsed() < INPUT_SHARE && !self.waiting_inputs.is_empty() {
             let batch = self.next_batch(started);
@@ -1187,6 +1217,8 @@ impl Loop {
             let now_ms = self.now_ms();
             run_client_inputs(&mut self.world, &inputs, now_ms);
         }
+        self.input_gather
+            .ran(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
     }
 
     /// The input messages of the next clients in turn, at most one of each, with when each came

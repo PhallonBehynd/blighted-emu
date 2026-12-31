@@ -202,7 +202,7 @@ const CAPITAL_USE_REACH_M: f32 = 50.0;
 const HOUSE_ROOMS_M: f32 = 15.0;
 const HOUSE_FLOORS_M: f32 = 9.0;
 /// The bag weight share of a bag exactly at the encumbrance limit.
-const FULL_ENCUMBRANCE: f64 = 1.0;
+pub(super) const FULL_ENCUMBRANCE: f64 = 1.0;
 /// The decoration result of a done change (`eHousingDecorationResult_Success`, retail 0).
 const DECORATION_SUCCESS: u8 = 0;
 /// `eHousingDecorationResult_NotOwner` (the client's enum order, Inferred from success 0).
@@ -1202,6 +1202,11 @@ impl SimWorld {
     /// attribute thresholds ([`nw_content::equip_load::EquipLoads::bag_weight`]; Strength 150
     /// "-10% weight of mined items", Focus 150 "-10% in carry weight of fish").
     fn bag_load(&self, entity: Entity) -> f64 {
+        self.bag_load_with(entity, &self.attribute_effects(entity))
+    }
+
+    /// [`Self::bag_load`] with the effects `attribute_effects` of its attribute thresholds.
+    fn bag_load_with(&self, entity: Entity, attribute_effects: &[&str]) -> f64 {
         let Some(player) = self.world.get::<Player>(entity) else {
             return 0.0;
         };
@@ -1211,8 +1216,8 @@ impl SimWorld {
         let rules = &self.content.status_effects;
         let mut weight_mods = player.status_effects.item_weight_mods(rules);
         weight_mods.extend(
-            self.attribute_effects(entity)
-                .into_iter()
+            attribute_effects
+                .iter()
                 .filter_map(|effect| rules.by_id(effect))
                 .flat_map(|rule| rule.item_weight_mods.iter().cloned()),
         );
@@ -1227,9 +1232,10 @@ impl SimWorld {
     /// The encumbrance limit of player `entity`: the player container's `EncumbranceBaseMax`
     /// plus its carry bonus ([`Self::carry_bonus`]). `None` without the player row of
     /// `EncumbranceData`.
+    #[cfg(test)]
     fn encumbrance_limit(&self, entity: Entity) -> Option<f64> {
         let base = self.content.travel.encumbrance_max?;
-        Some(base + self.carry_bonus(entity))
+        Some(base + self.carry_bonus(entity, &self.attribute_effects(entity)))
     }
 
     /// The weight player `entity` carries above the base limit: the `Encumbrance` of its held
@@ -1237,7 +1243,7 @@ impl SimWorld {
     /// encumbrance": `ATB_Str_Bonus_50_2_Effect` 250; Inferred: the units are a tenth of the
     /// shown weight), and the carry weight of its worn bags and their perks
     /// ([`nw_content::carry_bonus`]; Observed: retail's own bag state holds the sum).
-    fn carry_bonus(&self, entity: Entity) -> f64 {
+    fn carry_bonus(&self, entity: Entity, attribute_effects: &[&str]) -> f64 {
         let rules = &self.content.status_effects;
         let (effects, worn) = self.world.get::<Player>(entity).map_or((0.0, 0), |player| {
             (
@@ -1248,7 +1254,12 @@ impl SimWorld {
                     .map_or(0, |gear| gear.carry_weight(&self.content.carry_bonuses)),
             )
         });
-        effects + self.attribute_effect_sum(entity, |rule| rule.encumbrance) + f64::from(worn)
+        let of_attributes: f64 = attribute_effects
+            .iter()
+            .filter_map(|effect| rules.by_id(effect))
+            .map(|rule| rule.encumbrance)
+            .sum();
+        effects + of_attributes + f64::from(worn)
     }
 
     /// Sets the carry bonus of every player's gear, which its own bag state shows, and the share
@@ -1259,8 +1270,14 @@ impl SimWorld {
         for entity in players {
             // Weights of a few thousand, never below 0 (no effect takes encumbrance away).
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let bonus = self.carry_bonus(entity).max(0.0).floor() as u32;
-            let bag_share = self.encumbrance_share(entity);
+            let (bonus, bag_share) = {
+                let effects = self.attribute_effects(entity);
+                let bonus = self.carry_bonus(entity, &effects);
+                let share = self.content.travel.encumbrance_max.map_or(0.0, |base| {
+                    self.bag_load_with(entity, &effects) / (base + bonus)
+                });
+                (bonus.max(0.0).floor() as u32, share)
+            };
             if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                 player.status_effects.bag_share = bag_share;
                 let shown_level = self.content.progression.shown_level_of(player.experience);
@@ -1276,8 +1293,19 @@ impl SimWorld {
     /// The weight of the bag of `entity` as a share of the player's encumbrance limit; 0
     /// without the limit (the `IfEncumbered` test of its action lists).
     pub(super) fn encumbrance_share(&self, entity: Entity) -> f64 {
-        self.encumbrance_limit(entity)
-            .map_or(0.0, |limit| self.bag_load(entity) / limit)
+        let Some(base) = self.content.travel.encumbrance_max else {
+            return 0.0;
+        };
+        let effects = self.attribute_effects(entity);
+        self.bag_load_with(entity, &effects) / (base + self.carry_bonus(entity, &effects))
+    }
+
+    /// [`Self::encumbrance_share`] as the last tick found it: the inputs read this one, since the
+    /// abilities behind it are too many to go through for each (live 2026-12-31: 2 ms an input).
+    pub(super) fn ticks_encumbrance_share(&self, entity: Entity) -> f64 {
+        self.world
+            .get::<Player>(entity)
+            .map_or(0.0, |player| player.status_effects.bag_share)
     }
 
     /// Whether the bag of `entity` weighs more than the player's encumbrance limit

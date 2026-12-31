@@ -57,6 +57,22 @@ impl<K: PartialEq + Clone, T> TurnQueue<K, T> {
         Some((client, work))
     }
 
+    /// The clients with work.
+    #[must_use]
+    pub fn clients(&self) -> usize {
+        self.clients.len()
+    }
+
+    /// The work of the client with the most.
+    #[must_use]
+    pub fn most_of_one(&self) -> usize {
+        self.clients
+            .iter()
+            .map(|(_, work)| work.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Whether no work waits.
     #[must_use]
     pub fn is_empty(&self) -> bool {

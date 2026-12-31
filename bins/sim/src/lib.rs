@@ -10,6 +10,7 @@ pub mod config;
 pub mod forward;
 pub mod gameplay;
 pub mod gateways;
+mod input_gather;
 pub mod instance_link;
 pub mod invite_rules;
 pub mod load_gate;
