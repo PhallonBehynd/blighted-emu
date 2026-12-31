@@ -2501,7 +2501,22 @@ impl SimWorld {
         // A login of a character whose body stays takes it over: with the same entity number
         // (the director's release, [`Self::lingering_number`]) the viewers keep it and get
         // `playerConnected` 1 (Observed: 194 retail flips back with no stop and no new card).
+        // Their card names the raw id, so that stays the entity's.
         self.end_lingering(Some((admit.character, admit.entity)), now_ms);
+        let admitted = self.admit_arrival(admit, now_ms, server_time);
+        if admitted.is_err() && self.player_by_number(admit.entity).is_none() {
+            nw_messages::release_raw_id(self.raw_ids, admit.entity);
+        }
+        admitted
+    }
+
+    /// [`Self::admit`] once no staying body is in the way.
+    fn admit_arrival(
+        &mut self,
+        admit: &Admit,
+        now_ms: u64,
+        server_time: u64,
+    ) -> Result<Option<Outgoing>, WorldError> {
         let here = self
             .by_connection
             .get(&admit.connection)
@@ -3334,7 +3349,7 @@ impl SimWorld {
 
     /// Takes the staying bodies out of the world: those of the character or the entity number
     /// of `arrival` (its login takes it over) or, with none, those whose [`LINGER_MS`] ran out at
-    /// `now_ms`.
+    /// `now_ms`. The number of an arrival keeps its raw id: the viewers' cards name it.
     fn end_lingering(&mut self, arrival: Option<(Uuid, u64)>, now_ms: u64) {
         let ended: Vec<(ConnectionRef, Entity)> = self
             .world
@@ -3352,7 +3367,12 @@ impl SimWorld {
             .collect();
         for (connection, entity) in ended {
             self.left_connections.remove(&connection);
-            self.despawn_player(entity);
+            let number = self.world.get::<Player>(entity).map(|player| player.number);
+            if arrival.is_some_and(|(_, taken)| number == Some(taken)) {
+                self.despawn_body(entity);
+            } else {
+                self.despawn_player(entity);
+            }
         }
     }
 
@@ -3382,10 +3402,15 @@ impl SimWorld {
 
     /// Takes the body of player `entity` out of this world, with its raw id.
     fn despawn_player(&mut self, entity: Entity) {
-        self.note_gone_killer(entity);
         if let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) {
             nw_messages::release_raw_id(self.raw_ids, number);
         }
+        self.despawn_body(entity);
+    }
+
+    /// Takes the body of player `entity` out of this world; its raw id stays held.
+    fn despawn_body(&mut self, entity: Entity) {
+        self.note_gone_killer(entity);
         self.world.despawn(entity);
     }
 
@@ -13173,6 +13198,7 @@ pub(crate) mod tests {
         let back_at = NOW + OWN_CARD_DELAY_MS + TICK_MS;
         tick(&mut world, back_at);
         assert_eq!(world.lingering_number(first.character), Some(2));
+        let id_before = nw_messages::raw_id_of_entity(2);
         let again = Admit {
             connection: connection(NEW_CONNECTION),
             ..first
@@ -13187,6 +13213,12 @@ pub(crate) mod tests {
             "the viewer sees it come back"
         );
         assert!(stops_of(&back.messages, &viewer).is_empty(), "no stop");
+        assert_eq!(
+            nw_messages::raw_id_of_entity(2),
+            id_before,
+            "the card the viewers keep names it still"
+        );
+        assert!(nw_messages::holds_raw_id(world.raw_ids, 2));
         assert_eq!(world.lingering_number(again.character), None);
         assert!(!world.is_left(&connection(2)));
     }

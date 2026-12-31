@@ -23,6 +23,7 @@
 //! not revive a player (Inferred: the door waits for the downed player's own side).
 
 use bevy_ecs::entity::Entity;
+use nw_common::logging::PLAY_TARGET;
 use nw_messages::{InteractionEndedMsg, InteractionRequest, ServerMessage};
 
 use super::attack::Vitals;
@@ -75,7 +76,7 @@ impl SimWorld {
         };
         let answers = match self.revive(entity, &request) {
             Ok(target) => {
-                tracing::debug!(player = number, target, "player revived");
+                tracing::info!(target: PLAY_TARGET, player = number, revived = target, "player revived");
                 vec![
                     gather_answer(number, request, REVIVE_ACCEPTED, NO_NAME),
                     ServerMessage::InteractionEnded(InteractionEndedMsg {
@@ -87,7 +88,7 @@ impl SimWorld {
                 ]
             }
             Err(refusal) => {
-                tracing::debug!(player = number, ?refusal, "revive refused");
+                tracing::info!(target: PLAY_TARGET, player = number, ?refusal, "revive refused");
                 vec![gather_answer(number, request, REVIVE_REFUSED, NO_NAME)]
             }
         };
@@ -380,6 +381,36 @@ mod tests {
             (false, Some(NOW + 2_430), Some(2_430)),
             "retail NH-MSQ-5.1: b 2430"
         );
+    }
+
+    /// Live 2026-12-31: a player logged in again 31 s after it left. The others kept its card,
+    /// and none of their 40 revives in the next minutes named a player.
+    #[test]
+    fn a_player_back_from_a_short_logout_is_revived_by_the_id_on_its_old_card() {
+        /// Player numbers of this test only: the ids of a process are shared.
+        const FRIEND: u64 = 0x3f00_0000_0201;
+        const BACK: u64 = FRIEND + 1;
+        const BACK_CONNECTION: u64 = FRIEND + 2;
+        const AWAY_MS: u64 = 31_000;
+        let mut world = world();
+        join(&mut world, FRIEND, 0.0);
+        let first = crate::world::tests::admit_at(BACK, 2.0, true);
+        world.admit(&first, NOW, NOW).expect("login");
+        let on_the_card = revive_of(BACK);
+        world.leave(&connection(BACK)).expect("left");
+        let again = nw_bus::Admit {
+            connection: connection(BACK_CONNECTION),
+            ..first
+        };
+        let now_ms = NOW + AWAY_MS;
+        world.admit(&again, now_ms, now_ms).expect("login again");
+        let entity = world.player_by_number(BACK).expect("player");
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        vitals.spawned = true;
+        world.apply_hit(BACK, FRIEND, LETHAL, 0, now_ms);
+        let friend = world.player_by_number(FRIEND).expect("friend");
+        assert_eq!(world.revive(friend, &on_the_card), Ok(BACK));
+        assert_eq!(health(&mut world, BACK), REVIVED_HEALTH);
     }
 
     #[test]

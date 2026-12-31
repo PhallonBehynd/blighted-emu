@@ -2507,6 +2507,15 @@ impl SimWorld {
         let Some(entity) = self.player_by_number(number) else {
             return;
         };
+        // A dead or downed player drinks nothing: with health above 0 no revive would take it.
+        let gone = self
+            .world
+            .get::<Vitals>(entity)
+            .is_some_and(|vitals| vitals.health.is_dead());
+        if gone {
+            tracing::debug!(player = number, "drink: the player is down");
+            return;
+        }
         let worn = self
             .world
             .get::<Player>(entity)
@@ -12233,6 +12242,36 @@ pub(super) mod tests {
                 .map(|stack| stack.quantity)
                 .sum();
             assert_eq!(potions, left, "disabled: {disabled}");
+        }
+    }
+
+    /// A potion must not lift a downed or dead player's health: it would be neither up nor open to
+    /// a revive.
+    #[test]
+    fn a_downed_or_dead_player_drinks_no_potion() {
+        for downed in [true, false] {
+            let (mut world, entity) = potion_world(false);
+            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+            let all = vitals.health.max();
+            vitals.health.take(all);
+            if downed {
+                vitals.open_deaths_door(None, NOW);
+            } else {
+                vitals.dead_since_ms = Some(NOW);
+            }
+            let carried = |world: &SimWorld| -> u32 {
+                let player = world.world.get::<Player>(entity).expect("player");
+                let stacks = player.gear.as_ref().expect("gear").carried();
+                stacks
+                    .iter()
+                    .filter(|stack| stack.item_id == gear::tests::POTION)
+                    .map(|stack| stack.quantity)
+                    .sum()
+            };
+            world.drink(1, slot::QUICK_SLOT_1, NOW, SERVER_TIME);
+            let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+            assert!(vitals.health.is_dead(), "downed: {downed}");
+            assert_eq!(carried(&world), POTIONS, "none is used up");
         }
     }
 

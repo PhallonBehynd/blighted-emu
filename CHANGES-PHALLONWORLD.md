@@ -178,3 +178,4 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
 - A player who falls through a known gap between two rocks of the open world is put back on the surface (`GROUND_GAPS`).
 - The trading post lists every storage of a player: the client's one-town storage limit no longer stops an order; refused orders are logged.
 - The inputs of all players run side by side: they wait until every player has one, at most until a few milliseconds before the next tick (`input_gather.rs`); an input reads the bag weight share of the last tick instead of working it out again.
+- A player who logs in again within a minute of its logout keeps the raw id that the others' cards name, so they can revive it (`end_lingering`); a downed or dead player drinks no potion.
