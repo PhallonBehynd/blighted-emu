@@ -90,6 +90,17 @@ pub struct ChartRules {
     area_territories: HashMap<u32, u32>,
     /// What each territory gives, by `TerritoryID`.
     territories: HashMap<u32, TerritoryExperience>,
+    /// The areas of [`Self::charted`] that are elite.
+    elite: HashSet<u32>,
+}
+
+/// Whether a point of interest is elite: its `PoiTag` has the tag `elite` or starts with it
+/// (`elite_spider_20215,elite`), or its `MapIcon` is an elite one (`POI_SpiderNest_Elite.png`).
+fn is_elite(poi_tag: Option<&str>, map_icon: Option<&str>) -> bool {
+    poi_tag.is_some_and(|tags| {
+        tags.split(POI_TAG_SEPARATOR)
+            .any(|tag| tag.trim().to_lowercase().starts_with("elite"))
+    }) || map_icon.is_some_and(|icon| icon.to_lowercase().contains("_elite"))
 }
 
 impl ChartRules {
@@ -139,7 +150,14 @@ impl ChartRules {
             .chain(level.lore.iter().map(|record| &record.territory_ids))
             .chain(level.landmarks.iter().map(|record| &record.territory_ids))
             .chain(level.encounters.iter().map(|record| &record.territory_ids));
-        Self::build(charted, territories, lists)
+        let elite = rows()
+            .filter(|row| is_elite(row.poi_tag.as_deref(), row.map_icon.as_deref()))
+            .filter_map(|row| u32::try_from(row.territory_id).ok())
+            .collect();
+        Self {
+            elite,
+            ..Self::build(charted, territories, lists)
+        }
     }
 
     /// The rules of the chartable areas `charted` (area, `ChartedAchievement`), the territories
@@ -166,12 +184,25 @@ impl ChartRules {
             charted: charted.into_iter().collect(),
             area_territories,
             territories,
+            elite: HashSet::new(),
         }
     }
 
     /// The `ChartedAchievement` of area `area`; `None` for an area that is not charted.
     pub fn charted_achievement(&self, area: u32) -> Option<&str> {
         self.charted.get(&area).map(String::as_str)
+    }
+
+    /// Every place that is charted: its `ChartedAchievement`, its territory and whether it is
+    /// elite.
+    pub fn places(&self) -> impl Iterator<Item = (&str, Option<u32>, bool)> {
+        self.charted.iter().map(|(area, achievement)| {
+            (
+                achievement.as_str(),
+                self.territory_of(*area),
+                self.elite.contains(area),
+            )
+        })
     }
 
     /// The territory that `id` names: itself for a territory, else the territory the area or

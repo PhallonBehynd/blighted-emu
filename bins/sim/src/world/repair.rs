@@ -93,7 +93,8 @@ impl SimWorld {
                 tracing::debug!(tier, "repair refused: no repair kit of the tier");
                 return;
             }
-            gear.repair(pick, in_class, repairable);
+            let repaired = gear.repair(pick, in_class, repairable);
+            self.count_repairs(entity, repaired);
             return;
         }
         let cost = damaged
@@ -113,7 +114,8 @@ impl SimWorld {
             );
             return;
         }
-        if gear.repair(pick, in_class, repairable) == 0 {
+        let repaired = gear.repair(pick, in_class, repairable);
+        if repaired == 0 {
             return;
         }
         if cost.coins > 0 {
@@ -123,6 +125,18 @@ impl SimWorld {
         if let Some(parts) = parts_progression.filter(|_| cost.parts > 0) {
             player.masteries.set(parts, parts_held - cost.parts);
         }
+        self.count_repairs(entity, repaired);
+    }
+
+    /// Player `entity` repaired `repaired` items: its meta achievements count them.
+    fn count_repairs(&mut self, entity: Entity, repaired: usize) {
+        self.meta_event(
+            entity,
+            super::meta_achievements::MetaEvent::Did(
+                nw_content::meta_achievements::Done::Repaired,
+                u64::try_from(repaired).unwrap_or_default(),
+            ),
+        );
     }
 
     /// Raises the gear score of the item `item` names from `from` to `to` for player `entity`,

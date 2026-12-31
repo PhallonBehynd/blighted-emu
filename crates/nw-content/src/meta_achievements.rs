@@ -45,7 +45,34 @@ mod types {
     pub const QUEST_ARC: &str = "QuestArc";
     pub const GATHERING: &str = "Gathering";
     pub const PLAYER_DEATH: &str = "PlayerDeath";
+    pub const FACTION_MISSIONS: &str = "FactionMissions";
+    pub const COMPLETED_FACTION_MISSIONS: &str = "CompletedFactionMissions";
+    pub const CRAFT_OR_REFINING: &str = "CraftOrRefining";
+    pub const NAMED_WEAPON_COUNT: &str = "NamedWeaponCount";
+    pub const FIRST_NAMED_WEAPON: &str = "FirstNamedWeapon";
+    pub const CAMP_CRAFTING: &str = "CampCrafting";
+    pub const CAMP_CREATED: &str = "CampCreated";
+    pub const RESPAWN: &str = "Respawn";
+    pub const REPAIRS: &str = "Repairs";
+    pub const EMOTE_COUNT: &str = "EmoteCount";
+    pub const ALLY_REVIVAL: &str = "AllyRevival";
+    pub const DUEL_PARTICIPATION: &str = "DuelParticipation";
+    pub const SUPPLIES_LOOTED: &str = "SuppliesLooted";
+    pub const CONTROL_POINT_CAPTURES: &str = "ControlPointCaptures";
+    pub const GAME_MODE_RESULTS: &str = "GameModeResults";
+    pub const ENCOUNTER_COMPLETED: &str = "EncounterCompleted";
+    pub const PLAYED_TIME: &str = "PlayedTime";
+    pub const GEAR_SCORE_PROGRESSION: &str = "GearScoreProgression";
+    pub const POI_CHARTED_COUNT: &str = "PoiChartedCount";
+    pub const POI_CHARTED_COUNT_ELITE: &str = "PoiChartedCountElite";
+    pub const SETTLEMENT_DISCOVERED: &str = "SettlementDiscovered";
+    pub const LORE_PAGES: &str = "LorePages";
+    pub const HOUSES_OWNED: &str = "HousesOwned";
+    pub const TRADESKILLS_ALL: &str = "TradeskillsAll";
 }
+
+/// The minutes of an hour: a play time counts minutes, its row's `Total` is in hours.
+pub const MINUTES_PER_HOUR: u64 = 60;
 
 /// Whether a kill's side must be so: `IsPvP` or `InGroup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +100,160 @@ impl Side {
             Self::Yes => is,
             Self::No => !is,
             Self::Any => true,
+        }
+    }
+}
+
+/// What a player did, that a counter counts ([`MetaKind::Count`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Deed {
+    /// `FactionMissions`: it finished a mission of a faction board.
+    FactionMission {
+        /// `MissionGoalType`; `None` for any.
+        goal: Option<String>,
+        /// `TerritoryID`; `None` for any.
+        territory: Option<u32>,
+        /// `IsPvP`.
+        pvp: Side,
+    },
+    /// `CompletedFactionMissions`: the same, of any kind.
+    AnyFactionMission,
+    /// `CraftOrRefining`: items made with this tradeskill.
+    Craft(String),
+    /// `NamedWeaponCount` and `FirstNamedWeapon`: named weapons made, of this item class.
+    NamedWeapon(Option<String>),
+    /// `CampCrafting`: items made at a camp.
+    CampCraft,
+    /// `CampCreated`: camps built.
+    CampBuilt,
+    /// `Respawn`: respawns at the own camp.
+    CampRespawn,
+    /// `Repairs`: items repaired.
+    Repair,
+    /// `EmoteCount`: emotes started.
+    Emote,
+    /// `AllyRevival`: players revived.
+    Revive,
+    /// `DuelParticipation`: duels fought.
+    Duel,
+    /// `SuppliesLooted`: supplies containers searched.
+    Supplies,
+    /// `ControlPointCaptures`: control points taken.
+    ControlPoint,
+    /// `GameModeResults`: matches of the game mode that ended so.
+    ModeResult {
+        /// `GameModeId`.
+        mode: String,
+        /// `GameModeResult`.
+        result: String,
+    },
+    /// `EncounterCompleted`: encounters won whose `GameEventType` is this.
+    Encounter(String),
+    /// `PlayedTime`: minutes in the game.
+    MinutePlayed,
+}
+
+/// One thing a player did ([`Deed::counts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Done<'a> {
+    /// It finished a mission of a faction board.
+    FactionMission {
+        /// `MissionGoalType`.
+        goal: &'a str,
+        /// The territory of its board.
+        territory: Option<u32>,
+        /// `IsPvpMission`.
+        pvp: bool,
+    },
+    /// It made items.
+    Crafted {
+        /// The recipe's `Tradeskill`.
+        tradeskill: Option<&'a str>,
+        /// The made item's classes, when it is a named weapon.
+        named_weapon: Option<&'a [String]>,
+        /// At a camp.
+        camp: bool,
+    },
+    /// It built a camp.
+    CampBuilt,
+    /// It respawned at its own camp.
+    CampRespawn,
+    /// It repaired items.
+    Repaired,
+    /// It started an emote.
+    Emote,
+    /// It revived a player.
+    Revived,
+    /// It fought a duel.
+    Duel,
+    /// It searched a supplies container.
+    Supplies,
+    /// It took a control point.
+    ControlPoint,
+    /// Its match of a game mode ended.
+    ModeResult {
+        /// `GameModeId`.
+        mode: &'a str,
+        /// `GameModeResult`.
+        result: &'a str,
+    },
+    /// It won an encounter of this `GameEventType`.
+    Encounter(&'a str),
+    /// It played a minute.
+    MinutePlayed,
+}
+
+impl Deed {
+    /// Whether `done` counts for it.
+    pub fn counts(&self, done: Done<'_>) -> bool {
+        match (self, done) {
+            (
+                Self::FactionMission {
+                    goal,
+                    territory,
+                    pvp,
+                },
+                Done::FactionMission {
+                    goal: did,
+                    territory: at,
+                    pvp: flagged,
+                },
+            ) => {
+                pvp.allows(flagged)
+                    && goal
+                        .as_deref()
+                        .is_none_or(|goal| goal.eq_ignore_ascii_case(did))
+                    && territory.is_none_or(|territory| at == Some(territory))
+            }
+            (Self::Craft(wanted), Done::Crafted { tradeskill, .. }) => {
+                tradeskill.is_some_and(|tradeskill| tradeskill.eq_ignore_ascii_case(wanted))
+            }
+            (Self::NamedWeapon(class), Done::Crafted { named_weapon, .. }) => named_weapon
+                .is_some_and(|classes| {
+                    class.as_deref().is_none_or(|class| {
+                        classes.iter().any(|held| held.eq_ignore_ascii_case(class))
+                    })
+                }),
+            (Self::CampCraft, Done::Crafted { camp, .. }) => camp,
+            (
+                Self::ModeResult { mode, result },
+                Done::ModeResult {
+                    mode: at,
+                    result: end,
+                },
+            ) => mode.eq_ignore_ascii_case(at) && result.eq_ignore_ascii_case(end),
+            (Self::Encounter(wanted), Done::Encounter(kind)) => wanted.eq_ignore_ascii_case(kind),
+            (Self::AnyFactionMission, Done::FactionMission { .. })
+            | (Self::CampBuilt, Done::CampBuilt)
+            | (Self::CampRespawn, Done::CampRespawn)
+            | (Self::Repair, Done::Repaired)
+            | (Self::Emote, Done::Emote)
+            | (Self::Revive, Done::Revived)
+            | (Self::Duel, Done::Duel)
+            | (Self::Supplies, Done::Supplies)
+            | (Self::ControlPoint, Done::ControlPoint)
+            | (Self::MinutePlayed, Done::MinutePlayed) => true,
+            _ => false,
         }
     }
 }
@@ -114,6 +295,22 @@ pub enum MetaKind {
     Gathering(String),
     /// `PlayerDeath`: deaths.
     Deaths,
+    /// A deed counted each time.
+    Count(Deed),
+    /// `GearScoreProgression`: the highest gear score of an item it had.
+    BestGearScore,
+    /// `PoiChartedCount`: the places of interest charted, of this territory or of all.
+    Charted(Option<u32>),
+    /// `PoiChartedCountElite`: those of them that are elite.
+    ChartedElite,
+    /// `SettlementDiscovered`: 1 once it was in the settlement of this territory id.
+    Settlement(u32),
+    /// `LorePages`: the lore pages found of this topic (`LoreID`).
+    LorePages(String),
+    /// `HousesOwned`: the houses owned.
+    HousesOwned,
+    /// `TradeskillsAll`: the lowest rank of all tradeskills.
+    AllTradeskills,
     /// A measure of a system this server does not run (the `Type`): never progresses.
     Untracked(String),
 }
@@ -122,11 +319,18 @@ impl MetaKind {
     /// Whether its progress is a counter kept per player (kills, gathers, deaths); else it is
     /// measured from the player's state.
     pub const fn counted(&self) -> bool {
-        matches!(self, Self::Kills { .. } | Self::Gathering(_) | Self::Deaths)
+        matches!(
+            self,
+            Self::Kills { .. }
+                | Self::Gathering(_)
+                | Self::Deaths
+                | Self::Count(_)
+                | Self::BestGearScore
+        )
     }
 
-    /// Whether a solo PvE kill of a mob with `categories` (any case) counts for it.
-    pub fn counts_kill(&self, categories: &[String]) -> bool {
+    /// Whether the kill `kill` counts for it.
+    pub fn counts_kill(&self, kill: KillOf<'_>) -> bool {
         let Self::Kills {
             categories: wanted,
             pvp,
@@ -136,15 +340,31 @@ impl MetaKind {
         else {
             return false;
         };
-        pvp.allows(false)
-            && group.allows(false)
-            && faction.is_none()
+        pvp.allows(kill.player)
+            && group.allows(kill.grouped)
+            && faction.as_deref().is_none_or(|wanted| {
+                kill.faction
+                    .is_some_and(|faction| faction.eq_ignore_ascii_case(wanted))
+            })
             && wanted.iter().all(|wanted| {
-                categories
+                kill.categories
                     .iter()
                     .any(|category| category.eq_ignore_ascii_case(wanted))
             })
     }
+}
+
+/// A kill, as the meta achievements see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KillOf<'a> {
+    /// The mob's categories (any case); none for a player.
+    pub categories: &'a [String],
+    /// The dead one is a player.
+    pub player: bool,
+    /// The killer is in a group.
+    pub grouped: bool,
+    /// The dead player's faction.
+    pub faction: Option<&'a str>,
 }
 
 /// One meta achievement.
@@ -212,6 +432,20 @@ pub struct MetaRow<'a> {
     pub quest_group: Option<&'a str>,
     /// `TradeskillType`.
     pub tradeskill: Option<&'a str>,
+    /// `MissionGoalType`.
+    pub mission_goal: Option<&'a str>,
+    /// `TerritoryID`.
+    pub territory: Option<i64>,
+    /// `ItemClass`.
+    pub item_class: Option<&'a str>,
+    /// `GameEventType`.
+    pub event_type: Option<&'a str>,
+    /// `GameModeId`.
+    pub game_mode: Option<&'a str>,
+    /// `GameModeResult`.
+    pub mode_result: Option<&'a str>,
+    /// `LorePagesTopicIds`.
+    pub lore_topic: Option<&'a str>,
 }
 
 /// Every meta achievement of the game data, with the objectives of each quest arc and the
@@ -224,6 +458,8 @@ pub struct MetaAchievementRules {
     arcs: HashMap<String, Vec<String>>,
     /// The achievement ids of each lowercase `AchievementData` category.
     achievement_categories: HashMap<String, Vec<String>>,
+    /// The achievements of the lore pages of each lowercase topic (`LoreID`).
+    lore_topics: HashMap<String, Vec<String>>,
 }
 
 impl MetaAchievementRules {
@@ -253,6 +489,13 @@ impl MetaAchievementRules {
                 achievement_category: row.achievement_category.as_deref(),
                 quest_group: row.quest_group_tag.as_deref(),
                 tradeskill: row.tradeskill_type.as_deref(),
+                mission_goal: row.mission_goal_type.as_deref(),
+                territory: row.territory_id,
+                item_class: row.item_class.as_deref(),
+                event_type: row.game_event_type.as_deref(),
+                game_mode: row.game_mode_id.as_deref(),
+                mode_result: row.game_mode_result.as_deref(),
+                lore_topic: row.lore_pages_topic_ids.as_deref(),
             });
         let arcs = tables
             .objectives
@@ -264,7 +507,38 @@ impl MetaAchievementRules {
             .iter()
             .flat_map(|table| &table.rows)
             .filter_map(|row| Some((row.category.as_deref()?, row.achievement_id.as_str())));
-        Self::build(rows, arcs, achievements)
+        Self::build(rows, arcs, achievements).with_lore_topics(crate::lore::pages_by_topic(tables))
+    }
+
+    /// The same with the achievements of the lore pages of each topic. A `LorePages` row has no
+    /// `Total`: it asks for every page of its topic (Inferred: "Recover {number} lore pages.",
+    /// and none of the 17 rows gives a number).
+    #[must_use]
+    pub fn with_lore_topics(
+        mut self,
+        topics: impl IntoIterator<Item = (String, Vec<String>)>,
+    ) -> Self {
+        self.lore_topics = topics
+            .into_iter()
+            .map(|(topic, pages)| (topic.to_lowercase(), pages))
+            .collect();
+        for rule in &mut self.rules {
+            if let MetaKind::LorePages(topic) = &rule.kind
+                && let Some(pages) = self.lore_topics.get(&topic.to_lowercase())
+                && let Ok(pages) = u32::try_from(pages.len())
+                && pages > 0
+            {
+                rule.total = pages;
+            }
+        }
+        self
+    }
+
+    /// The achievements of the lore pages of topic `topic`, in any case.
+    pub fn lore_pages(&self, topic: &str) -> &[String] {
+        self.lore_topics
+            .get(&topic.to_lowercase())
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The rules of `rows`, the quest `arcs` (`QuestArcTag`, objective id) and the
@@ -398,8 +672,53 @@ fn kind_of(row: &MetaRow<'_>) -> MetaKind {
             text(row.tradeskill).map_or_else(|| untracked(row), MetaKind::Gathering)
         }
         types::PLAYER_DEATH => MetaKind::Deaths,
+        types::FACTION_MISSIONS => MetaKind::Count(Deed::FactionMission {
+            goal: text(row.mission_goal),
+            territory: territory_of(row),
+            pvp: Side::of(row.is_pvp),
+        }),
+        types::COMPLETED_FACTION_MISSIONS => MetaKind::Count(Deed::AnyFactionMission),
+        types::CRAFT_OR_REFINING => text(row.tradeskill)
+            .map_or_else(|| untracked(row), |id| MetaKind::Count(Deed::Craft(id))),
+        types::NAMED_WEAPON_COUNT | types::FIRST_NAMED_WEAPON => {
+            MetaKind::Count(Deed::NamedWeapon(text(row.item_class)))
+        }
+        types::CAMP_CRAFTING => MetaKind::Count(Deed::CampCraft),
+        types::CAMP_CREATED => MetaKind::Count(Deed::CampBuilt),
+        types::RESPAWN => MetaKind::Count(Deed::CampRespawn),
+        types::REPAIRS => MetaKind::Count(Deed::Repair),
+        types::EMOTE_COUNT => MetaKind::Count(Deed::Emote),
+        types::ALLY_REVIVAL => MetaKind::Count(Deed::Revive),
+        types::DUEL_PARTICIPATION => MetaKind::Count(Deed::Duel),
+        types::SUPPLIES_LOOTED => MetaKind::Count(Deed::Supplies),
+        types::CONTROL_POINT_CAPTURES => MetaKind::Count(Deed::ControlPoint),
+        types::PLAYED_TIME => MetaKind::Count(Deed::MinutePlayed),
+        types::GAME_MODE_RESULTS => match (text(row.game_mode), text(row.mode_result)) {
+            (Some(mode), Some(result)) => MetaKind::Count(Deed::ModeResult { mode, result }),
+            _ => untracked(row),
+        },
+        types::ENCOUNTER_COMPLETED => text(row.event_type).map_or_else(
+            || untracked(row),
+            |kind| MetaKind::Count(Deed::Encounter(kind)),
+        ),
+        types::GEAR_SCORE_PROGRESSION => MetaKind::BestGearScore,
+        types::POI_CHARTED_COUNT => MetaKind::Charted(territory_of(row)),
+        types::POI_CHARTED_COUNT_ELITE => MetaKind::ChartedElite,
+        types::SETTLEMENT_DISCOVERED => {
+            territory_of(row).map_or_else(|| untracked(row), MetaKind::Settlement)
+        }
+        types::LORE_PAGES => {
+            text(row.lore_topic).map_or_else(|| untracked(row), MetaKind::LorePages)
+        }
+        types::HOUSES_OWNED => MetaKind::HousesOwned,
+        types::TRADESKILLS_ALL => MetaKind::AllTradeskills,
         _ => untracked(row),
     }
+}
+
+/// The `TerritoryID` of `row`.
+fn territory_of(row: &MetaRow<'_>) -> Option<u32> {
+    row.territory.and_then(|id| u32::try_from(id).ok())
 }
 
 fn untracked(row: &MetaRow<'_>) -> MetaKind {
@@ -523,6 +842,14 @@ mod tests {
         )
     }
 
+    /// A solo kill of a mob of `categories`.
+    fn of(categories: &[String]) -> KillOf<'_> {
+        KillOf {
+            categories,
+            ..KillOf::default()
+        }
+    }
+
     #[test]
     fn later_tiers_count_on_the_first_tiers_counter_and_filters() {
         let rules = rules();
@@ -535,22 +862,26 @@ mod tests {
             "Named".to_owned(),
             "Corrupted".to_owned(),
         ];
-        assert!(second.kind.counts_kill(&named_corrupted));
+        assert!(second.kind.counts_kill(of(&named_corrupted)));
         assert!(
             second
                 .kind
-                .counts_kill(&["CORRUPTED".to_owned(), "named".to_owned()])
+                .counts_kill(of(&["CORRUPTED".to_owned(), "named".to_owned()]))
         );
         assert!(
-            !second.kind.counts_kill(&["Corrupted".to_owned()]),
+            !second.kind.counts_kill(of(&["Corrupted".to_owned()])),
             "not named"
         );
         assert!(second.kind.counted());
         let grouped = rules.rule("PvE_KillsWhileInGroup1").expect("group");
         assert!(
-            !grouped.kind.counts_kill(&named_corrupted),
+            !grouped.kind.counts_kill(of(&named_corrupted)),
             "a solo kill is no kill in a group"
         );
+        assert!(grouped.kind.counts_kill(KillOf {
+            grouped: true,
+            ..of(&named_corrupted)
+        }));
         assert_eq!(
             rules
                 .rule("CharacterProgression2")
@@ -574,7 +905,7 @@ mod tests {
             .iter()
             .find(|rule| rule.crc == POI_1)
             .expect("poi");
-        assert_eq!(poi.kind, MetaKind::Untracked("PoiChartedCount".to_owned()));
+        assert_eq!(poi.kind, MetaKind::Charted(None));
         assert_eq!(poi.category, PLACES_TAB);
         assert_eq!(rules.in_category(PLACES_TAB).len(), 1);
         let glyphs = rules.rule("Lore_Brimstone_AncientGlyphs").expect("binary");
@@ -592,6 +923,79 @@ mod tests {
         assert_eq!(
             rules.rule("QuestArc_FishTraining").map(|rule| &rule.kind),
             Some(&MetaKind::QuestArc("FishingQuestsArc".to_owned()))
+        );
+    }
+
+    #[test]
+    fn deeds_count_what_their_rows_name() {
+        let rules = MetaAchievementRules::build(
+            [
+                MetaRow {
+                    id: "PVP_Windsward1",
+                    kind: "FactionMissions",
+                    territory: Some(6),
+                    is_pvp: Some("YES"),
+                    ..MetaRow::default()
+                },
+                MetaRow {
+                    id: "Hunt1",
+                    kind: "FactionMissions",
+                    mission_goal: Some("Hunt"),
+                    is_pvp: Some("NO"),
+                    ..MetaRow::default()
+                },
+                MetaRow {
+                    id: "Bow1",
+                    kind: "FirstNamedWeapon",
+                    item_class: Some("bow"),
+                    ..MetaRow::default()
+                },
+                MetaRow {
+                    id: "Lore_Windsward",
+                    kind: "LorePages",
+                    lore_topic: Some("Topic_06"),
+                    ..MetaRow::default()
+                },
+                MetaRow {
+                    id: "Tanks",
+                    kind: "SiegeWarWins",
+                    ..MetaRow::default()
+                },
+            ],
+            [],
+            [],
+        )
+        .with_lore_topics([(
+            "topic_06".to_owned(),
+            vec!["Page_A".to_owned(), "Page_B".to_owned()],
+        )]);
+        let counts = |id: &str, done| match &rules.rule(id).expect("rule").kind {
+            MetaKind::Count(deed) => deed.counts(done),
+            _ => false,
+        };
+        let mission = |goal, territory, pvp| Done::FactionMission {
+            goal,
+            territory: Some(territory),
+            pvp,
+        };
+        assert!(counts("PVP_Windsward1", mission("control", 6, true)));
+        assert!(!counts("PVP_Windsward1", mission("control", 6, false)));
+        assert!(!counts("PVP_Windsward1", mission("control", 7, true)));
+        assert!(counts("Hunt1", mission("hunt", 7, false)));
+        assert!(!counts("Hunt1", mission("loot", 7, false)));
+        let bow = ["Weapon".to_owned(), "Bow".to_owned()];
+        let made = |named_weapon| Done::Crafted {
+            tradeskill: Some("Weaponsmithing"),
+            named_weapon,
+            camp: false,
+        };
+        assert!(counts("Bow1", made(Some(&bow))));
+        assert!(!counts("Bow1", made(None)), "not a named one");
+        assert_eq!(rules.rule("Lore_Windsward").map(|rule| rule.total), Some(2));
+        assert_eq!(rules.lore_pages("TOPIC_06").len(), 2);
+        assert_eq!(
+            rules.rule("Tanks").map(|rule| &rule.kind),
+            Some(&MetaKind::Untracked("SiegeWarWins".to_owned()))
         );
     }
 

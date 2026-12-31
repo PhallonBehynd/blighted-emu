@@ -382,7 +382,7 @@ impl Gear {
 
     /// Every stack: worn, in the bag, in the saved loadouts, in the storages and in an opened bag
     /// of dropped items.
-    fn stacks(&self) -> impl Iterator<Item = &Stack> {
+    pub(super) fn stacks(&self) -> impl Iterator<Item = &Stack> {
         let worn = self.worn.iter().filter_map(|(_, stack)| stack.as_ref());
         let stored = self.holdings.storages.values().flatten().flatten();
         let dropped: &[Option<Stack>] = match &self.holdings.opened {

@@ -373,6 +373,10 @@ enum GatherRefusal {
     Locked,
 }
 
+/// What the names of the supplies containers have in common
+/// (`@LootContainer_SuppliesSmall_DisplayName`, `Medium`, `Large`).
+const SUPPLIES_NAME: &str = "LootContainer_Supplies";
+
 /// A gather that runs.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct OpenGather {
@@ -400,6 +404,8 @@ pub(super) struct OpenGather {
     /// It ends at the first impact of its swing at or after `end_ms`
     /// ([`nw_content::gathering::Gatherables::ends_at_impact`]).
     waits_for_impact: bool,
+    /// It searches a supplies container ([`SUPPLIES_NAME`]).
+    supplies: bool,
     /// The gatherer count its start sent ([`NO_GATHERERS`] for a start that sent none).
     gatherers: u8,
     /// Its object is instanced ([`nw_content::gathering::InstancedGathers`]): the gather is the
@@ -855,6 +861,8 @@ impl SimWorld {
         // The player is at a node again: the gather that was cut goes on here, or ends.
         let cut_work_ms = self.take_cut_gather(number, &request, now_ms);
         let table = self.gather_table(&gatherable, request, name);
+        let supplies = gatherable.loot_container
+            && std::str::from_utf8(name).is_ok_and(|name| name.contains(SUPPLIES_NAME));
         let node_at = point.map(|(_, at)| at);
         // one player pulls a creature empty for all, though its row is a loot container's: retail
         // (5 of 5 fights) counted one gatherer
@@ -1054,6 +1062,7 @@ impl SimWorld {
             efficiency,
             end_ms: now_ms.saturating_add(duration_ms),
             waits_for_impact,
+            supplies,
             place,
             gatherers,
             instanced,
@@ -1151,6 +1160,7 @@ impl SimWorld {
             efficiency: HAND_EFFICIENCY,
             end_ms: now_ms.saturating_add(duration_ms),
             waits_for_impact: false,
+            supplies: false,
             place: None,
             gatherers: NO_GATHERERS,
             instanced: false,
@@ -2011,6 +2021,13 @@ impl SimWorld {
         }
         if gather.mob.is_none() && gather.gatherable.loot_container {
             self.chest_umbral(gather.number, &gather.gatherable.id);
+        }
+        if gather.supplies {
+            self.player_did(
+                gather.number,
+                nw_content::meta_achievements::Done::Supplies,
+                super::meta_achievements::ONCE,
+            );
         }
         self.gathered_effects(gather.number, &gather.gatherable.id);
         self.puzzle_gathered(gather.number, &gather.gatherable.id, now_ms);
@@ -5017,6 +5034,7 @@ pub(crate) mod tests {
             efficiency: 1.0,
             end_ms: u64::MAX,
             waits_for_impact: false,
+            supplies: false,
             gatherers: NO_GATHERERS,
             instanced: false,
             place: None,

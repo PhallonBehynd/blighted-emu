@@ -2,6 +2,8 @@
 //! The lore notes (`LoreData`): the title an interaction names and the achievement a note sets
 //! once it is in the journal.
 
+use std::collections::HashMap;
+
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
@@ -60,6 +62,39 @@ pub fn notes(tables: &Tables) -> impl Iterator<Item = LoreNote> {
         .iter()
         .flat_map(|table| &table.rows)
         .map(|row| LoreNote::of(&row.lore_id, &row.title, row.achievement_id.as_deref()))
+}
+
+/// `Type` of a lore row that is a page (the others are topics and chapters).
+const PAGE_TYPE: &str = "Default";
+/// How many parents a page has at most: its chapter and its topic (bundle 25810808), with room.
+const PARENTS_MAX: usize = 8;
+
+/// The achievements of the pages below each lore row without a parent (a topic), by its
+/// `LoreID` in lowercase.
+pub fn pages_by_topic(tables: &Tables) -> HashMap<String, Vec<String>> {
+    let rows = || tables.lore_data.iter().flat_map(|table| &table.rows);
+    let parents: HashMap<String, String> = rows()
+        .filter_map(|row| {
+            let parent = row.parent_id.as_deref()?.trim();
+            (!parent.is_empty()).then(|| (row.lore_id.to_lowercase(), parent.to_lowercase()))
+        })
+        .collect();
+    let mut topics: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows().filter(|row| row.r#type == PAGE_TYPE) {
+        let mut top = row.lore_id.to_lowercase();
+        for _ in 0..PARENTS_MAX {
+            let Some(parent) = parents.get(&top) else {
+                break;
+            };
+            top.clone_from(parent);
+        }
+        let note = LoreNote::of(&row.lore_id, &row.title, row.achievement_id.as_deref());
+        let pages = topics.entry(top).or_default();
+        if !pages.contains(&note.achievement) {
+            pages.push(note.achievement);
+        }
+    }
+    topics
 }
 
 #[cfg(test)]

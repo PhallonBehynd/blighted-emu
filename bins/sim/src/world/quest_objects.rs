@@ -375,7 +375,7 @@ impl SimWorld {
                         .has_lore(&note.title, at, LORE_REACH_M)
             })
         });
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+        let Some(player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
         let Some(note) = note else {

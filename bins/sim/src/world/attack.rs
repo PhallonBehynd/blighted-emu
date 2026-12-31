@@ -33,6 +33,7 @@ use nw_content::combat::{
     AffixDamage, AttackRow, CombatData, DamageCategory, IncomingHit, LevelRow, MobGuard,
     RangedBlock, TauntRow, WeaponRow,
 };
+use nw_content::meta_achievements::Done;
 use nw_content::passive_abilities::{Effect, HitTraits, Side, Trigger};
 use nw_content::perk_effects::DamageConversion;
 use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Stance};
@@ -64,6 +65,7 @@ use super::hit_shape::{
     MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SweptShape, SwingMoment,
     Wedge, body_frame, nearest_volume, swung, turn,
 };
+use super::meta_achievements::ONCE;
 use super::mob_timeline::{HitSide, yaw_toward};
 use super::passives::{EventCause, Fired, HitAim, HitMods, fired, space_between};
 use super::projectile::{AimLine, HALF, Shot, ShotHit, muzzle_of};
@@ -2657,6 +2659,7 @@ impl SimWorld {
             .get::<Body>(entity)
             .map(|body| body.motion.position())
             .ok_or(RespawnRefusal::NotInWorld)?;
+        let mut at_camp = false;
         let to = if let Some(at) = war_place {
             at
         } else if self.is_tutorial() {
@@ -2685,6 +2688,15 @@ impl SimWorld {
                     now_ms,
                 );
             }
+            at_camp = public.is_none()
+                && self.world.get::<Player>(entity).is_some_and(|player| {
+                    player
+                        .travel
+                        .camp
+                        .is_some_and(|camp| Some(camp.facet()) == point)
+                })
+                && point
+                    .is_some_and(|point| self.own_spawn_point(entity, point, died_at).is_some());
             let at = public
                 .filter(|_| !out_of_reach)
                 .or_else(|| {
@@ -2703,6 +2715,9 @@ impl SimWorld {
             self.walked_floor.walked(at);
             at
         };
+        if at_camp {
+            self.player_did(number, Done::CampRespawn, ONCE);
+        }
         self.mobs.forget(number);
         self.scripted_swings.retain(|swing| swing.target != number);
         self.place_player(entity, to, None, Placement::Drop, now_ms);
@@ -2716,6 +2731,7 @@ impl SimWorld {
         let Some(entity) = self.by_connection.get(connection).copied() else {
             return;
         };
+        self.emote_input(entity, records.iter().find_map(InputRecord::emote_id));
         let Some((number, blocking)) = self
             .world
             .get::<Player>(entity)
@@ -3687,6 +3703,9 @@ impl SimWorld {
                 now_ms,
             );
         }
+        if by_player {
+            self.count_player_kill(attacker, entity);
+        }
         // A death puts the drawn weapon away (retail: 161 put-aways at the 4299).
         let time_ns = unix_ns(self.server_ms);
         if let Some(mut player) = self.world.get_mut::<Player>(entity)
@@ -3701,6 +3720,31 @@ impl SimWorld {
         let recap = self.death_recap((entity, target), (killer, effect));
         self.send_reliable(connection, &ServerMessage::DeathRecap(recap));
         self.arena_death(target, attacker);
+    }
+
+    /// Player `killer` of this sim killed player `victim`: its meta achievements count it, by the
+    /// faction of the dead player.
+    fn count_player_kill(&mut self, killer: u64, victim: Entity) {
+        let Some(killer) = self.player_by_number(killer) else {
+            return;
+        };
+        let faction = self
+            .world
+            .get::<Player>(victim)
+            .and_then(|player| nw_content::factions::faction_name(player.faction.faction));
+        let grouped = self
+            .world
+            .get::<Player>(killer)
+            .is_some_and(|player| player.social.group().is_some());
+        self.meta_event(
+            killer,
+            super::meta_achievements::MetaEvent::Kill(nw_content::meta_achievements::KillOf {
+                player: true,
+                grouped,
+                faction,
+                ..nw_content::meta_achievements::KillOf::default()
+            }),
+        );
     }
 
     /// The death recap of player `target` (`entity`), who died by `killer`, of the damage of

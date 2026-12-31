@@ -445,6 +445,11 @@ impl TravelState {
         self.saved.inn
     }
 
+    /// The settlements it was in, by territory.
+    pub(super) fn visited_towns(&self) -> &[u16] {
+        &self.saved.visited_towns
+    }
+
     /// The state of a player with the saved state `saved`: its marker goes out after its card,
     /// and it is inside the own house it was inside. The client's house and home point lists go
     /// on above `versions` (0 for none).
@@ -2187,7 +2192,12 @@ impl SimWorld {
                 .iter()
                 .any(|place| (at.x - place[0]).hypot(at.y - place[1]) <= HOUSE_DOOR_REACH_M);
             if !near {
-                tracing::warn!(player = player.number, ?plot, ?at, "a house door used from afar");
+                tracing::warn!(
+                    player = player.number,
+                    ?plot,
+                    ?at,
+                    "a house door used from afar"
+                );
             }
             Some(near)
         };

@@ -77,6 +77,11 @@ impl SimWorld {
         let answers = match self.revive(entity, &request) {
             Ok(target) => {
                 tracing::info!(target: PLAY_TARGET, player = number, revived = target, "player revived");
+                self.player_did(
+                    number,
+                    nw_content::meta_achievements::Done::Revived,
+                    super::meta_achievements::ONCE,
+                );
                 vec![
                     gather_answer(number, request, REVIVE_ACCEPTED, NO_NAME),
                     ServerMessage::InteractionEnded(InteractionEndedMsg {

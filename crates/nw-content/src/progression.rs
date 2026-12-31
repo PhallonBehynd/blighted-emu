@@ -804,7 +804,9 @@ impl Progression {
     /// 2026-12-29: PhallonWorld's own, no game rule reads it).
     pub fn veteran_level_of(&self, experience: u32) -> u32 {
         self.experience_for_level(self.max_level())
-            .map_or(0, |top| experience.saturating_sub(top) / VETERAN_LEVEL_EXPERIENCE)
+            .map_or(0, |top| {
+                experience.saturating_sub(top) / VETERAN_LEVEL_EXPERIENCE
+            })
     }
 
     /// The level (zero-based) that menus and lists are told: the veteran levels go on counting
@@ -858,6 +860,11 @@ impl Progression {
     /// Every weapon mastery, in table order.
     pub fn masteries(&self) -> &[Mastery] {
         &self.masteries
+    }
+
+    /// The tradeskills, in table order.
+    pub fn tradeskills(&self) -> &[Mastery] {
+        &self.tradeskills
     }
 }
 
@@ -1223,8 +1230,18 @@ pub(crate) mod tests {
         assert_eq!(progression.shown_level_of(150), 2);
         assert_eq!(progression.max_level(), 5);
         let top = progression.experience_for_level(5).expect("the top level");
-        for (experience, veteran) in [(0, 0), (top, 0), (top + 99_999, 0), (top + 100_000, 1), (top + 2_550_000, 25)] {
-            assert_eq!(progression.veteran_level_of(experience), veteran, "{experience}");
+        for (experience, veteran) in [
+            (0, 0),
+            (top, 0),
+            (top + 99_999, 0),
+            (top + 100_000, 1),
+            (top + 2_550_000, 25),
+        ] {
+            assert_eq!(
+                progression.veteran_level_of(experience),
+                veteran,
+                "{experience}"
+            );
         }
         assert_eq!(progression.experience_for_level(3), Some(1080));
         assert_eq!(progression.experience_for_level(6), None);

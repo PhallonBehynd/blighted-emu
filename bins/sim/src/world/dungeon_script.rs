@@ -89,6 +89,7 @@
 //!   choose, shows no areas here.
 
 use bevy_ecs::entity::Entity;
+use bevy_ecs::query::With;
 use nw_bus::Point;
 use nw_content::rewards::{EventGrant, Reward};
 use nw_formats::objectstream::lowercase_crc32;
@@ -304,6 +305,12 @@ pub(super) trait ScriptHost {
     /// The quests of player `player` hear of game event `event`. A host without quests does
     /// nothing.
     fn tell(&mut self, _player: u64, _event: &str, _now_ms: u64) {}
+    /// The clients of the players in the instance start the cutscene `name`. A host without
+    /// clients does nothing.
+    fn play_cutscene(&mut self, _name: &str) {}
+    /// Mob `mob` stands still and does nothing until `until_ms`. A host without mobs that act
+    /// does nothing.
+    fn calm(&mut self, _mob: u64, _until_ms: u64) {}
 }
 
 /// The health a standing start object reports: it is not dead until it is gathered.
@@ -333,7 +340,28 @@ pub(super) struct ScriptView {
     pub(super) cutscenes_ended: Vec<u32>,
     /// The client cutscenes the players play now, by id.
     pub(super) cutscenes_playing: Vec<u32>,
+    /// Players are in the instance and the client of none of them sends input: they load.
+    pub(super) loading: bool,
 }
+
+/// A cutscene stage asks the clients for its scene this long after its start when no client
+/// started it, and again after each [`SCENE_ASK_AGAIN_MS`], ms. Observed: no client of ours started
+/// one by itself (live 2026-12-31 `QuestMedea`: neither `06A_MSQ_21_MedeaShowdownIntro_IGC` nor
+/// the outro). In retail the client's own trigger does it (6706, no message before it), so the ask
+/// comes late enough for one that has it.
+const SCENE_ASK_MS: u64 = 1_000;
+const SCENE_ASK_AGAIN_MS: u64 = 1_500;
+/// A cutscene that no client started this long after its stage did is over, ms: our own choice.
+/// Live 2026-12-31 `QuestMedea`: her intro stage held her untouchable for 22 s, and her outro stage
+/// held the exit shut for 60 s after her death.
+const SCENE_GIVEN_UP_MS: u64 = 5_000;
+/// A client that sent no input for this long loads, ms.
+const LOADING_AFTER_MS: u64 = 1_000;
+/// An encounter waits for its loading players this long in all, ms: our own choice. A client that
+/// stands still may send no input either (not known), and its fight must start too.
+const LOADING_AT_MOST_MS: u64 = 60_000;
+/// The mobs of an encounter stand still this long after each tick of its cutscene stage, ms.
+const SCENE_CALM_MS: u64 = 500;
 
 /// Where a stage is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -666,6 +694,13 @@ struct EncounterRun {
     wiped_by_time: bool,
     /// the script of its fight ordered a reset ([`DungeonRun::follow_script`])
     reset_ordered: bool,
+    /// When it last asked the clients for the cutscene of a stage, on its own clock, by stage.
+    scenes_asked: std::collections::BTreeMap<usize, u64>,
+    /// Its players load now, for less than [`LOADING_AT_MOST_MS`] since the first tick with them.
+    loads: bool,
+    loads_since_ms: Option<u64>,
+    /// The stages whose cutscene a client played.
+    scenes_seen: std::collections::BTreeSet<usize>,
     /// The server time from which its clock stands still: its players are dead ([`time_waits`]).
     waits_since_ms: Option<u64>,
     /// How long its clock stood still in the waits that are over, ms ([`EncounterRun::clock`]).
@@ -2527,7 +2562,9 @@ fn tick_encounter(
         run.status,
         EncounterStatus::Due(_) | EncounterStatus::Running
     );
-    if std::mem::take(&mut run.reset_ordered) && fights {
+    // Live 2026-12-31 (`QuestMedea`): she was dead and her outro stage ran, the player walked to the
+    // exit, and her script called the fight lost: she came back behind a shut exit.
+    if std::mem::take(&mut run.reset_ordered) && fights && !is_beaten(encounter, run) {
         reset(run, host);
         return;
     }
@@ -2543,6 +2580,18 @@ fn tick_encounter(
             .map(|cutscene| (*cutscene, own_ms)),
     );
     run.cutscenes_playing.clone_from(&view.cutscenes_playing);
+    run.loads = !run.open_world
+        && view.loading
+        && now_ms
+            < run
+                .loads_since_ms
+                .get_or_insert(now_ms)
+                .saturating_add(LOADING_AT_MOST_MS);
+    let seen: Vec<usize> = running_scenes(encounter, run)
+        .filter(|(_, cutscene)| view.cutscenes_playing.contains(&lowercase_crc32(cutscene)))
+        .map(|(stage, _)| stage)
+        .collect();
+    run.scenes_seen.extend(seen);
     run.fighters_stand = encounter.arena.as_ref().is_some_and(|arena| {
         view.numbered.iter().any(|(number, at)| {
             run.fighters.contains(number) && key_arena::holds(&arena.bounds, *at)
@@ -2592,11 +2641,12 @@ fn tick_encounter(
     // the grace period of a wipe resets it once: it does not stand again beside the dead
     let holds_off = run.wiped_by_time && !run.open_world && nobody_lives;
     if run.status == EncounterStatus::Idle {
-        if encounter.auto_activate && !holds_off {
+        let unseen = run.loads && has_cutscene(encounter);
+        if encounter.auto_activate && !holds_off && !unseen {
             run.status = EncounterStatus::Due(
                 now_ms.saturating_add(u64::from(encounter.auto_activate_delay_ms)),
             );
-        } else if run.engaged {
+        } else if run.engaged && !unseen {
             run.status = EncounterStatus::Due(now_ms);
         }
     }
@@ -2614,7 +2664,140 @@ fn tick_encounter(
         reset(run, host);
         return;
     }
+    scenes_due(encounter, run, host, now_ms);
     run_tops(encounter, run, host, own_ms);
+}
+
+/// Whether a stage of `encounter` waits for the end of a cutscene.
+fn has_cutscene(encounter: &Encounter) -> bool {
+    let mut objectives = encounter.stages.iter().flat_map(|stage| &stage.objectives);
+    objectives.any(|objective| matches!(objective.kind, ObjectiveSpec::CutsceneFinished { .. }))
+}
+
+/// The running cutscene stages of `encounter`, each with its cutscene.
+fn running_scenes<'e, 'r>(
+    encounter: &'e Encounter,
+    run: &'r EncounterRun,
+) -> impl Iterator<Item = (usize, &'e str)> + use<'e, 'r> {
+    encounter
+        .stages
+        .iter()
+        .zip(&run.stages)
+        .enumerate()
+        .filter(|(_, (_, own))| own.status == StageStatus::Running)
+        .filter_map(|(index, (stage, _))| {
+            stage
+                .objectives
+                .iter()
+                .find_map(|objective| match &objective.kind {
+                    ObjectiveSpec::CutsceneFinished { cutscene } => {
+                        Some((index, cutscene.as_str()))
+                    }
+                    _ => None,
+                })
+        })
+}
+
+/// The cutscenes of the running stages: the clients are asked for one that none of them plays
+/// ([`SCENE_ASK_MS`]), one that none starts is over ([`SCENE_GIVEN_UP_MS`]), and the encounter's
+/// mobs stand still meanwhile (live 2026-12-31: Medea shot at the player through her intro, while
+/// nothing could hurt her).
+fn scenes_due(
+    encounter: &Encounter,
+    run: &mut EncounterRun,
+    host: &mut impl ScriptHost,
+    now_ms: u64,
+) {
+    let own_ms = run.clock(now_ms);
+    let scenes: Vec<(usize, &str)> = running_scenes(encounter, run).collect();
+    if scenes.is_empty() {
+        return;
+    }
+    for mob in run
+        .mobs
+        .iter()
+        .filter(|mob| !mob.gone && mob.died_ms.is_none())
+    {
+        host.calm(mob.entity, now_ms.saturating_add(SCENE_CALM_MS));
+    }
+    for (stage, cutscene) in scenes {
+        let id = lowercase_crc32(cutscene);
+        let started_ms = run.stages[stage].started_ms;
+        let ended = run
+            .cutscenes_ended
+            .iter()
+            .any(|(ended, at)| *ended == id && *at >= started_ms);
+        if ended || run.cutscenes_playing.contains(&id) || run.waits_since_ms.is_some() {
+            continue;
+        }
+        // The player watched it for a while and it is not over: its time limit ends it.
+        if run.scenes_seen.contains(&stage) {
+            continue;
+        }
+        if own_ms >= started_ms.saturating_add(SCENE_GIVEN_UP_MS) {
+            tracing::info!(
+                cutscene,
+                "no client started the cutscene: its stage is over"
+            );
+            run.cutscenes_ended.push((id, own_ms));
+            continue;
+        }
+        let due_ms = run
+            .scenes_asked
+            .get(&stage)
+            .filter(|asked| **asked >= started_ms)
+            .map_or(started_ms.saturating_add(SCENE_ASK_MS), |asked| {
+                asked.saturating_add(SCENE_ASK_AGAIN_MS)
+            });
+        if own_ms >= due_ms {
+            tracing::info!(cutscene, "the clients are asked for the cutscene");
+            run.scenes_asked.insert(stage, own_ms);
+            host.play_cutscene(cutscene);
+        }
+    }
+}
+
+/// Whether the foes of the running `encounter` are beaten: at least one creature came, every one is
+/// dead or gone, and no stage to come brings one. Unlike [`is_won`] its objects do not count
+/// (Medea's crystal stands on after her death).
+fn is_beaten(encounter: &Encounter, run: &EncounterRun) -> bool {
+    let is_creature = |target: usize, slice: Option<usize>| {
+        encounter.targets.get(target).is_some_and(|target| {
+            target
+                .slices
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| slice.is_none_or(|slice| slice == *index))
+                .any(|(_, slice)| {
+                    slice.mob.is_some() || !slice.members.is_empty() || slice.gatherable.is_none()
+                })
+        })
+    };
+    let to_come = encounter
+        .stages
+        .iter()
+        .zip(&run.stages)
+        .any(|(stage, own)| {
+            let more = match own.status {
+                StageStatus::Pending => !stage.spawns.is_empty(),
+                StageStatus::Running => !own.due.is_empty(),
+                StageStatus::Done | StageStatus::Failed => false,
+            };
+            more && stage
+                .spawns
+                .iter()
+                .any(|spawn| is_creature(spawn.target, None))
+        });
+    let mut creatures = run
+        .mobs
+        .iter()
+        .filter(|mob| is_creature(mob.target, Some(mob.slice)))
+        .peekable();
+    creatures.peek().is_some()
+        && !to_come
+        && run.timed.is_empty()
+        && run.refills.is_empty()
+        && creatures.all(|mob| (mob.gone || mob.died_ms.is_some()) && mob.refill_at.is_none())
 }
 
 /// Whether every player there is dead. One at death's door is not.
@@ -2639,6 +2822,14 @@ fn all_dead(view: &ScriptView) -> bool {
 /// the client shows runs on in the wait; after it the client gets the new start of the stage.
 fn time_waits(encounter: &Encounter, run: &EncounterRun, view: &ScriptView) -> bool {
     let fallen = !view.dead.is_empty() || !view.downed.is_empty();
+    // A cutscene has no time to run while nobody can see it: its players load.
+    if run.status == EncounterStatus::Running
+        && run.loads
+        && view.cutscenes_playing.is_empty()
+        && running_scenes(encounter, run).next().is_some()
+    {
+        return true;
+    }
     run.status == EncounterStatus::Running
         && !run.open_world
         && !run.began_beside_the_dead
@@ -3123,6 +3314,12 @@ fn waits_for_parent(encounter: &Encounter, stage: usize) -> bool {
                 .all(|objective| objective.kind == ObjectiveSpec::WaitForParent)
     })
 }
+
+/// The start of the reward events of won breaches (`Darkness_Minor_DT2_T1`), the one of them that
+/// goes with each, and the `GameEventType` the meta achievements call a breach.
+const BREACH_EVENT: &str = "Darkness_";
+const BREACH_GLOBAL_EVENT: &str = "Darkness_Any_GlobalSuccess";
+const BREACH_KIND: &str = "Darkness";
 
 /// Whether failure objective `objective` holds stage `def` open until its time limit: a stage
 /// whose child stages are optional and whose failure objective has a time is one to survive.
@@ -4681,6 +4878,14 @@ impl ScriptHost for SimHost<'_> {
             .quest_event(player, Event::GameEvent(event), now_ms);
     }
 
+    fn play_cutscene(&mut self, name: &str) {
+        self.world.start_everyones_cutscene(name);
+    }
+
+    fn calm(&mut self, mob: u64, until_ms: u64) {
+        self.world.mobs.calm(mob, until_ms);
+    }
+
     fn spawn(
         &mut self,
         mob: &TargetMob,
@@ -5143,10 +5348,16 @@ impl SimWorld {
 
     /// The places of the players, for a script's view.
     fn see_players(&mut self, view: &mut ScriptView) {
+        let now_ms = self.last_now_ms;
+        view.loading = true;
         view.cutscenes_ended = std::mem::take(&mut self.cutscenes_ended);
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
         for (player, body, vitals) in query.iter(&self.world) {
             view.cutscenes_playing.extend(player.flow.cutscene());
+            view.loading &= player
+                .input_time
+                .at_ms
+                .is_none_or(|at_ms| now_ms.saturating_sub(at_ms) >= LOADING_AFTER_MS);
             let at = body.motion.position();
             view.present = true;
             view.everyone.push(at);
@@ -5159,6 +5370,7 @@ impl SimWorld {
                 view.numbered.push((player.number, at));
             }
         }
+        view.loading &= view.present;
     }
 
     /// The open world's encounters at `now_ms`, with the encounter events `events` of the mobs'
@@ -5390,6 +5602,18 @@ impl SimWorld {
         }
     }
 
+    /// The clients of the players of this instance start the cutscene `name` (6969: Observed in the
+    /// catacombs only; needs live check in the trials).
+    fn start_everyones_cutscene(&mut self, name: &str) {
+        let players: Vec<Entity> = {
+            let mut query = self.world.query_filtered::<Entity, With<Player>>();
+            query.iter(&self.world).collect()
+        };
+        for player in players {
+            self.start_cutscene(player, (name, 0.0));
+        }
+    }
+
     /// The numbers of the players within `radius_m` of `at`, horizontally, the dead too.
     fn player_numbers_within(&mut self, at: Position, radius_m: f32) -> Vec<u64> {
         let mut query = self.world.query::<(&Player, &Body)>();
@@ -5412,6 +5636,13 @@ impl SimWorld {
     /// progression, achievement and one game event log entry. an event whose row pays nothing
     /// (`Darkness_Any_GlobalSuccess`) only counts for the quests
     fn give_encounter_reward(&mut self, number: u64, event: &str, now_ms: u64) {
+        if event.starts_with(BREACH_EVENT) && event != BREACH_GLOBAL_EVENT {
+            self.player_did(
+                number,
+                nw_content::meta_achievements::Done::Encounter(BREACH_KIND),
+                super::meta_achievements::ONCE,
+            );
+        }
         let content = std::sync::Arc::clone(&self.content);
         let grant = content.event_grants.get(event);
         let pays = content
@@ -5569,11 +5800,19 @@ mod tests {
         killed: std::collections::HashSet<u64>,
         /// The game events each player heard of.
         told: Vec<(u64, String)>,
+        asked: Vec<String>,
+        calmed: Vec<u64>,
     }
 
     impl ScriptHost for Host {
         fn tell(&mut self, player: u64, event: &str, _now_ms: u64) {
             self.told.push((player, event.to_owned()));
+        }
+        fn play_cutscene(&mut self, name: &str) {
+            self.asked.push(name.to_owned());
+        }
+        fn calm(&mut self, mob: u64, _until_ms: u64) {
+            self.calmed.push(mob);
         }
         fn spawn(
             &mut self,
@@ -8279,6 +8518,128 @@ mod tests {
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 5 + 2 * grace);
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 6 + 2 * grace);
         assert_eq!((host.spawned.len(), host.removed.len()), (2, 1));
+    }
+
+    /// Medea's trial, with the real script (live 2026-12-31): nothing starts while the player loads,
+    /// her intro asks for its scene and gives it up, she stands still meanwhile, and once she is dead
+    /// the script's "fight lost" no longer brings her back.
+    #[test]
+    fn medeas_scenes_wait_for_the_player_and_a_beaten_boss_stays_beaten() {
+        let scene = |name: &str| Stage {
+            name: name.to_owned(),
+            user_wave: true,
+            objectives: vec![objective(
+                ObjectiveSpec::CutsceneFinished {
+                    cutscene: name.to_owned(),
+                },
+                60,
+                true,
+            )],
+            ..Stage::default()
+        };
+        let mut encounter = boss_encounter();
+        // Its boss from the start, an intro, the fight, an outro.
+        const MEDEA: &str = "Medea_Caster";
+        let crystal = Target {
+            name: "crystal".to_owned(),
+            slices: vec![TargetSlice {
+                gatherable: Some("Medea_Crystal".to_owned()),
+                ..TargetSlice::default()
+            }],
+        };
+        let spawn = |target| Spawn {
+            target,
+            count: 1,
+            locations: vec![PLACE],
+            ..Spawn::default()
+        };
+        encounter.targets = vec![target(MEDEA), crystal];
+        encounter.stages = vec![
+            Stage {
+                name: "Setup".to_owned(),
+                spawns: vec![spawn(1), spawn(0)],
+                objectives: vec![objective(ObjectiveSpec::WaitForParent, 0, false)],
+                ..Stage::default()
+            },
+            scene("Intro_IGC"),
+            Stage {
+                name: "Fight".to_owned(),
+                objectives: vec![objective(
+                    ObjectiveSpec::SliceDestroyed {
+                        target: Some(0),
+                        required: 1,
+                    },
+                    0,
+                    false,
+                )],
+                ..Stage::default()
+            },
+            scene("Outro_IGC"),
+        ];
+        encounter.top_stages = vec![0, 1, 2, 3];
+        encounter.auto_activate = true;
+        let over = starts_over(&encounter);
+        let whole = encounter.clone();
+        let mut run = scripted(encounter);
+        let mut host = Host::default();
+        let loads = ScriptView {
+            loading: true,
+            ..view(&[PLACE])
+        };
+        for at in 0..20 {
+            run.tick(&mut host, &loads, &[], T0 + at * 500);
+        }
+        assert!(host.spawned.is_empty(), "nothing starts while it loads");
+        let mut idle = scripted(whole);
+        let mut lone = Host::default();
+        for at in 0..122 {
+            idle.tick(&mut lone, &loads, &[], T0 + at * 500);
+        }
+        assert_eq!(
+            lone.spawned.len(),
+            1,
+            "a client without input waits a minute"
+        );
+        let here = view(&[PLACE]);
+        let from = T0 + 10_000;
+        let mut tick = |run: &mut DungeonRun, host: &mut Host, at: u64| {
+            run.tick(host, &here, &[], from + at);
+        };
+        for at in [0, 1, 2, 500] {
+            tick(&mut run, &mut host, at);
+        }
+        assert_eq!(stage_status(&run, 1), StageStatus::Running);
+        assert!(
+            host.asked.is_empty(),
+            "the client's own trigger comes first"
+        );
+        assert!(!host.calmed.is_empty(), "she stands still");
+        for at in [1_100, 2_700, 4_300] {
+            tick(&mut run, &mut host, at);
+        }
+        assert_eq!(host.asked, ["Intro_IGC"; 3]);
+        for at in [5_100, 5_101, 5_102] {
+            tick(&mut run, &mut host, at);
+        }
+        assert_eq!(stage_status(&run, 1), StageStatus::Done, "given up");
+        assert_eq!(stage_status(&run, 2), StageStatus::Running);
+        host.kill(MEDEA);
+        for at in [6_000, 6_001, 6_002] {
+            tick(&mut run, &mut host, at);
+        }
+        assert_eq!(stage_status(&run, 3), StageStatus::Running, "the outro");
+        run.follow_script(&[over], false);
+        tick(&mut run, &mut host, 6_100);
+        assert_eq!(
+            stage_status(&run, 3),
+            StageStatus::Running,
+            "a beaten boss stays beaten"
+        );
+        for at in [11_200, 11_201, 11_202] {
+            tick(&mut run, &mut host, at);
+        }
+        assert!(run.encounter_done(0), "the exit opens soon after her death");
+        assert_eq!(host.spawned.len(), 1, "she never came back");
     }
 
     /// A place out of the volume of [`boss_encounter`].

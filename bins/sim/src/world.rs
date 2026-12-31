@@ -4500,6 +4500,20 @@ impl SimWorld {
         if let Some(reward) = &quest.def.progression_reward {
             self.give_progression_reward(number, &quest.def.id, reward);
         }
+        if let Some(mission) = self
+            .content
+            .quests
+            .mission(&quest.def.id)
+            .filter(|mission| mission.required_faction.is_some())
+        {
+            let (goal, pvp) = (mission.goal_type.clone(), mission.pvp);
+            let done = nw_content::meta_achievements::Done::FactionMission {
+                goal: &goal,
+                territory: faction_board::mission_territory(&quest.def.id).map(u32::from),
+                pvp,
+            };
+            self.player_did(number, done, meta_achievements::ONCE);
+        }
         if quest.def.mission.is_some() {
             self.region_mission_done(number, &quest.def.id);
             self.gain_project_points(number, &quest.def.id, quest.take);

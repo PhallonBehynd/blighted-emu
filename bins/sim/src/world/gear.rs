@@ -603,6 +603,15 @@ impl Gear {
             .collect()
     }
 
+    /// The highest gear score of its items, worn, carried or stored, that `equippable` allows.
+    pub(super) fn best_gear_score(&self, equippable: impl Fn(&str) -> bool) -> u32 {
+        self.stacks()
+            .filter(|stack| equippable(&stack.item_id))
+            .map(|stack| stack.item.gear_score)
+            .max()
+            .unwrap_or_default()
+    }
+
     /// The mean gear score of the worn items, 0 with none (Inferred for the war sign-up's gear
     /// score: the client's own weighting of the slots is Unknown).
     pub(super) fn mean_worn_gear_score(&self) -> u16 {

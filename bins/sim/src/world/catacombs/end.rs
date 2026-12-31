@@ -644,7 +644,7 @@ impl SimWorld {
     }
 
     /// Sends player `entity` the start of the cutscene `(name, value)`.
-    fn start_cutscene(&mut self, entity: Entity, (name, value): (&str, f32)) {
+    pub(in crate::world) fn start_cutscene(&mut self, entity: Entity, (name, value): (&str, f32)) {
         let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
             return;
         };

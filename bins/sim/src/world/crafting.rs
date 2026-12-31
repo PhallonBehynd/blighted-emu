@@ -77,6 +77,8 @@ pub(super) const STATION_ENTITY_BASE: u64 = 1 << 37;
 /// What the station names hold at which the client counts no stored ingredients
 /// (`craftingtreeview.lua`).
 const CAMP_STATION: &str = "camp";
+/// The item class of every weapon.
+const WEAPON_CLASS: &str = "Weapon";
 /// First slot key of a player's camp: the count of camps placed in this sim is added. The camps
 /// take the upper half of the station range (the level has far fewer than `1 << 36` stations),
 /// below the loot bags (`1 << 38`).
@@ -686,6 +688,10 @@ pub(super) struct PendingCraft {
     header: FacetHeader,
     /// The recipe gives no item ([`RecipeDetails::skips_item`]).
     skips_item: bool,
+    /// The recipe's tradeskill.
+    tradeskill: Option<String>,
+    /// It is made at a camp.
+    at_camp: bool,
 }
 
 /// What the player picked for a craft besides the recipe and ingredients (2997).
@@ -849,6 +855,11 @@ impl SimWorld {
         let bonus = self.bonus_crafts(entity, recipe_crc, details.tradeskill.as_deref(), crafts);
         tracing::debug!(player = number, recipe = %recipe.id, crafts, bonus, charged, "craft");
         let achievements = details.craft_achievements().map(str::to_owned).collect();
+        let at_camp = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.station.as_deref())
+            .is_some_and(|station| station.to_lowercase().starts_with(CAMP_STATION));
         let ingredients = recipe.ingredients.iter().fold(0_u32, |sum, ingredient| {
             sum.saturating_add(ingredient.quantity)
         });
@@ -870,6 +881,8 @@ impl SimWorld {
             achievements,
             cooldown: details.cooldown,
             skips_item: details.skips_item,
+            tradeskill: details.tradeskill,
+            at_camp,
         });
     }
 
@@ -1292,6 +1305,27 @@ impl SimWorld {
             self.quest_event(craft.number, Event::Crafted(&craft.recipe), now_ms);
             let families = super::item_families(&self.content, &craft.item);
             self.quest_event(craft.number, Event::CraftedFamilies(&families), now_ms);
+            let named_weapon = self
+                .content
+                .item_rolls
+                .item(&craft.item)
+                .is_some_and(|row| row.named)
+                && families
+                    .iter()
+                    .any(|family| family.eq_ignore_ascii_case(WEAPON_CLASS));
+            if !craft.skips_item {
+                self.meta_event(
+                    entity,
+                    super::meta_achievements::MetaEvent::Did(
+                        nw_content::meta_achievements::Done::Crafted {
+                            tradeskill: craft.tradeskill.as_deref(),
+                            named_weapon: named_weapon.then_some(families.as_slice()),
+                            camp: craft.at_camp,
+                        },
+                        u64::from(craft.quantity),
+                    ),
+                );
+            }
             self.season_event(
                 entity,
                 super::seasons::SeasonEvent::Crafted {

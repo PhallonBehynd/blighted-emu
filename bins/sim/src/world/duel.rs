@@ -622,6 +622,13 @@ impl SimWorld {
             },
         );
         for entity in entities {
+            self.meta_event(
+                entity,
+                super::meta_achievements::MetaEvent::Did(
+                    nw_content::meta_achievements::Done::Duel,
+                    super::meta_achievements::ONCE,
+                ),
+            );
             self.put_affiliations(entity, list_version.saturating_add(1), Vec::new());
             self.put_participant_state(
                 entity,

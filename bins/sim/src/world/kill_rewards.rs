@@ -75,6 +75,7 @@ use super::wallet::CoinReason;
 use super::{Player, Position, SimWorld};
 use crate::objectives::Event;
 use crate::player_content::PlayerContent;
+use nw_content::meta_achievements::KillOf;
 
 /// One firing of a gain.
 const ONCE: u32 = 1;
@@ -341,11 +342,17 @@ impl SimWorld {
             .of(vitals)
             .map(|(id, categories)| (id, categories.to_vec()))
             .unwrap_or_default();
+        let grouped = self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| player.social.group().is_some());
         self.meta_event(
             entity,
-            MetaEvent::Kill {
+            MetaEvent::Kill(KillOf {
                 categories: &categories,
-            },
+                grouped,
+                ..KillOf::default()
+            }),
         );
         let weapon = self
             .world

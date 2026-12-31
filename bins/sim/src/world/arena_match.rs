@@ -75,6 +75,9 @@ use crate::stats::{
 /// The game mode names of the matches of an instance sim (`IfInGameMode GameModeName` of the
 /// action lists: `Arena3v3`, `OutpostRush`; the capture the flag queue entry `CaptureTheFlag`).
 const ARENA_GAME_MODE: &str = "Arena3v3";
+/// `GameModeResult` of a won match, and of one in which nobody of the team died.
+const VICTORY: &str = "Victory";
+const FLAWLESS_VICTORY: &str = "FlawlessVictory";
 /// The leaderboard stat of each war board total a match's end counts ([`crate::stats`]).
 const MATCH_FINAL_STATS: [(&str, u8); 3] = [
     (
@@ -285,6 +288,8 @@ pub(super) struct ArenaMatch {
     /// The server ms of `GameModeTimeout`.
     timeout_ms: u64,
     wins: [u32; TEAMS],
+    /// The players that died in any round.
+    fallen: Vec<u64>,
     /// The team that won the last round, while its flag is up.
     round_winner: Option<u8>,
     winner: Option<u8>,
@@ -618,6 +623,7 @@ impl SimWorld {
             debuff_ms: None,
             timeout_ms: server_ms.saturating_add(GAME_MODE_TIMEOUT_MS),
             wins: [0; TEAMS],
+            fallen: Vec::new(),
             round_winner: None,
             winner: None,
             number,
@@ -835,6 +841,9 @@ impl SimWorld {
             return;
         };
         running.participants[index].status = DEAD_STATUS;
+        if !running.fallen.contains(&target) {
+            running.fallen.push(target);
+        }
         let dead = running.participants[index].clone();
         let foe = running
             .of(attacker)
@@ -1233,6 +1242,18 @@ impl SimWorld {
                 )
             })
             .collect();
+        // "Win 100 Arena matches without anybody on your team dying."
+        let flawless = running
+            .participants
+            .iter()
+            .filter(|participant| participant.team == winner)
+            .all(|participant| !running.fallen.contains(&participant.number));
+        let won: Vec<u64> = running
+            .participants
+            .iter()
+            .filter(|participant| participant.team == winner)
+            .map(|participant| participant.number)
+            .collect();
         let mut counts: Vec<(Entity, &'static str, f64)> = Vec::new();
         for participant in &running.participants {
             let result = if participant.team == winner {
@@ -1261,6 +1282,21 @@ impl SimWorld {
             self.count_arena_stat(player, stat_type, value);
         }
         tracing::info!(winner, "arena match ended");
+        for number in won {
+            for result in [VICTORY, FLAWLESS_VICTORY]
+                .into_iter()
+                .take(if flawless { 2 } else { 1 })
+            {
+                self.player_did(
+                    number,
+                    nw_content::meta_achievements::Done::ModeResult {
+                        mode: ARENA_GAME_MODE,
+                        result,
+                    },
+                    super::meta_achievements::ONCE,
+                );
+            }
+        }
         self.tell_duel_winner(winner);
     }
 

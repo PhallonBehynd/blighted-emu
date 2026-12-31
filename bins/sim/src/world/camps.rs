@@ -1038,6 +1038,11 @@ impl SimWorld {
         }
         self.change_camp_members(camp, changes);
         tracing::info!(player = number, "camp built");
+        self.player_did(
+            number,
+            nw_content::meta_achievements::Done::CampBuilt,
+            super::meta_achievements::ONCE,
+        );
         self.fire_game_event(number, BIND_CAMP_EVENT, now_ms);
     }
 

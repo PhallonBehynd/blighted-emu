@@ -703,6 +703,11 @@ impl SimWorld {
             for (faction, at, number) in flagged {
                 if *faction == run.faction && shape.holds(*at) {
                     self.grant_event(*number, takeover, ONE_FIRING, sim_now_ms);
+                    self.player_did(
+                        *number,
+                        nw_content::meta_achievements::Done::ControlPoint,
+                        super::meta_achievements::ONCE,
+                    );
                     self.quest_event(*number, Event::GameEvent(takeover), sim_now_ms);
                     self.quest_event(*number, taken, sim_now_ms);
                 }
@@ -1530,14 +1535,22 @@ mod tests {
             player.masteries.experience(salt.expect("salt"))
         };
         assert_eq!(earn(&mut world, false, 90_000), 0, "not flagged");
-        assert_eq!(earn(&mut world, true, 29_999), 0, "one point short, x3 or not");
+        assert_eq!(
+            earn(&mut world, true, 29_999),
+            0,
+            "one point short, x3 or not"
+        );
         // A log out and a log in: the count is saved with the masteries.
         let content = Arc::clone(&world.content);
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
         let saved = player.masteries.carried();
         assert_eq!(saved.get(FLAGGED_EXPERIENCE), Some(&29_999));
         player.masteries = Masteries::of(&saved, &content.progression, (0, 0));
-        assert_eq!(earn(&mut world, false, 30_000), 0, "flag off: the count waits");
+        assert_eq!(
+            earn(&mut world, false, 30_000),
+            0,
+            "flag off: the count waits"
+        );
         assert_eq!(earn(&mut world, true, 1), 1_500);
         assert_eq!(earn(&mut world, true, 29_999), 1_500, "a new count");
         assert_eq!(earn(&mut world, true, 1), 3_000);

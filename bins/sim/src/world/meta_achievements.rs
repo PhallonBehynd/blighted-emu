@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
-use nw_content::meta_achievements::{MetaKind, MetaRule};
+use nw_content::meta_achievements::{Deed, Done, KillOf, MINUTES_PER_HOUR, MetaKind, MetaRule};
 use nw_content::progression::WEAPON_MASTERY_RANK_TABLE;
 use nw_messages::social::SocialFacet;
 use nw_messages::{
@@ -44,11 +44,8 @@ const NEAR_DENOMINATOR: u64 = 4;
 /// What a player did that a meta achievement counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MetaEvent<'a> {
-    /// It killed a mob of `categories` (`VitalsCategories`).
-    Kill {
-        /// The mob's categories.
-        categories: &'a [String],
-    },
+    /// It killed a mob or a player.
+    Kill(KillOf<'a>),
     /// It gathered with `tradeskill`.
     Gathered {
         /// The gatherable's `Tradeskill`.
@@ -56,11 +53,33 @@ pub(super) enum MetaEvent<'a> {
     },
     /// It died.
     Died,
+    /// It did this, so many times.
+    Did(Done<'a>, u64),
+}
+
+/// The time that counts as a minute played, ms.
+const MINUTE_MS: u64 = 60_000;
+
+/// The places a player charted and the lore pages it found, counted once per version of its
+/// achievements: the many rows that ask for them would each look every achievement up again.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Explored {
+    /// The achievement version it was counted at.
+    version: u64,
+    /// The charted places of each territory.
+    charted: BTreeMap<u32, u64>,
+    /// Every charted place.
+    charted_all: u64,
+    /// The elite ones of them.
+    elite: u64,
+    /// The lore pages found, by lowercase topic.
+    lore: BTreeMap<String, u64>,
 }
 
 /// What the player's meta achievements were last checked against: its level, the version of
-/// its categorical progressions, its achievements and its done quests.
-type Fingerprint = (u32, u64, u64, usize);
+/// its categorical progressions, its achievements, its done quests, its houses and the towns it
+/// was in.
+type Fingerprint = (u32, u64, u64, usize, usize, usize);
 
 /// A player's meta achievements.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -78,6 +97,14 @@ pub(super) struct MetaState {
     /// The titles earned up to the last check; `None` before the first check of this session,
     /// which announces none (`javelin.suppress-player-title-notification-during-initialization`).
     titles: Option<Vec<u32>>,
+    /// The places and lore pages found; `None` before the first check.
+    explored: Option<Explored>,
+    /// The gear version its best gear score was last looked up at.
+    gear_seen: Option<u64>,
+    /// When the minute it plays now started.
+    minute_from_ms: Option<u64>,
+    /// The emote its last input asked for.
+    emote: Option<u32>,
 }
 
 impl MetaState {
@@ -109,10 +136,15 @@ impl MetaState {
 
     /// Raises the counter of each meta achievement that `event` counts for, once per counter.
     fn count(&mut self, rules: &[MetaRule], event: MetaEvent<'_>) {
+        let times = match event {
+            MetaEvent::Did(_, times) => times,
+            _ => ONCE,
+        };
         let keys: BTreeSet<&str> = rules
             .iter()
             .filter(|rule| match (event, &rule.kind) {
-                (MetaEvent::Kill { categories }, kind) => kind.counts_kill(categories),
+                (MetaEvent::Kill(kill), kind) => kind.counts_kill(kill),
+                (MetaEvent::Did(done, _), MetaKind::Count(deed)) => deed.counts(done),
                 (MetaEvent::Gathered { tradeskill }, MetaKind::Gathering(wanted)) => {
                     wanted.eq_ignore_ascii_case(tradeskill)
                 }
@@ -121,14 +153,34 @@ impl MetaState {
             })
             .map(|rule| rule.counter.as_str())
             .collect();
-        if keys.is_empty() {
+        if keys.is_empty() || times == 0 {
             return;
         }
         for key in keys {
             let counter = self.counters.entry(key.to_owned()).or_default();
-            *counter = counter.saturating_add(1);
+            *counter = counter.saturating_add(times);
         }
         self.checked = None;
+    }
+
+    /// Its best item has gear score `gear_score` now: the counters of the gear score keep the
+    /// highest.
+    fn had_gear_score(&mut self, rules: &[MetaRule], gear_score: u64) {
+        for rule in rules
+            .iter()
+            .filter(|rule| rule.kind == MetaKind::BestGearScore)
+        {
+            if self
+                .counters
+                .get(&rule.counter)
+                .copied()
+                .unwrap_or_default()
+                < gear_score
+            {
+                self.counters.insert(rule.counter.clone(), gear_score);
+                self.checked = None;
+            }
+        }
     }
 
     /// The ids of the completed meta achievements whose reward waits.
@@ -150,6 +202,29 @@ impl SimWorld {
         }
     }
 
+    /// Player `number` did `done`, `times` times ([`Self::meta_event`]).
+    pub(super) fn player_did(&mut self, number: u64, done: Done<'_>, times: u64) {
+        if let Some(entity) = self.player_by_number(number) {
+            self.meta_event(entity, MetaEvent::Did(done, times));
+        }
+    }
+
+    /// The input of player `entity` asks for emote `emote` (`None`: for none). The records of an
+    /// emote come in more than one input, so an emote counts when the input before had none.
+    pub(super) fn emote_input(&mut self, entity: Entity, emote: Option<u32>) {
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        if player.meta.emote == emote {
+            return;
+        }
+        let starts = emote.is_some();
+        player.meta.emote = emote;
+        if starts {
+            self.meta_event(entity, MetaEvent::Did(Done::Emote, ONCE));
+        }
+    }
+
     /// Checks the meta achievements of every player in the world whose state changed since
     /// the last check: a completion is kept and noticed (331), and so is the 75 % of one that
     /// asks for it. Then the titles that change earned wait for [`Self::take_title_news`].
@@ -157,10 +232,32 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let rules = content.meta_achievements.rules();
         let mut notices: Vec<(ConnectionRef, ServerMessage)> = Vec::new();
+        let now_ms = self.server_ms;
         let mut query = self.world.query::<&mut Player>();
         for mut player in query.iter_mut(&mut self.world) {
             if !player.own_card_sent {
                 continue;
+            }
+            let minute_from_ms = *player.meta.minute_from_ms.get_or_insert(now_ms);
+            let minutes = now_ms.saturating_sub(minute_from_ms) / MINUTE_MS;
+            if minutes > 0 {
+                player.meta.minute_from_ms = Some(minute_from_ms + minutes * MINUTE_MS);
+                player
+                    .meta
+                    .count(rules, MetaEvent::Did(Done::MinutePlayed, minutes));
+            }
+            let gear_version = player.gear.as_ref().map(super::gear::Gear::version);
+            if player.meta.gear_seen != gear_version {
+                player.meta.gear_seen = gear_version;
+                let best = player.gear.as_ref().map_or(0, |gear| {
+                    gear.best_gear_score(|item| {
+                        content
+                            .item_rolls
+                            .item(item)
+                            .is_some_and(|row| row.durability > 0)
+                    })
+                });
+                player.meta.had_gear_score(rules, u64::from(best));
             }
             let fingerprint = fingerprint(&content, &player);
             if player.meta.checked == Some(fingerprint) {
@@ -226,6 +323,7 @@ impl SimWorld {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
+        explore(&content, &self.achievement_rules, &mut player);
         let answer = match *request {
             MetaAchievementRequest::Summary { header } => {
                 let summary = summary(&content, &self.achievement_rules, &player, header);
@@ -306,7 +404,46 @@ fn fingerprint(content: &PlayerContent, player: &Player) -> Fingerprint {
         player.masteries.versions().0,
         player.flow.achievement_version(),
         player.done_quests.len(),
+        player.travel.homes().len(),
+        player.travel.visited_towns().len(),
     )
+}
+
+/// Counts the places `player` charted and its lore pages anew when its achievements changed.
+fn explore(
+    content: &PlayerContent,
+    achievements: &super::level_flow::AchievementRules,
+    player: &mut Player,
+) {
+    let version = player.flow.achievement_version();
+    if player
+        .meta
+        .explored
+        .as_ref()
+        .is_some_and(|explored| explored.version == version)
+    {
+        return;
+    }
+    let mut explored = Explored {
+        version,
+        ..Explored::default()
+    };
+    let has = |id: &str| player.flow.has_achievement(achievements, id);
+    for (_, territory, elite) in content.charting.places().filter(|(id, ..)| has(id)) {
+        explored.charted_all += 1;
+        explored.elite += u64::from(elite);
+        if let Some(territory) = territory {
+            *explored.charted.entry(territory).or_default() += 1;
+        }
+    }
+    for rule in content.meta_achievements.rules() {
+        if let MetaKind::LorePages(topic) = &rule.kind {
+            let pages = content.meta_achievements.lore_pages(topic);
+            let found = count(pages.iter().filter(|id| has(id)).count());
+            explored.lore.insert(topic.to_lowercase(), found);
+        }
+    }
+    player.meta.explored = Some(explored);
 }
 
 /// Completes every meta achievement of `rules` that `player` reached, until none more does (a
@@ -317,6 +454,7 @@ fn check(
     player: &mut Player,
     rules: &[MetaRule],
 ) -> Vec<MetaProgress> {
+    explore(content, achievements, player);
     let mut notices = Vec::new();
     loop {
         let mut completed_now = Vec::new();
@@ -368,12 +506,48 @@ fn progress_of(
 ) -> u64 {
     let progression = &content.progression;
     let has = |id: &str| player.flow.has_achievement(achievements, id);
-    match &rule.kind {
-        MetaKind::Kills { .. } | MetaKind::Gathering(_) | MetaKind::Deaths => player
+    let counted = || {
+        player
             .meta
             .counters
             .get(&rule.counter)
             .copied()
+            .unwrap_or_default()
+    };
+    let explored = |of: &dyn Fn(&Explored) -> u64| player.meta.explored.as_ref().map_or(0, of);
+    match &rule.kind {
+        MetaKind::Count(Deed::MinutePlayed) => counted() / MINUTES_PER_HOUR,
+        MetaKind::Kills { .. }
+        | MetaKind::Gathering(_)
+        | MetaKind::Deaths
+        | MetaKind::Count(_)
+        | MetaKind::BestGearScore => counted(),
+        MetaKind::Charted(None) => explored(&|explored| explored.charted_all),
+        MetaKind::Charted(Some(territory)) => {
+            explored(&|explored| explored.charted.get(territory).copied().unwrap_or_default())
+        }
+        MetaKind::ChartedElite => explored(&|explored| explored.elite),
+        MetaKind::LorePages(topic) => explored(&|explored| {
+            explored
+                .lore
+                .get(&topic.to_lowercase())
+                .copied()
+                .unwrap_or_default()
+        }),
+        MetaKind::Settlement(id) => u64::from(
+            player
+                .travel
+                .visited_towns()
+                .iter()
+                .any(|town| u32::from(*town) == *id)
+                || content.charting.charted_achievement(*id).is_some_and(has),
+        ),
+        MetaKind::HousesOwned => count(player.travel.homes().len()),
+        MetaKind::AllTradeskills => progression
+            .tradeskills()
+            .iter()
+            .map(|skill| u64::from(player.masteries.rank(progression, &skill.id)))
+            .min()
             .unwrap_or_default(),
         MetaKind::CharacterLevel => u64::from(progression.level_of(player.experience)),
         MetaKind::Progression(id) => u64::from(player.masteries.rank(progression, id)),
@@ -412,6 +586,9 @@ fn progress_of(
         MetaKind::RankTableAny(_) | MetaKind::Untracked(_) => 0,
     }
 }
+
+/// An event that counts one time.
+pub(super) const ONCE: u64 = 1;
 
 /// The summary (1679) of `player` on `header`.
 fn summary(
@@ -548,9 +725,10 @@ mod tests {
         let entity = world.player_by_number(PLAYER).expect("player");
         world.meta_event(
             entity,
-            MetaEvent::Kill {
+            MetaEvent::Kill(KillOf {
                 categories: &["Hostile".to_owned()],
-            },
+                ..KillOf::default()
+            }),
         );
     }
 

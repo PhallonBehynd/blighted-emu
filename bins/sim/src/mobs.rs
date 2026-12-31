@@ -1067,6 +1067,8 @@ pub struct Mobs {
     gm_buckets: BTreeMap<u32, SpawnerBuckets>,
     /// The GM mobs that stay dead, by spawn index ([`Mobs::hold_gm`]).
     gm_held: BTreeSet<u32>,
+    /// Until when a mob stands still and does nothing, by spawn index ([`Mobs::calm`]).
+    calm_until: FxHashMap<u32, u64>,
     /// The buff buckets the spawners of the world spawns give their mobs.
     spawn_buckets: Arc<SpawnBuckets>,
     /// Mobs made since the last [`Mobs::take_made`].
@@ -1710,6 +1712,7 @@ impl Mobs {
             gm_assets: BTreeMap::new(),
             gm_buckets: BTreeMap::new(),
             gm_held: BTreeSet::new(),
+            calm_until: FxHashMap::default(),
             spawn_buckets: Arc::default(),
             made: Vec::new(),
             spawn_draws: Rng48::new(u64::from(combat.mob_id_block)),
@@ -2530,6 +2533,13 @@ impl Mobs {
         if let Some(personal) = spawn_index(entity).and_then(|index| self.personal.get_mut(&index))
         {
             personal.frozen_until_ms = until_ms;
+        }
+    }
+
+    /// Mob `entity`, of any kind, stands still and does nothing until `until_ms`.
+    pub fn calm(&mut self, entity: u64, until_ms: u64) {
+        if let Some(index) = spawn_index(entity) {
+            self.calm_until.insert(index, until_ms);
         }
     }
 
@@ -3375,6 +3385,7 @@ impl Mobs {
         let minions = self.living_minions();
         let perches = self.perches();
         let mut chasers: Vec<u32> = Vec::new();
+        self.calm_until.retain(|_, until_ms| now_ms < *until_ms);
         let steps: Vec<Step> = {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
             for (index, mob) in self.live.awake_mut() {
@@ -3397,6 +3408,10 @@ impl Mobs {
                         .get(&mob_entity(*index))
                         .is_some_and(|held| !held.control.may_fight());
                 if stunned
+                    || self
+                        .calm_until
+                        .get(index)
+                        .is_some_and(|until_ms| now_ms < *until_ms)
                     || self.standing_by.contains(&mob_entity(*index))
                     || self
                         .personal
@@ -5390,6 +5405,10 @@ pub(crate) mod tests {
         assert!(moved(&mobs) < f32::EPSILON, "rooted");
         assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "it thinks");
         mobs.set_held_effects([(mob_entity(0), None)]);
+        // Medea through her intro (live 2026-12-31).
+        mobs.calm(mob_entity(0), 3 * STEPS * TICK_MS);
+        steps(&mut mobs);
+        assert!(moved(&mobs) < f32::EPSILON, "calm");
         steps(&mut mobs);
         assert!(moved(&mobs) > 0.0, "free, it runs");
     }
