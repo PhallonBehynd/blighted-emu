@@ -123,7 +123,7 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
   the least; the whole way up to a mirror counts, and the Moonscale Door lets a player back in.
 - Loot tables with a bias lean to the weapon kinds and armor weights that the player wears; a gear set keeps the weapon masteries
   of its weapons; the PvP track sells perk charms in place of artifacts (`ARTIFACT_CHARMS`); fishing hotspots are found by their
-  own number, run empty after 30, 20 or 10 fish and come back; a thrown dagger looks like one; bait from one of five flints.
+  own number, run empty after 30, 20 or 10 fish and come back; a thrown dagger looks like one; bait from every second flint.
 - An owned house is found again by its place when its plot card has a new id (`rebind_homes`).
 - The enemies of a world boss event notice players by their own senses; heartbeats and inputs of a gateway count under load.
 - The world boss events of Ebonscale Reach stand at another place (`MOVED_SITES`).
@@ -181,3 +181,8 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
 - A player who logs in again within a minute of its logout keeps the raw id that the others' cards name, so they can revive it (`end_lingering`); a downed or dead player drinks no potion.
 - The storage standing cards raise the weight limit of the storages of their territory by 25 each (`storage_bonus_weight`, sent as the container's bonus).
 - Furniture can be salvaged, alone and by class with its own rarity: a fifth of its recipe, or its coins.
+- Storage chests in a house raise the weight limit of its town's storage by their `StorageBonus`, as many as the house type lets count.
+- The upkeep of a territory is paid from the wallet the client names (2738's flag: the company treasury, else the payer's own).
+- A paid town project runs on until it has its points, as long as its company owns the territory (`RUN_ON_MS`).
+- A mob killed whole by one hit shows its first damage 100 ms before its death.
+- An order is completed at an open trading post only; a house is entered within 60 m of its door; the least respawn time holds in the open world only; a downed player uses no item from its bag.
