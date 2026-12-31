@@ -145,6 +145,12 @@ impl SocialWorld {
                 territory,
                 now_ms: at_ms,
             },
+            Transfer::UpkeepFee {
+                territory, at_ms, ..
+            } => TreasuryReason::Upkeep {
+                territory,
+                now_ms: at_ms,
+            },
             Transfer::WarFee(_) => TreasuryReason::WarDeclaration,
             Transfer::ProjectFee(_) => TreasuryReason::TerritoryProgression,
         };
@@ -281,9 +287,9 @@ impl SocialWorld {
         self.change_treasury(Transfer::Withdraw(coins), coins, -change_of(amount));
     }
 
-    /// Pays `payment` from the payer's company treasury, when the payer's rank has the
-    /// [`UPKEEP_RIGHT`] and the treasury holds the cost; the database checks the claim. A
-    /// refused payment is told to the payer's sim.
+    /// Pays `payment` from the payer's company treasury or its own wallet, when the payer's rank
+    /// has the [`UPKEEP_RIGHT`] and the treasury holds the cost it pays; the database checks the
+    /// claim. A refused payment is told to the payer's sim.
     pub(crate) fn pay_upkeep(&mut self, payment: UpkeepPayment) {
         let checked = match self.company_of(payment.character) {
             None => Err("not a member"),
@@ -293,7 +299,7 @@ impl SocialWorld {
                     .companies
                     .get(&company)
                     .map_or(0, |state| state.record.treasury);
-                if funds < payment.cost {
+                if payment.from_treasury && funds < payment.cost {
                     Err("treasury too low")
                 } else {
                     Ok(company)
@@ -315,10 +321,21 @@ impl SocialWorld {
             company,
             amount: payment.cost,
         };
+        if !payment.from_treasury {
+            // A payer that left pays nothing.
+            let fee = Transfer::UpkeepFee {
+                coins,
+                territory: payment.territory,
+                at_ms: payment.at_ms,
+            };
+            self.move_coins(fee, coins.character, -change_of(coins.amount));
+            return;
+        }
         let transfer = Transfer::Upkeep {
             coins,
             territory: payment.territory,
             at_ms: payment.at_ms,
+            from_wallet: false,
         };
         self.change_treasury(transfer, coins, -change_of(payment.cost));
     }
@@ -334,6 +351,34 @@ impl SocialWorld {
             };
             self.out.push(Effect::UpkeepAnswered { sim, answer });
         }
+    }
+
+    /// The wallet coins `coins` of an upkeep payment moved with `result`: the claim's due time
+    /// moves with no change of the treasury.
+    fn upkeep_fee_moved(
+        &mut self,
+        coins: CoinMove,
+        territory: u16,
+        at_ms: u64,
+        result: MoveResult,
+    ) {
+        if result == MoveResult::Done {
+            let transfer = Transfer::Upkeep {
+                coins,
+                territory,
+                at_ms,
+                from_wallet: true,
+            };
+            self.change_treasury(transfer, coins, 0);
+            return;
+        }
+        if result == MoveResult::Unanswered {
+            tracing::error!(character = %coins.character, amount = coins.amount,
+                "upkeep coin move not answered: Unknown whether the coins left; owed back");
+            self.owe(coins);
+        }
+        metrics::counter!(METRIC_UPKEEP, RESULT_LABEL => REFUSED).increment(1);
+        self.answer_upkeep(coins.character, territory, false);
     }
 
     /// The coins of transfer `ticket` moved (`Some` reply) or the sim did not answer (`None`).
@@ -388,6 +433,14 @@ impl SocialWorld {
             (Some(Transfer::Debt(debt)), MoveResult::Refused | MoveResult::Unanswered) => {
                 self.owed.entry(debt.character).or_default().push(debt);
             }
+            (
+                Some(Transfer::UpkeepFee {
+                    coins,
+                    territory,
+                    at_ms,
+                }),
+                result,
+            ) => self.upkeep_fee_moved(coins, territory, at_ms, result),
             (Some(Transfer::WarFee(request)), result) => self.war_fee_moved(request, result),
             (Some(Transfer::ProjectFee(request)), result) => {
                 self.project_fee_moved(request, result);
@@ -418,7 +471,10 @@ impl SocialWorld {
             | Transfer::Refund(coins)
             | Transfer::DepositReturn(coins)
             | Transfer::Upkeep { coins, .. } => coins,
-            Transfer::Debt(_) | Transfer::WarFee(_) | Transfer::ProjectFee(_) => return Vec::new(),
+            Transfer::Debt(_)
+            | Transfer::UpkeepFee { .. }
+            | Transfer::WarFee(_)
+            | Transfer::ProjectFee(_) => return Vec::new(),
         };
         if let TreasuryOutcome::Stored(balance) = outcome
             && let Some(state) = self.companies.get_mut(&coins.company)
@@ -466,7 +522,14 @@ impl SocialWorld {
                 metrics::counter!(METRIC_UPKEEP, RESULT_LABEL => PAID).increment(1);
                 self.answer_upkeep(coins.character, territory, true);
             }
-            Transfer::Upkeep { territory, .. } => {
+            Transfer::Upkeep {
+                territory,
+                from_wallet,
+                ..
+            } => {
+                if from_wallet {
+                    self.give_back(coins);
+                }
                 metrics::counter!(METRIC_UPKEEP, RESULT_LABEL => REFUSED).increment(1);
                 tracing::info!(company = %coins.company, territory, ?outcome,
                     "upkeep not paid: not the owner, not payable yet, or too little coin");
@@ -475,6 +538,7 @@ impl SocialWorld {
             Transfer::Refund(_)
             | Transfer::DepositReturn(_)
             | Transfer::Debt(_)
+            | Transfer::UpkeepFee { .. }
             | Transfer::WarFee(_)
             | Transfer::ProjectFee(_) => {}
         }
@@ -828,12 +892,17 @@ mod tests {
     const UPKEEP: u64 = 100_000;
 
     fn pay(world: &mut SocialWorld, number: u128) -> Vec<Effect> {
+        pay_from(world, number, true)
+    }
+
+    fn pay_from(world: &mut SocialWorld, number: u128, from_treasury: bool) -> Vec<Effect> {
         world.input(
             &sim("sim-a"),
             SocialInput::PayUpkeep(UpkeepPayment {
                 character: character(number),
                 territory: TERRITORY,
                 cost: UPKEEP,
+                from_treasury,
                 at_ms: NOW_MS,
             }),
             NOW_MS,
@@ -890,6 +959,36 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::OwnState { .. })),
             "the members see the new treasury"
         );
+    }
+
+    /// Player report 2026-12-31: an upkeep paid with the own wallet, with an empty treasury, was
+    /// refused, and the client said it was paid.
+    #[test]
+    fn a_governor_pays_the_upkeep_from_the_own_wallet() {
+        let (mut world, company) = company_holding(0);
+        let paid = |effects: &[Effect]| told(effects).iter().map(|told| told.paid).collect::<Vec<_>>();
+        let (ticket, change) = coin_move(&pay_from(&mut world, 1, false));
+        assert_eq!(change, -change_of(UPKEEP), "the wallet pays");
+        let effects = world.coins_moved(ticket, done(), NOW_MS);
+        let (ticket, change, reason) = upkeep_change(&effects).expect("the due time moves");
+        assert_eq!(change, 0, "the treasury pays nothing");
+        assert!(matches!(reason, TreasuryReason::Upkeep { territory: TERRITORY, .. }));
+        let effects = world.treasury_changed(ticket, TreasuryOutcome::Stored(0), NOW_MS);
+        assert_eq!(paid(&effects), [true]);
+        assert_eq!(world.companies[&company].record.treasury, 0);
+
+        let (ticket, _) = coin_move(&pay_from(&mut world, 1, false));
+        let effects = world.coins_moved(ticket, Some(CoinReply::TooFew), NOW_MS);
+        assert_eq!(paid(&effects), [false], "too few coins");
+        assert!(upkeep_change(&effects).is_none());
+
+        let (ticket, _) = coin_move(&pay_from(&mut world, 1, false));
+        let (ticket, ..) =
+            upkeep_change(&world.coins_moved(ticket, done(), NOW_MS)).expect("a change");
+        let effects = world.treasury_changed(ticket, TreasuryOutcome::Refused, NOW_MS);
+        assert_eq!(paid(&effects), [false], "not payable yet");
+        assert_eq!(coin_move(&effects).1, change_of(UPKEEP), "the coins go back");
+        assert!(pay_from(&mut world, 2, false).iter().all(|effect| !matches!(effect, Effect::MoveCoins { .. })), "no right");
     }
 
     #[test]

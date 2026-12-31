@@ -624,6 +624,7 @@ mod tests {
                         duplicate_limit: Some(2),
                         trophy_effect: None,
                         storage: false,
+                        storage_bonus: 0,
                     },
                 ),
                 (
@@ -634,6 +635,7 @@ mod tests {
                         duplicate_limit: Some(1),
                         trophy_effect: Some(TROPHY_EFFECT.to_owned()),
                         storage: false,
+                        storage_bonus: 0,
                     },
                 ),
             ]),

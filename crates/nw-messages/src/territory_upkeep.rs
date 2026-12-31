@@ -12,7 +12,7 @@
 //! - 2738 `TerritoryInteractorComponentServerFacet_RequestPayUpkeepCost` (client): the header, a
 //!   `u16` territory, a flag byte and a `u64` cost (client signature `RequestPayUpkeepCost(
 //!   ranged_int<u16>, bool, ranged_int<u64, 0, 10000000000>)`, `FUN_14481ace0`). Observed once:
-//!   `0006 01 00000000000186a0` at 1783335287110: territory 6, flag 1 (meaning Unknown), cost
+//!   `0006 01 00000000000186a0` at 1783335287110: territory 6, flag 1 (the treasury pays), cost
 //!   100,000 (`UpkeepCost` 1,000,000 x `UpkeepModifier` 0.1). Retail sent no answer message.
 //! - 453 `TerritoryInteractorComponentServerFacet_RequestStartProject` (client): the header, a
 //!   `u32` project (`Crc32`), a flag byte and a second `u32` (client signature
@@ -98,7 +98,9 @@ pub struct PayUpkeepCostMsg {
     pub header: FacetHeader,
     /// The territory.
     pub territory: u16,
-    /// The flag (1 in the one retail call; meaning Unknown).
+    /// The company treasury pays (else the player's own wallet). Observed: 1 in the retail call,
+    /// whose treasury fell; the Lua (`territoryinfotab.luac` `OnConfirmPayout`) passes its
+    /// `useCompanyWallet`.
     pub flag: bool,
     /// The cost the client shows, hundredths of a coin.
     pub cost: u64,

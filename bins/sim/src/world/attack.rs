@@ -12269,6 +12269,8 @@ pub(super) mod tests {
                     .sum()
             };
             world.drink(1, slot::QUICK_SLOT_1, NOW, SERVER_TIME);
+            let worn = super::super::item_calls::UsedFrom::Worn(slot::QUICK_SLOT_1);
+            world.consume(entity, 1, gear::tests::POTION, worn, NOW);
             let vitals = world.world.get::<Vitals>(entity).expect("vitals");
             assert!(vitals.health.is_dead(), "downed: {downed}");
             assert_eq!(carried(&world), POTIONS, "none is used up");

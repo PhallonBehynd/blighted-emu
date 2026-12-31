@@ -1341,11 +1341,17 @@ impl SimWorld {
     /// step asked for it, and the trial had to be left (a player, live 2026-12-30). In the open
     /// world an object may serve many players and grows back, so it stays free there.
     fn before_its_step(&self, number: u64, gatherable: &Gatherable) -> bool {
-        self.instance_sim
-            && self
-                .quests_of_player(number)
+        if !self.instance_sim {
+            return false;
+        }
+        let quests = self.quests_of_player(number);
+        // A step of any quest that takes from it now goes first.
+        quests
+            .iter()
+            .any(|quest| quest.run.gathers_later(&gatherable.id))
+            && quests
                 .iter()
-                .any(|quest| quest.run.gathers_later(&gatherable.id))
+                .all(|quest| quest.run.gather_drops(&gatherable.id).is_empty())
     }
 
     /// Whether player `entity` has the achievements that lock `object` asks for; true for an
@@ -6196,7 +6202,9 @@ pub(crate) mod tests {
         const PURIFIED: &str = "99E_MSQ_09_PurifiedStaff";
         const QUEST: &str = "99e_msq_09_themotherwell";
         const PLACED: &str = "99E_Motherwell_MSQ_PlaceStaff_interact";
-        for instance in [true, false] {
+        /// Another quest, whose step takes the same item from the object at once.
+        const OTHER: &str = "another_quest";
+        for (instance, other) in [(true, false), (true, true), (false, false)] {
             let (mut world, entity) = admitted();
             world.instance_sim = instance;
             let mut content = (*world.content).clone();
@@ -6211,11 +6219,11 @@ pub(crate) mod tests {
                 ..TaskRow::default()
             };
             content.quests = QuestBook::build(
-                [ObjectiveRow {
-                    id: QUEST.to_owned(),
-                    root: "Staff".to_owned(),
+                [(QUEST, "Staff"), (OTHER, "Have")].map(|(id, root)| ObjectiveRow {
+                    id: id.to_owned(),
+                    root: root.to_owned(),
                     ..ObjectiveRow::default()
-                }],
+                }),
                 TaskBook::new(vec![
                     TaskRow {
                         sub_tasks: vec!["Place".to_owned(), "Take".to_owned()],
@@ -6233,14 +6241,25 @@ pub(crate) mod tests {
                         target_qty: Some(1),
                         ..step("Take", "TaskGatherAndReturnItems")
                     },
+                    TaskRow {
+                        item_name: Some(PURIFIED.to_owned()),
+                        item_drop_vc: Some(STAFF.to_owned()),
+                        item_drop_probability: Some(100),
+                        target_qty: Some(1),
+                        ..step("Have", "TaskHaveAndReturnItems")
+                    },
                 ]),
             );
             world.content = Arc::new(content);
             place_nodes(&mut world, NUMBER, &[STAFF]);
             world.start_quest(NUMBER, QUEST, NOW).expect("quest");
+            if other {
+                world.start_quest(NUMBER, OTHER, NOW).expect("quest");
+            }
             world.gather_open_world(entity, NUMBER, request(1, 0x16, STAFF), &[], NOW);
-            assert_eq!(world.open_gathers.is_empty(), instance, "too early");
-            if instance {
+            let early = instance && !other;
+            assert_eq!(world.open_gathers.is_empty(), early, "too early");
+            if early {
                 world.quest_event(NUMBER, crate::objectives::Event::GameEvent(PLACED), NOW);
                 world.gather_open_world(entity, NUMBER, request(1, 0x16, STAFF), &[], NOW);
                 assert_eq!(world.open_gathers.len(), 1, "its step runs");

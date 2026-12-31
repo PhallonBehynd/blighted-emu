@@ -217,6 +217,8 @@ pub struct UpkeepPayment {
     pub territory: u16,
     /// The cost, hundredths of a coin.
     pub cost: u64,
+    /// The company treasury pays (else the payer's own wallet).
+    pub from_treasury: bool,
     /// When the player asked, Unix milliseconds.
     pub at_ms: u64,
 }
@@ -617,6 +619,7 @@ mod tests {
                     character,
                     territory: 6,
                     cost: 100_000,
+                    from_treasury: true,
                     at_ms: 1_000,
                 }),
                 SocialInput::StartTownProject(TownProjectStart {

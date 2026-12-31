@@ -302,7 +302,7 @@ impl TerritoryJob {
                 at_ms,
             } = gain;
             match add_project_points(world, territory, kind, upgrade, points, at_ms).await {
-                Ok(progress) => tracing::debug!(
+                Ok(progress) => tracing::info!(
                     territory,
                     kind,
                     ?upgrade,

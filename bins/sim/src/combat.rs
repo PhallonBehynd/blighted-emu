@@ -668,6 +668,28 @@ pub(crate) mod tests {
         )
     }
 
+    /// Review 2026-12-31: the least respawn time names the open world, and applied to trials and
+    /// matches too.
+    #[test]
+    fn the_least_respawn_time_is_a_rule_of_the_open_world_only() {
+        let least_ms = |role| {
+            let mut config = committed();
+            config.role = role;
+            config.combat.enemy_respawn_least_ms = 300_000;
+            let combat = config.combat_settings(
+                Arc::new(test_data()),
+                Arc::from([]),
+                test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
+            );
+            combat.enemy_respawn_least_ms
+        };
+        let open = committed().role;
+        assert!(open != crate::config::SimRole::Instance);
+        assert_eq!(least_ms(open), 300_000);
+        assert_eq!(least_ms(crate::config::SimRole::Instance), 0);
+    }
+
     /// The test AI: the test mob type runs the test tree (`mob_ai::test_support`).
     pub(crate) fn test_mob_ai() -> Arc<crate::mob_ai::MobAi> {
         Arc::new(crate::mob_ai::test_support::test_ai(&[

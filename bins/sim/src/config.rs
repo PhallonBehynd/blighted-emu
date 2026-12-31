@@ -943,7 +943,12 @@ impl SimConfig {
             sleep_after_ms: combat.sleep_after_ms,
             attack_reach_m: combat.attack_reach_m,
             mob_respawn_ms: combat.mob_respawn_ms,
-            enemy_respawn_least_ms: combat.enemy_respawn_least_ms,
+            // A rule of the open world: a trial or a match keeps the times of its own spawners.
+            enemy_respawn_least_ms: if self.role == SimRole::Instance {
+                0
+            } else {
+                combat.enemy_respawn_least_ms
+            },
             named_respawn_ms: combat.named_respawn_ms,
             world_mobs_respawn: true,
             armor_share: combat.armor_share,

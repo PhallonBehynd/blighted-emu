@@ -204,6 +204,19 @@ pub(crate) enum Transfer {
         territory: u16,
         /// When the player asked, Unix milliseconds.
         at_ms: u64,
+        /// The payer's wallet paid already: the treasury gives nothing, and a refused payment
+        /// goes back to the payer.
+        from_wallet: bool,
+    },
+    /// An upkeep payment from the player's wallet: its coins leave the player, then the claim's
+    /// due time moves ([`Self::Upkeep`]).
+    UpkeepFee {
+        /// The wallet coins.
+        coins: CoinMove,
+        /// The territory id of the claim.
+        territory: u16,
+        /// When the player asked, Unix milliseconds.
+        at_ms: u64,
     },
     /// A war declaration paid from the player's wallet: its coins leave the player, then the
     /// declaration goes to the database ([`crate::war_declaration`]).

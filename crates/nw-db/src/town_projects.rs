@@ -6,7 +6,8 @@
 //! Observed (retail claims 3086, wars and sieges findings "Town projects"): a completed project
 //! is Blocking ([`PROJECT_BLOCKING`]) in the same claims state that shows its category's tier at
 //! the project's level; later its slot is empty. Inferred: a project runs from its start to
-//! its end time; at its end an Active project without its points is Expired ([`PROJECT_EXPIRED`])
+//! its end time; at its end an Active project without its points runs on (Expired,
+//! [`PROJECT_EXPIRED`], when its company does not own the territory any more)
 //! and a Blocking one frees the slot ([`advance_town_projects`]); an Expired or Cancelled project
 //! keeps its slot until the next start replaces it.
 //!
@@ -32,6 +33,10 @@ const TIME_FIELD: &str = "town project time";
 
 /// `SettlementProgressionState` Active: the missions add points (client enum `FUN_142f94920`).
 pub const PROJECT_ACTIVE: u8 = 0;
+/// How much longer a paid project runs that has not its points at its end, ms. Our rule, not
+/// retail's (player report 2026-12-31): with few players a day (`CompletionTimeMinutes`) is too
+/// short for the points, and the client goes on showing the expired project as active.
+const RUN_ON_MS: u64 = 86_400_000;
 /// `SettlementProgressionState` Completed (the always available project's state in every
 /// retail claim).
 pub const PROJECT_COMPLETED: u8 = 1;
@@ -492,7 +497,8 @@ pub async fn add_project_points(
     Ok(ProjectProgress::Completed)
 }
 
-/// Ends the projects whose end is at or before Unix ms `now_ms`: an Active one is Expired, a
+/// Ends the projects whose end is at or before Unix ms `now_ms`: an Active one of the territory's
+/// owner runs on ([`RUN_ON_MS`]), one of another company is Expired, a
 /// Blocking one frees its slot; the buffs whose end it is go. The count of projects and buffs
 /// changed.
 ///
@@ -502,6 +508,17 @@ pub async fn add_project_points(
 pub async fn advance_town_projects(world: &PgPool, now_ms: u64) -> Result<u64, DbError> {
     let now = to_column(now_ms, TIME_FIELD)?;
     let mut transaction = world.begin().await?;
+    let run_on = sqlx::query(
+        "UPDATE territory_project p SET state = $1, ends_ms = $3 + $4 FROM territory_owner o \
+         WHERE p.state IN ($1, $2) AND p.ends_ms <= $3 \
+         AND o.territory_id = p.territory_id AND o.company_id = p.company_id",
+    )
+    .bind(i16::from(PROJECT_ACTIVE))
+    .bind(i16::from(PROJECT_EXPIRED))
+    .bind(now)
+    .bind(to_column(RUN_ON_MS, TIME_FIELD)?)
+    .execute(&mut *transaction)
+    .await?;
     let expired =
         sqlx::query("UPDATE territory_project SET state = $1 WHERE state = $2 AND ends_ms <= $3")
             .bind(i16::from(PROJECT_EXPIRED))
@@ -519,7 +536,7 @@ pub async fn advance_town_projects(world: &PgPool, now_ms: u64) -> Result<u64, D
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;
-    Ok(expired.rows_affected() + freed.rows_affected() + ended.rows_affected())
+    Ok(run_on.rows_affected() + expired.rows_affected() + freed.rows_affected() + ended.rows_affected())
 }
 
 #[cfg(all(test, feature = "infra"))]
@@ -730,7 +747,7 @@ mod infra_tests {
     }
 
     #[tokio::test]
-    async fn a_project_expires_at_its_end_or_is_cancelled_by_the_owner() {
+    async fn a_project_runs_on_for_its_owner_and_expires_for_another() {
         with_test_schema(async |pool| {
             WORLD_MIGRATOR.run(pool).await.expect("migrate");
             let owner = company(pool, OWNER, 1).await;
@@ -783,8 +800,40 @@ mod infra_tests {
                 ProjectStarted::Started { treasury: None },
                 "a cancelled project frees its slot for a new start"
             );
+            // The owner's project runs on, and its missions count (player report 2026-12-31).
             assert_eq!(
                 advance_town_projects(pool, START_MS + DAY_MS)
+                    .await
+                    .expect("advance"),
+                1
+            );
+            let running = town_projects(pool).await.expect("projects")[0].clone();
+            assert_eq!(running.state, PROJECT_ACTIVE);
+            assert_eq!(running.ends_ms, START_MS + 2 * DAY_MS);
+            let late = START_MS + DAY_MS + 1;
+            assert_eq!(
+                add_project_points(pool, TERRITORY, SETTLEMENT, Some(COOKING), 10, late)
+                    .await
+                    .expect("points"),
+                ProjectProgress::Added
+            );
+            // One that expired before this rule runs again, with its points.
+            sqlx::query("UPDATE territory_project SET state = $1")
+                .bind(i16::from(PROJECT_EXPIRED))
+                .execute(pool)
+                .await
+                .expect("expire");
+            advance_town_projects(pool, START_MS + 2 * DAY_MS)
+                .await
+                .expect("advance");
+            let again = town_projects(pool).await.expect("projects")[0].clone();
+            assert_eq!((again.state, again.points), (PROJECT_ACTIVE, 10));
+            // Another company's territory now: it expires.
+            set_territory_owner(pool, TERRITORY, OTHER)
+                .await
+                .expect("new owner");
+            assert_eq!(
+                advance_town_projects(pool, START_MS + 3 * DAY_MS)
                     .await
                     .expect("advance"),
                 1

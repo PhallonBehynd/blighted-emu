@@ -1670,6 +1670,16 @@ impl SimWorld {
         let Some(entity) = self.by_connection.get(&caller.connection).copied() else {
             return;
         };
+        // As a new order: without an open trading post there is no tax of a post to pay, and an
+        // order of the market merchant holds none (its buy price is above its sell price then).
+        let posted = self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| self.economy.posts.contains_key(&player.number));
+        if !posted {
+            tracing::warn!(character = %caller.character, "completion with no trading post open");
+            return self.reply(caller, &[action_failed(caller, failure::INVALID_OUTPOST)]);
+        }
         let tax_rate = self.completer_rate(entity, order);
         let of_market = order.creator == MARKET_CHARACTER && order.kind == OrderKind::Buy;
         let market_price = of_market.then(|| {
@@ -4052,6 +4062,35 @@ pub(super) mod tests {
         let least = with(101, true);
         assert!(least >= TAX / 2.0);
         assert!(1.005 * (1.0 - least) < 1.0 + least, "no money from nothing");
+    }
+
+    /// Review 2026-12-31: a completion without an open trading post paid the order's own rate,
+    /// which is 0 for the market merchant's orders.
+    #[test]
+    fn a_completion_without_an_open_trading_post_is_refused() {
+        let (mut world, _, buyer) = traders(0.05);
+        let order = market_order();
+        let caller = world
+            .caller(
+                buyer,
+                FacetHeader::of(nw_messages::contracts::CONTRACTS_COMPONENT, BUYER_NUMBER),
+                [1; RAW_ID_LEN],
+            )
+            .expect("caller");
+        let call = || CompletionCall {
+            kind: ContractKind::Sell.value(),
+            units: 1,
+            item_crc: 0,
+            gear_score: 0,
+        };
+        world.economy.posts.remove(&BUYER_NUMBER);
+        world.complete_inspected(&caller, &order, call());
+        assert!(world.take_economy_jobs().is_empty(), "no trade");
+        let coins = world.world.get::<Player>(buyer).expect("buyer").coins;
+        assert_eq!(coins, COINS_HELD);
+        world.economy.posts.insert(BUYER_NUMBER, OUTPOST);
+        world.complete_inspected(&caller, &order, call());
+        assert_eq!(world.take_economy_jobs().len(), 1, "at a trading post");
     }
 
     /// An order at [`OUTPOST`], at the settlement's tax.

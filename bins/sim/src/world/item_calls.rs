@@ -686,6 +686,16 @@ impl SimWorld {
         from: UsedFrom,
         now_ms: u64,
     ) {
+        // A dead or downed player uses nothing, from the bag either: the item would be gone and heal
+        // nobody.
+        if self
+            .world
+            .get::<Vitals>(entity)
+            .is_some_and(|vitals| vitals.health.is_dead())
+        {
+            tracing::debug!(player = number, item = %item_id, "use: the player is down");
+            return;
+        }
         let content = Arc::clone(&self.content);
         let item_id = item_id.to_owned();
         if content.is_item_disabled(&item_id) {
@@ -977,25 +987,59 @@ impl SimWorld {
                 .is_some_and(|gear| gear.stored_items(storage).is_some())
     }
 
-    /// What the storage cards ([`STORAGE_BONUS`]) of player `entity` add to the weight of the
-    /// storage it shows: those of the territory that storage's settlement lies in, wherever the
-    /// player stands. 0 with no storage shown.
+    /// What the storage cards ([`STORAGE_BONUS`]) and the house chests of player `entity` add to
+    /// the weight of the storage it shows: those of the territory that storage's settlement lies
+    /// in, wherever the player stands. 0 with no storage shown.
     pub(super) fn shown_storage_bonus(&self, entity: Entity) -> u32 {
         let content = &self.content;
         let bonus = || {
             let player = self.world.get::<Player>(entity)?;
             let storage = player.gear.as_ref()?.shown_storage()?;
             let bonus = lowercase_crc32(STORAGE_BONUS);
-            let points = storage_territories(content, &storage)
+            let territories = storage_territories(content, &storage);
+            let chests = self.house_storage_bonus(player, &territories);
+            let points = territories
                 .iter()
                 .map(|id| {
                     let pool = territory_pool_crc(id);
                     player.masteries.territory_point_level(pool, bonus)
                 })
                 .max()?;
-            Some(storage_bonus_weight(points))
+            Some(storage_bonus_weight(points).saturating_add(chests))
         };
         bonus().unwrap_or_default()
+    }
+
+    /// The `StorageBonus` of the storage chests in the houses that `player` owns in one of
+    /// `territories`: in each house its best chests, as many as its type lets count.
+    fn house_storage_bonus(&self, player: &Player, territories: &[String]) -> u32 {
+        let content = &self.content;
+        let rules = &content.travel;
+        player
+            .travel
+            .homes()
+            .iter()
+            .filter(|home| {
+                let area = u32::from(home.record.territory);
+                let territory = content.charting.territory_of(area).unwrap_or(area);
+                territories.contains(&territory.to_string())
+            })
+            .flat_map(|home| {
+                let mut chests: Vec<u32> = home
+                    .items
+                    .iter()
+                    .filter_map(|placed| rules.furniture(placed.item))
+                    .filter(|furniture| furniture.storage)
+                    .map(|furniture| furniture.storage_bonus)
+                    .collect();
+                chests.sort_unstable_by(|a, b| b.cmp(a));
+                let limit = rules
+                    .house_type_of_crc(home.record.house_type)
+                    .map_or(0, |house_type| house_type.storage_limit);
+                chests.truncate(limit);
+                chests
+            })
+            .fold(0, u32::saturating_add)
     }
 
     /// Player `number` (`entity`) uses a storage chest or opens a bag of its dropped items with
@@ -2540,6 +2584,71 @@ mod tests {
             assert_eq!(limit(&mut world, NOW + 66), Some(500), "the other town's");
             world.close_container(entity);
             assert_eq!(limit(&mut world, NOW + 99), Some(0), "closed");
+        }
+
+        /// User 2026-12-31: a storage chest in a house adds its `StorageBonus` to the town's
+        /// storage, as many chests of a house as its type lets count.
+        #[test]
+        fn house_chests_raise_the_limit_of_the_storage_of_their_town() {
+            use crate::territory_map::TerritoryMap;
+            use crate::territory_map::tests::square;
+            use crate::travel_rules::{Furniture, HouseType};
+            const HERE: u16 = 12;
+            const HOUSE: &str = "HouseTypeTier2";
+            let chest = |index: u32, storage_bonus| {
+                let furniture = Furniture {
+                    item_id: format!("chest{index}"),
+                    ranking_points: 0.0,
+                    duplicate_limit: None,
+                    trophy_effect: None,
+                    storage: true,
+                    storage_bonus,
+                };
+                (index, furniture)
+            };
+            let mut world = world_of(PlayerContent {
+                territory_map: TerritoryMap::build(vec![square(HERE, [0.0, 10.0, 0.0], 50.0)], []),
+                travel: crate::travel_rules::TravelRules::default().with_housing(
+                    vec![HouseType {
+                        id: HOUSE.to_owned(),
+                        crc: lowercase_crc32(HOUSE),
+                        cost: 1,
+                        cooldown_ms: 0,
+                        max_items: 9,
+                        storage_limit: 2,
+                    }],
+                    &[],
+                    std::collections::HashMap::from([chest(1, 4_000), chest(2, 10_500)]),
+                ),
+                ..PlayerContent::default()
+            });
+            let entity = world.by_connection[&connection(1)];
+            let home = |territory, chests: &[u32]| nw_bus::OwnedHome {
+                plot: [territory as u8; RAW_ID_LEN],
+                position: nw_bus::StoredPoint::default(),
+                purchased_ms: 0,
+                items: (0..)
+                    .zip(chests)
+                    .map(|(index, item)| nw_bus::HousingItem {
+                        index,
+                        item: *item,
+                        position: nw_bus::StoredPoint::default(),
+                        rotation: [0; 4],
+                    })
+                    .collect(),
+                record: nw_bus::HomeRecord {
+                    territory,
+                    house_type: lowercase_crc32(HOUSE),
+                    ..nw_bus::HomeRecord::default()
+                },
+            };
+            let homes = vec![home(HERE, &[1, 2, 1]), home(HERE + 1, &[2])];
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.travel.own_for_test(homes);
+            open_storage(&mut world);
+            tick(&mut world, NOW);
+            let bonus = gear_of(&world).states().second_container.bonus_max_encumbrance;
+            assert_eq!(bonus, Some(14_500), "the two best chests of the house here");
         }
 
         /// Every settlement and outpost of the game's open world lies in a territory with cards,

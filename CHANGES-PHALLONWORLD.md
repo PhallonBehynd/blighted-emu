@@ -179,3 +179,5 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
 - The trading post lists every storage of a player: the client's one-town storage limit no longer stops an order; refused orders are logged.
 - The inputs of all players run side by side: they wait until every player has one, at most until a few milliseconds before the next tick (`input_gather.rs`); an input reads the bag weight share of the last tick instead of working it out again.
 - A player who logs in again within a minute of its logout keeps the raw id that the others' cards name, so they can revive it (`end_lingering`); a downed or dead player drinks no potion.
+- The storage standing cards raise the weight limit of the storages of their territory by 25 each (`storage_bonus_weight`, sent as the container's bonus).
+- Furniture can be salvaged, alone and by class with its own rarity: a fifth of its recipe, or its coins.

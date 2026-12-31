@@ -136,6 +136,8 @@ pub struct HouseType {
     pub cooldown_ms: u64,
     /// `Max Number Total Housing Items (Without Perks)`.
     pub max_items: usize,
+    /// How many storage chests in it count (`LimiterStorage` of `Housing Tag Limits`).
+    pub storage_limit: usize,
 }
 
 /// A house plot of the level and its house type (an index of the house types).
@@ -162,6 +164,9 @@ pub struct TeleporterRule {
 
 /// The `HousingTags` tag of a storage chest (build 25810808: 14 of 1,084 housing items).
 const STORAGE_TAG: &str = "IsStorage";
+/// The tag whose limit in `Housing Tag Limits` (`LimiterLighting:38,LimiterStorage:2`) is the
+/// count of storage chests of a house.
+const STORAGE_LIMIT: &str = "LimiterStorage";
 /// What parts the tags of `HousingTags` (`OnFloor+IsStorage+LimiterStorage`).
 const HOUSING_TAG_SEPARATOR: char = '+';
 
@@ -182,6 +187,9 @@ pub struct Furniture {
     pub trophy_effect: Option<String>,
     /// Whether it is a storage chest ([`STORAGE_TAG`]): its use opens the town's storage.
     pub storage: bool,
+    /// `StorageBonus`: what this chest, placed in a house, adds to the weight the storage of the
+    /// house's town holds, in the item table's unit (a tenth of the shown weight).
+    pub storage_bonus: u32,
 }
 
 /// The housing rules.
@@ -887,8 +895,19 @@ fn house_types(tables: &Tables) -> Vec<HouseType> {
                 .saturating_mul(MS_PER_MINUTE),
             max_items: usize::try_from(row.max_number_total_housing_items_without_perks)
                 .unwrap_or_default(),
+            storage_limit: storage_limit(&row.housing_tag_limits),
         })
         .collect()
+}
+
+/// The [`STORAGE_LIMIT`] of the tag limits `limits`; 0 without one.
+fn storage_limit(limits: &str) -> usize {
+    limits
+        .split(',')
+        .filter_map(|limit| limit.split_once(':'))
+        .find(|(tag, _)| tag.trim() == STORAGE_LIMIT)
+        .and_then(|(_, count)| count.trim().parse().ok())
+        .unwrap_or_default()
 }
 
 /// The furniture of `tables` by client item index (the index the item catalog `kits` gives each
@@ -923,6 +942,10 @@ pub(crate) fn furniture(tables: &Tables, kits: &StarterKits) -> HashMap<u32, Fur
                         tags.split(HOUSING_TAG_SEPARATOR)
                             .any(|tag| tag.trim() == STORAGE_TAG)
                     }),
+                    storage_bonus: row
+                        .storage_bonus
+                        .and_then(|bonus| u32::try_from(bonus).ok())
+                        .unwrap_or_default(),
                 },
             ))
         })
@@ -1563,6 +1586,12 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_house_type_names_how_many_storage_chests_count() {
+        assert_eq!(storage_limit("LimiterLighting:38,LimiterStorage:2,LimiterTrophyBuff:5"), 2);
+        assert_eq!(storage_limit("LimiterLighting:38"), 0);
+    }
+
+    #[test]
     fn the_housing_rules_give_cost_taxes_cooldown_reset_and_recompute() {
         let tier_2 = HouseType {
             id: "HouseTypeTier2".to_owned(),
@@ -1570,6 +1599,7 @@ pub(crate) mod tests {
             cost: 1_000_000,
             cooldown_ms: 180 * MS_PER_MINUTE,
             max_items: 125,
+            storage_limit: 2,
         };
         assert_eq!(tier_2.crc, 0xd0e4_0188, "the retail housing state's CRC");
         let rules = HousingRules {
@@ -1614,6 +1644,7 @@ pub(crate) mod tests {
             cost: 2_000_000,
             cooldown_ms: 120 * MS_PER_MINUTE,
             max_items: 200,
+            storage_limit: 0,
         };
         let plot = HousingPlot {
             id: 0x6a41_43a0_cd66_37c7,

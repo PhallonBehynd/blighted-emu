@@ -36,10 +36,10 @@ pub(super) const TURN_IN_TAGS: [&str; 2] = ["ReturnToGiver", "ReturnToAnyGiver"]
 /// use, `SQ-Monarchs-Bluffs` 39.013 s).
 const TOWN_BOARD_EXPIRATION_NS: u64 = 0;
 
-/// Told to a player who takes a town mission it already has from another town: the journal holds
-/// each mission once.
-const MISSION_HELD: &str = "You already have this mission from another town. Finish or cancel \
-                            that one first, then you can take it here.";
+/// Told to a player who takes a town mission it already has, from this town or another one: the
+/// journal holds each mission once.
+const MISSION_HELD: &str = "You already have this mission. Finish or cancel it first, then you \
+                            can take it here.";
 
 /// The mission board a player opened last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

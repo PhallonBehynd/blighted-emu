@@ -1,5 +1,1 @@
-schema = 1
-kind = "loot_table"
-action = "override"
-id = "SingleStone_Probs"
-item = { 2 = "80000" }
+# User 2026-12-31: nightcrawler and glowworm bait from every second picked up flint (retail 1 of 8).

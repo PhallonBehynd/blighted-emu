@@ -35,6 +35,13 @@ const ALERT_STAND_MS: u64 = 2_000;
 /// the work to a thread some tens of them.
 pub(super) const CARDS_PER_THREAD: usize = 128;
 
+/// The health a client is shown between a whole mob's one killing hit and its death.
+const LEFT_AT_ONE_HIT: u32 = 1;
+/// How long it is shown, ms: some frames of the client. Inferred (player reports 2026-12-29 and
+/// 2026-12-31): the bar of a mob that died of its first hit stayed full, when the first damage
+/// and the death came as one change; in every retail fight they were two.
+const ONE_HIT_MS: u64 = 100;
+
 /// What the last card of a mob told. A mob that left every view forgets it: its next card is a
 /// first one.
 #[derive(Debug, Clone, Default)]
@@ -79,11 +86,23 @@ struct KeptView {
     skinned: bool,
     /// when it fell to death's door (server ms), while it lies there
     door_since_ms: Option<u64>,
+    /// When one hit killed it whole (server ms).
+    one_hit_ms: Option<u64>,
     /// Its CAGE actions already logged as having no client number ([`tree_pose`]).
     unnumbered_actions: HashSet<u32>,
 }
 
 impl KeptView {
+    /// Whether a mob without health shows its first damage still, and not its death: its clients
+    /// saw it whole (`was_whole`) at the last step, or less than [`ONE_HIT_MS`] ago.
+    fn one_hit_kill(&mut self, was_whole: bool, server_ms: u64) -> bool {
+        if was_whole {
+            self.one_hit_ms = Some(server_ms);
+        }
+        self.one_hit_ms
+            .is_some_and(|hit_ms| server_ms.saturating_sub(hit_ms) < ONE_HIT_MS)
+    }
+
     /// what of death's door changed for a mob with health `health`, which lies there now
     /// (`at_door`) or not
     fn door_step(&mut self, at_door: bool, health: u32, server_ms: u64) -> Option<DoorStep> {
@@ -309,9 +328,18 @@ impl SimWorld {
         shown: &mut ShownMob,
         facts: &CardFacts<'_>,
     ) -> Option<MobCard> {
-        let (position, state) = shown.now?;
+        let (position, true_state) = shown.now?;
         let content = &self.content;
         let (view, kept) = (&mut shown.view, &mut shown.kept);
+        let mut state = true_state;
+        let most = state.most_health();
+        if state.health == 0
+            && most > LEFT_AT_ONE_HIT
+            && !self.mobs.at_door(entity)
+            && kept.one_hit_kill(view.health == Some(most), facts.server_time)
+        {
+            state.health = LEFT_AT_ONE_HIT;
+        }
         let owner = self.mobs.owner(entity);
         let mut card = card_of(entity, position, state, owner);
         card.rotation = self
@@ -391,7 +419,7 @@ impl SimWorld {
             let pose = MobPose {
                 position,
                 fighting: last_move || self.mobs.fighting(entity).unwrap_or(false),
-                dead: (state.health == 0 && !card.at_door || self.mobs.died_ms(entity).is_some())
+                dead: (true_state.health == 0 && !card.at_door || self.mobs.died_ms(entity).is_some())
                     && !last_move,
                 target,
                 phase_two: self.mobs.phase_two(entity).is_some(),
@@ -568,6 +596,17 @@ mod tests {
         assert_eq!(kept.door_step(true, 0, FELL_MS), Some(DoorStep::Reached));
         let stands = kept.door_step(false, VIEW_HEALTH, FELL_MS + 1);
         assert_eq!(stands, Some(DoorStep::StoodUp));
+    }
+
+    /// Reports 9e04dc and 053cb5: the bar of a mob killed by its first hit stayed full.
+    #[test]
+    fn a_one_hit_kill_shows_its_damage_before_its_death() {
+        const HIT_MS: u64 = 5_000;
+        let mut kept = KeptView::default();
+        assert!(!kept.one_hit_kill(false, HIT_MS), "it was hurt before");
+        assert!(kept.one_hit_kill(true, HIT_MS), "the first hit");
+        assert!(kept.one_hit_kill(false, HIT_MS + ONE_HIT_MS - 1));
+        assert!(!kept.one_hit_kill(false, HIT_MS + ONE_HIT_MS), "dead");
     }
 
     #[test]

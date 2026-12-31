@@ -349,6 +349,7 @@ impl SimWorld {
                 character: player.character,
                 territory: call.territory,
                 cost: call.cost,
+                from_treasury: call.flag,
                 at_ms: now_ms,
             })),
             Err(refusal) => {

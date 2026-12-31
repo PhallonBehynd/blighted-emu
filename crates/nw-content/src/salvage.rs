@@ -91,7 +91,10 @@ impl SalvageRule {
                     .filter(|(_, quantity)| *quantity > 0)
                     .collect();
                 if returned.is_empty() {
-                    let first = ingredients.first().map(|(item, _)| (item.clone(), 1));
+                    let first = ingredients
+                        .iter()
+                        .find(|(_, quantity)| *quantity > 0)
+                        .map(|(item, _)| (item.clone(), 1));
                     return first.into_iter().collect();
                 }
                 returned

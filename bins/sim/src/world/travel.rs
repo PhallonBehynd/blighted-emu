@@ -201,6 +201,10 @@ const CAPITAL_USE_REACH_M: f32 = 50.0;
 /// (Inferred: a player decorated 11 m behind the door of a first tier house).
 const HOUSE_ROOMS_M: f32 = 15.0;
 const HOUSE_FLOORS_M: f32 = 9.0;
+/// How far from a house's places inside and in front of its door a player may use the door,
+/// across the ground. Wide on purpose (the plot's sign stands apart from the door): it stops a
+/// changed client that names a house from anywhere, never a player at the house.
+const HOUSE_DOOR_REACH_M: f32 = 60.0;
 /// The bag weight share of a bag exactly at the encumbrance limit.
 pub(super) const FULL_ENCUMBRANCE: f64 = 1.0;
 /// The decoration result of a done change (`eHousingDecorationResult_Success`, retail 0).
@@ -565,6 +569,12 @@ impl TravelState {
         &self.saved.homes
     }
 
+    /// It owns `homes` now.
+    #[cfg(test)]
+    pub(super) fn own_for_test(&mut self, homes: Vec<OwnedHome>) {
+        self.saved.homes = homes;
+    }
+
     /// The homes it owns, to change.
     pub(super) fn homes_mut(&mut self) -> &mut [OwnedHome] {
         &mut self.saved.homes
@@ -927,6 +937,7 @@ impl SimWorld {
             }
             TravelClientMsg::Unstuck { .. } => self.unstuck_request(entity, number, now_ms),
             TravelClientMsg::SetCampSkin { skin, .. } => self.set_camp_skin(entity, number, skin),
+            TravelClientMsg::EnterPlot { .. } if !self.at_house_door(entity, None) => {}
             TravelClientMsg::EnterPlot { facet, .. } => {
                 self.note_house_visit(entity, facet);
                 self.enter_plot(entity, number);
@@ -934,7 +945,7 @@ impl SimWorld {
             }
             TravelClientMsg::ExitPlot { plot, .. } => {
                 let plot = self.plot_to_leave(entity, plot);
-                if !plot.is_none() {
+                if !plot.is_none() && self.at_house_door(entity, self.house_inside(entity)) {
                     self.move_through_house_door(entity, false, now_ms);
                 }
                 self.exit_plot(entity, &plot);
@@ -2103,6 +2114,10 @@ impl SimWorld {
                 self.send_travel(entity, &[accepted]);
                 self.plot_info(entity, number);
             }
+            kind::HOUSING_QUICK_ENTER if !self.at_house_door(entity, Some(request.target)) => {
+                let refused = gather_answer(number, request, INTERACTION_REFUSED, name);
+                self.send_travel(entity, &[refused]);
+            }
             kind::HOUSING_QUICK_ENTER => {
                 self.note_plot(entity, request.target);
                 self.send_travel(entity, &[accepted]);
@@ -2152,6 +2167,31 @@ impl SimWorld {
         let facing = (from[0] - to[0]).atan2(to[1] - from[1]);
         let [x, y, z] = to;
         Some((Position { x, y, z }, facing))
+    }
+
+    /// The plot of the house player `entity` is in.
+    fn house_inside(&self, entity: Entity) -> Option<[u8; RAW_ID_LEN]> {
+        self.world.get::<Player>(entity)?.travel.inside
+    }
+
+    /// Whether player `entity` is at the house on `plot`, or else on the plot of its last housing
+    /// interaction ([`HOUSE_DOOR_REACH_M`]). True for a house without known places: its door
+    /// moves nobody.
+    fn at_house_door(&self, entity: Entity, plot: Option<[u8; RAW_ID_LEN]>) -> bool {
+        let known = || {
+            let player = self.world.get::<Player>(entity)?;
+            let plot = plot.or(player.travel.plot)?;
+            let at = self.world.get::<Body>(entity)?.motion.position();
+            let (inside, outside) = self.house_places(&plot, at)?;
+            let near = [inside, outside]
+                .iter()
+                .any(|place| (at.x - place[0]).hypot(at.y - place[1]) <= HOUSE_DOOR_REACH_M);
+            if !near {
+                tracing::warn!(player = player.number, ?plot, ?at, "a house door used from afar");
+            }
+            Some(near)
+        };
+        known().unwrap_or(true)
     }
 
     /// Puts player `entity` inside the house it entered (`enter`), or in front of the door of the
@@ -3461,6 +3501,7 @@ mod tests {
                 cost: TIER_2_COST,
                 cooldown_ms: TIER_2_COOLDOWN_MS,
                 max_items: 2,
+                storage_limit: 1,
             }],
             &[HousingPlot {
                 id: id_of_raw(&PLOT),
@@ -3477,6 +3518,7 @@ mod tests {
                         duplicate_limit: None,
                         trophy_effect: None,
                         storage: false,
+                        storage_bonus: 0,
                     },
                 ),
                 (
@@ -3487,6 +3529,7 @@ mod tests {
                         duplicate_limit: None,
                         trophy_effect: None,
                         storage: true,
+                        storage_bonus: 4_000,
                     },
                 ),
             ]),
@@ -5517,6 +5560,47 @@ mod tests {
         );
         assert_eq!(plot_transitions(&answers(&mut world, NOW + 2)), 0);
         assert_eq!(body_place(&world, entity), EXIT_AT, "out of the house");
+    }
+
+    /// Review 2026-12-31: the client may enter the plot it used last from anywhere, and the
+    /// server moved it there.
+    #[test]
+    fn a_house_far_away_is_not_entered() {
+        let (mut world, entity) = at_purchase_screen(TIER_2_COST);
+        travel_answers(&mut world, NOW);
+        // The plot's own id names it from anywhere (a prop of the level).
+        let far = START_X + HOUSE_DOOR_REACH_M + 10.0;
+        let table = serde_json::json!({"props": [{
+            "asset": "007cf140474555d9aa1af9a817fc5443",
+            "members": [],
+            "enter": [far, 12.0, 51.5],
+            "exit": [far, 16.0, 50.0],
+        }]});
+        Arc::make_mut(&mut world.content).town_props =
+            nw_content::town_props::TownProps::parse(&table.to_string()).expect("table");
+        let plot = super::super::town_props::prop_id(0);
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.travel.plot = Some(plot);
+        let before = body_place(&world, entity);
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::EnterPlot {
+                header,
+                id: [0; RAW_ID_LEN],
+                facet: NO_PHASED_ENTITY,
+            },
+            NOW + 1,
+        );
+        assert_eq!(plot_transitions(&answers(&mut world, NOW + 1)), 0);
+        let quick = InteractionRequest {
+            target: plot,
+            ..request(kind::HOUSING_QUICK_ENTER, 0)
+        };
+        assert!(world.travel_interaction(entity, PLAYER, quick, b"@ui_housing", NOW + 2));
+        assert_eq!(plot_transitions(&answers(&mut world, NOW + 2)), 0);
+        assert_eq!(body_place(&world, entity), before);
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(player.travel.inside, None);
     }
 
     /// A plot without doors keeps the body where it stands on the way in and out; a leave
