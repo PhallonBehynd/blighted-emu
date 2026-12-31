@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
-use nw_content::meta_achievements::{Deed, Done, KillOf, MINUTES_PER_HOUR, MetaKind, MetaRule};
+use nw_content::meta_achievements::{
+    Deed, Done, FISH_MEASURE_STEPS, KillOf, MINUTES_PER_HOUR, MetaKind, MetaRule,
+};
 use nw_content::progression::WEAPON_MASTERY_RANK_TABLE;
 use nw_messages::social::SocialFacet;
 use nw_messages::{
@@ -517,6 +519,7 @@ fn progress_of(
     let explored = |of: &dyn Fn(&Explored) -> u64| player.meta.explored.as_ref().map_or(0, of);
     match &rule.kind {
         MetaKind::Count(Deed::MinutePlayed) => counted() / MINUTES_PER_HOUR,
+        MetaKind::Count(Deed::FishLength | Deed::FishWeight) => counted() / FISH_MEASURE_STEPS,
         MetaKind::Kills { .. }
         | MetaKind::Gathering(_)
         | MetaKind::Deaths

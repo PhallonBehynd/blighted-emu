@@ -45,6 +45,7 @@ use nw_content::fishing::{
     Range, RollModifiers, WaitRanges, WaterType,
 };
 use nw_content::loot::RollBonus;
+use nw_content::meta_achievements::{Done, FISH_MEASURE_STEPS};
 use nw_content::rewards::Reward;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::client_input::InputRecord;
@@ -59,6 +60,7 @@ use nw_sim_core::{Ground, Position};
 
 use super::attack::counter_is_newer;
 use super::gear::ItemReason;
+use super::meta_achievements::MetaEvent;
 use super::quest_objects::grant;
 use super::tradeskill::{gain_progression, progression_gain};
 use super::wallet::CoinReason;
@@ -358,6 +360,8 @@ pub(super) enum FishingAction {
     Hook { cast: Box<Cast> },
     /// The fish is caught.
     Caught(Box<Fight>),
+    /// The hooked fish got away: only the achievements count it.
+    Lost,
     /// The cast is over: its bait `item` comes back unless the loss chance takes it.
     BaitBack { item: String, loss_chance: f64 },
     /// Fishing took a step that the player's fishing tasks count.
@@ -905,6 +909,7 @@ impl PlayerFishing {
                 now_ms,
                 actions,
             );
+            actions.push(FishingAction::Lost);
         } else if fight.left_m <= 0.0 {
             self.enter(FishingState::SucceededFishCaught);
             self.back_out(actions, FISHING_DATA.bait_loss_fish_caught);
@@ -930,6 +935,12 @@ impl PlayerFishing {
             };
         }
     }
+}
+
+/// The length or weight `measure` of a fish as its achievement counts it
+/// ([`FISH_MEASURE_STEPS`]).
+fn measure_steps(measure: f32) -> u64 {
+    (f64::from(measure.max(0.0)) * FISH_MEASURE_STEPS as f64).round() as u64
 }
 
 /// How long the client held the key: its own input records from the press `pressed` to the
@@ -1343,6 +1354,9 @@ impl SimWorld {
                 }
                 FishingAction::Hook { cast } => self.set_hook(entity, &cast, now_ms),
                 FishingAction::Caught(fight) => self.caught(entity, &fight, now_ms),
+                FishingAction::Lost => {
+                    self.meta_event(entity, MetaEvent::Did(Done::FishLost, ONCE.into()));
+                }
                 FishingAction::BaitBack { item, loss_chance } => {
                     self.bait_back(entity, &item, loss_chance);
                 }
@@ -1728,6 +1742,13 @@ impl SimWorld {
             rank_events = gain_progression(&mut player, &content, mastery, gain);
         }
         tracing::info!(target: PLAY_TARGET, player = number, item = %fight.item, "fish caught");
+        for (done, times) in [
+            (Done::FishCaught, ONCE.into()),
+            (Done::FishLength, measure_steps(fight.length)),
+            (Done::FishWeight, measure_steps(fight.weight)),
+        ] {
+            self.meta_event(entity, MetaEvent::Did(done, times));
+        }
         for rank_event in rank_events {
             self.fire_game_event(number, &rank_event, now_ms);
         }
@@ -1873,6 +1894,7 @@ mod tests {
     #[test]
     fn a_catch_pays_the_experience_of_the_worn_pole_s_tier() {
         use nw_content::item_rolls::ItemRolls;
+        use nw_content::meta_achievements::MetaAchievementRules;
         use nw_content::progression::Progression;
 
         use crate::world::gear;
@@ -1910,6 +1932,7 @@ mod tests {
                 .xp
                 .progression
                 .insert(FISHING_TRADESKILL.to_lowercase(), 3.0);
+            content.meta_achievements = MetaAchievementRules::from_tables(tables);
             let mut admit = admit_at(NUMBER, 0.0, true);
             admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
             world.admit(&admit, NOW, SERVER_TIME).expect("admit");
@@ -1937,6 +1960,17 @@ mod tests {
             let before = held(&world);
             world.caught(entity, &fight(0), NOW);
             assert_eq!(held(&world) - before, 110 * (tier + 2), "tier {tier}");
+            world.fishing_actions(entity, vec![FishingAction::Lost], NOW);
+            let player = world.world.get::<Player>(entity).expect("player");
+            let counters = player.meta.carried_counters();
+            for (counter, counted) in [
+                ("fishing_caughttotal", 1),
+                ("fishing_lostfish", 1),
+                ("fishingbylength", 1_200),
+                ("fishingbyweight", 300),
+            ] {
+                assert_eq!(counters.get(counter), Some(&counted), "{counter}");
+            }
         }
     }
     /// A pole's fight values (T5: reel 8 s, gain 12.5/s, recovery 47/s) on a medium salmon
@@ -2280,11 +2314,13 @@ mod tests {
             true,
             NOW,
         );
-        fishing.tick(NOW + 3_000);
+        let actions = fishing.tick(NOW + 3_000);
         assert_eq!(
             states(&fishing).last(),
             Some(&FishingState::FailedLineBreak)
         );
+        let lost = |action: &&FishingAction| matches!(action, FishingAction::Lost);
+        assert_eq!(actions.iter().filter(lost).count(), 1, "it got away once");
     }
 
     #[test]

@@ -18,6 +18,7 @@ use nw_content::starter::{KitItem, StarterKits};
 use nw_messages::item_calls::{LOCATION_BAG, LOCATIONS_BY_KEY, loadout_status};
 use nw_messages::items::{SYNC_LOGIN, SYNC_MOVED};
 use nw_messages::paperdoll::Loadout;
+use nw_messages::paperdoll::slot::QUICK_SLOTS;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{GearExtras, GearItem, ItemLook, OpenContainer};
 use uuid::Uuid;
@@ -1346,8 +1347,11 @@ impl Gear {
             .collect()
     }
 
-    /// How many of `item_id` (any case) the bag holds, `with_storage` also all the storage chests:
-    /// their locked stacks count not, as in the client's crafting list.
+    /// How many of `item_id` (any case) the bag and the quick slots hold, `with_storage` also all
+    /// the storage chests: locked stacks of the slots and chests count not. The same as the
+    /// client's crafting list (Observed, `craftinginventorycache.luac` `ResetCache`: the bag, the
+    /// paperdoll slots `QuickSlot1` to `4`, the stored items; player report 2026-12-31: a serum
+    /// of 3 potions, 2 in the bag and 100 in a quick slot, was refused).
     pub(in crate::world) fn held_count(&self, item_id: &str, with_storage: bool) -> u32 {
         let stored = self
             .holdings
@@ -1358,17 +1362,54 @@ impl Gear {
             .filter(|stack| with_storage && stack.is_free(item_id))
             .map(|stack| stack.item.quantity)
             .fold(0_u32, u32::saturating_add);
-        self.bag_count(item_id).saturating_add(stored)
+        self.worn_stacks()
+            .filter(|(slot_id, stack)| QUICK_SLOTS.contains(slot_id) && stack.is_free(item_id))
+            .map(|(_, stack)| stack.item.quantity)
+            .fold(stored, u32::saturating_add)
+            .saturating_add(self.bag_count(item_id))
+    }
+
+    /// Takes up to `quantity` of `item_id` (any case) out of the quick slots in a change of sync
+    /// reason `sync`: what is left to take. A slot whose stack is used up stays, empty.
+    pub(in crate::world) fn take_quick(
+        &mut self,
+        item_id: &str,
+        (quantity, sync): (u32, u8),
+        why: ItemReason,
+    ) -> u32 {
+        let mut left = quantity;
+        for index in 0..self.worn.len() {
+            let (slot_id, stack) = &mut self.worn[index];
+            if left == 0 || !QUICK_SLOTS.contains(slot_id) {
+                continue;
+            }
+            let Some(stack) = stack.as_mut().filter(|stack| stack.is_free(item_id)) else {
+                continue;
+            };
+            let taken = left.min(stack.item.quantity);
+            stack.item.quantity -= taken;
+            stack.reason = sync;
+            left -= taken;
+            if stack.item.quantity == 0 {
+                // A quick slot is never drawn.
+                let _ = self.empty_worn(index);
+            }
+        }
+        if left < quantity {
+            self.touched();
+            self.note_items(why, item_id, -i64::from(quantity - left));
+        }
+        left
     }
 
     /// Takes up to `quantity` of `item_id` (any case) out of the storage chests in a change of sync
-    /// reason `sync`, emptying the slots of the stacks it uses up.
+    /// reason `sync`, emptying the slots of the stacks it uses up: what is left to take.
     pub(in crate::world) fn take_stored(
         &mut self,
         item_id: &str,
         (quantity, sync): (u32, u8),
         why: ItemReason,
-    ) {
+    ) -> u32 {
         let mut left = quantity;
         for (storage, slots) in &mut self.holdings.storages {
             for slot in slots.iter_mut() {
@@ -1392,6 +1433,7 @@ impl Gear {
             self.touched();
             self.note_items(why, item_id, -i64::from(quantity - left));
         }
+        left
     }
 
     /// The total quantity of each item over every storage chest of the player, by item id.

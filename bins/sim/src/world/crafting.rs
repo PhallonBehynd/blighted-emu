@@ -1055,8 +1055,9 @@ impl SimWorld {
 
     /// The stacks `crafts` of `recipe` take from the items of player `entity`, with one of each
     /// of `perk_items` per craft, and `fee` coins from its wallet: for each ingredient, the item
-    /// the player picked that fits it, else the first carried one that fits. Refused away from
-    /// a station of the recipe, without the coins, or without an ingredient or perk item.
+    /// the player picked for its slot, else the first carried one that fits ([`held_stacks`]).
+    /// Refused away from a station of the recipe, without the coins, or without an ingredient or
+    /// perk item.
     /// Nothing is taken here ([`SimWorld::take_stacks`]).
     fn ingredients_of(
         &self,
@@ -1143,11 +1144,14 @@ impl SimWorld {
             if in_bag > 0 {
                 gear.take_as(item, (in_bag, SYNC_CRAFT_USED), ItemReason::Craft);
             }
-            gear.take_stored(
-                item,
-                (*quantity - in_bag, SYNC_CRAFT_USED),
-                ItemReason::Craft,
-            );
+            // The quick slots last: a player keeps its potions at hand as long as it can.
+            let left = *quantity - in_bag;
+            let left = if from_storage {
+                gear.take_stored(item, (left, SYNC_CRAFT_USED), ItemReason::Craft)
+            } else {
+                left
+            };
+            gear.take_quick(item, (left, SYNC_CRAFT_USED), ItemReason::Craft);
         }
         let (carried, stored) = (gear.carried(), gear.stored_stacks());
         if !makes_nothing {
@@ -1434,9 +1438,22 @@ impl SimWorld {
     }
 }
 
+/// The item id of a craft request's pick that names no item. Observed (445 retail
+/// `SetCraftingDetails` of 77 ledgers, 196 recipes): the pick of an `Azoth_Currency` slot.
+const NO_PICKED_ITEM: u32 = 0;
+
 /// The stacks of `gear`, of its bag and with `from_storage` of its storages, that `crafts` of
-/// `recipe` (of `recipes`) take: for each ingredient, the item of `picked` that fits it, else the
-/// first carried one that fits, else the first stored one; `None` when it lacks one.
+/// `recipe` take: for each ingredient, the item of the pick of the same slot of `picked`, else
+/// (no pick, or one that names no item) the first carried one that fits, else the first stored
+/// one; `None` when it lacks one, or when a pick names an item that it does not hold or that
+/// does not fit its slot. One slot's amount is reserved before the next: a food may fit two
+/// slots (`Procedural_HealthRecoveryT2`: `FoodIngredientT2` and `FoodIngredient`).
+/// Observed (445 retail `SetCraftingDetails` of 77 ledgers, 196 recipes): one pick per recipe
+/// slot, in the slot order of the recipe, every pick fitting its own slot (the playthrough part
+/// 20 capture sent `Procedural_ManaRecoveryT3` with onion, milk, mushroom and with onion,
+/// mushroom, milk). The recipe's azoth slot is no ingredient here ([`RecipeDetails::azoth`]) but
+/// has its pick, which in 18 recipes (`Scarab_LoggingAxeT5`) stands before another slot's: with
+/// more picks than ingredients, those that name no item are left out.
 fn held_stacks(
     (gear, from_storage): (&Gear, bool),
     recipes: &Recipes,
@@ -1455,22 +1472,44 @@ fn held_stacks(
                 .flatten(),
         )
         .collect();
-    recipe
-        .ingredients
+    let by_crc: HashMap<_, _> = carried
         .iter()
-        .map(|ingredient| {
-            let needed = ingredient.quantity.saturating_mul(crafts);
-            let fits = |item: &&String| recipes.fits(ingredient, item);
-            let chosen = carried
+        .map(|item| (lowercase_crc32(item), item))
+        .collect();
+    let names_item = |pick: &&CraftIngredient| {
+        pick.kind == nw_messages::facet::INGREDIENT_ITEM && pick.item != NO_PICKED_ITEM
+    };
+    let more_picks = picked.len() > recipe.ingredients.len();
+    let picked: Vec<&CraftIngredient> = picked
+        .iter()
+        .filter(|pick| !more_picks || names_item(pick))
+        .collect();
+    let mut taken: Vec<Taken> = Vec::with_capacity(recipe.ingredients.len());
+    for (slot, ingredient) in recipe.ingredients.iter().enumerate() {
+        let needed = ingredient.quantity.checked_mul(crafts)?;
+        let enough = |item: &str| {
+            let reserved: u32 = taken
                 .iter()
-                .filter(fits)
-                .find(|item| picked.iter().any(|pick| pick.item == lowercase_crc32(item)))
-                .or_else(|| carried.iter().find(fits))?;
-            let category = matches!(ingredient.kind, IngredientKind::Category(_));
-            (gear.held_count(chosen, from_storage) >= needed)
-                .then(|| (chosen.clone(), needed, category))
-        })
-        .collect()
+                .filter(|(id, _, _)| id.eq_ignore_ascii_case(item))
+                .map(|(_, quantity, _)| quantity)
+                .sum();
+            gear.held_count(item, from_storage).saturating_sub(reserved) >= needed
+        };
+        let pick = picked.get(slot).copied().filter(names_item);
+        let chosen = match pick {
+            // A pick that the player does not hold is no reason to spend another item.
+            Some(pick) => by_crc
+                .get(&pick.item)
+                .copied()
+                .filter(|item| recipes.fits(ingredient, item) && enough(item))?,
+            None => carried
+                .iter()
+                .find(|item| recipes.fits(ingredient, item) && enough(item))?,
+        };
+        let category = matches!(ingredient.kind, IngredientKind::Category(_));
+        taken.push((chosen.clone(), needed, category));
+    }
+    Some(taken)
 }
 
 /// Queues the crafting state of `player` with its recipe cooldown counts when `sent` calls for
@@ -1894,6 +1933,272 @@ mod tests {
         }
     }
 
+    /// The cooking station of the food recipes below.
+    const KITCHEN: &str = "cooking2";
+    /// What one craft of a food recipe below makes and takes from each of its slots.
+    const FOOD_MADE: u32 = 5;
+    const FOOD_PER_SLOT: u32 = 3;
+
+    /// A player at a kitchen with `held` of each of `foods` (item id and its categories), and
+    /// recipe `recipe` making `output` from [`FOOD_PER_SLOT`] of each category of `slots`.
+    fn at_the_kitchen(
+        recipe: &str,
+        output: &str,
+        slots: &[&str],
+        foods: &[(&str, &str)],
+        held: u32,
+    ) -> (SimWorld, Entity) {
+        let recipe = Recipe {
+            id: recipe.to_owned(),
+            item: output.to_owned(),
+            quantity: FOOD_MADE,
+            ingredients: slots
+                .iter()
+                .map(|category| Ingredient {
+                    kind: IngredientKind::Category((*category).to_owned()),
+                    quantity: FOOD_PER_SLOT,
+                })
+                .collect(),
+            stations: vec![KITCHEN.to_owned()],
+        };
+        let (mut world, entity) = at_the_smelter(1, COINS);
+        let kinds: Vec<(&str, &str)> = foods
+            .iter()
+            .map(|(food, _)| (*food, "Resource"))
+            .chain([(output, "Consumable")])
+            .collect();
+        world.content = Arc::new(PlayerContent {
+            kits: gear::tests::kits_with_resources(&kinds),
+            recipes: Recipes::build(
+                [recipe],
+                foods
+                    .iter()
+                    .map(|(food, categories)| ((*food).to_owned(), (*categories).to_owned())),
+            ),
+            ..PlayerContent::default()
+        });
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.station = Some(KITCHEN.to_owned());
+        let gear = player.gear.as_mut().expect("gear");
+        for (food, _) in foods {
+            assert!(gear.add(
+                world.content.kits.item(food).expect("food"),
+                held,
+                ItemReason::GmGive
+            ));
+        }
+        drop(player);
+        (world, entity)
+    }
+
+    /// Player `entity` asks for `crafts` of `recipe` with one pick of each of `items`, in order.
+    fn craft_with_picks(
+        world: &mut SimWorld,
+        entity: Entity,
+        recipe: &str,
+        crafts: u32,
+        items: &[&str],
+    ) {
+        let picks: Vec<CraftIngredient> = items
+            .iter()
+            .map(|item| CraftIngredient {
+                kind: nw_messages::facet::INGREDIENT_ITEM,
+                quantity: 1,
+                item: lowercase_crc32(item),
+            })
+            .collect();
+        world.craft(
+            entity,
+            NUMBER,
+            lowercase_crc32(recipe),
+            crafts,
+            0,
+            &picks,
+            &CraftChoice::default(),
+            NOW,
+        );
+    }
+
+    #[test]
+    fn two_travel_rations_take_both_picks_even_when_each_fits_both_slots() {
+        const CORN: &str = "CornT1";
+        const CARROT: &str = "CarrotT1";
+        const OUTPUT: &str = "FoodHealthRecoveryT2";
+        const RECIPE: &str = "Procedural_HealthRecoveryT2";
+        const CRAFTS: u32 = 2;
+        const BOTH: &str = "FoodIngredient,FoodIngredientT2";
+        let held = FOOD_PER_SLOT * CRAFTS;
+        let (mut world, entity) = at_the_kitchen(
+            RECIPE,
+            OUTPUT,
+            &["FoodIngredientT2", "FoodIngredient"],
+            &[(CORN, BOTH), (CARROT, BOTH)],
+            held,
+        );
+        craft_with_picks(&mut world, entity, RECIPE, CRAFTS, &[CARROT, CARROT]);
+        assert!(
+            world.crafts.is_empty(),
+            "six carrots cannot fill both slots"
+        );
+        craft_with_picks(&mut world, entity, RECIPE, CRAFTS, &[CARROT, "BreadT1"]);
+        assert!(world.crafts.is_empty(), "no substitution for missing bread");
+        craft_with_picks(&mut world, entity, RECIPE, CRAFTS, &[CARROT, CORN]);
+        assert_eq!(world.crafts[0].taken[0].0, CARROT);
+        world.crafts_due(NOW + CRAFT_MS);
+        assert_eq!(bag_count(&world, entity, OUTPUT), FOOD_MADE * CRAFTS);
+        for item in [CORN, CARROT] {
+            assert_eq!(bag_count(&world, entity, item), 0);
+        }
+    }
+
+    /// Retail capture `Playthrough_Part_20` (ow captures): `SetCraftingDetails` of
+    /// `Procedural_ManaRecoveryT3` (slots `FoodIngredientT3`, `FoodIngredient`, `FoodIngredient`)
+    /// picked onion, milk, mushroom, and in another craft onion, mushroom, milk: one pick per
+    /// slot, in slot order, as in all 445 retail requests. A pick that does not fit its own slot
+    /// is refused, even when another slot would take it.
+    #[test]
+    fn each_pick_fills_its_own_recipe_slot() {
+        const ONION: &str = "OnionT1";
+        const MILK: &str = "MilkT1";
+        const MUSHROOM: &str = "MushroomT1";
+        const OUTPUT: &str = "FoodManaRecoveryT3";
+        const RECIPE: &str = "Procedural_ManaRecoveryT3";
+        let (mut world, entity) = at_the_kitchen(
+            RECIPE,
+            OUTPUT,
+            &["FoodIngredientT3", "FoodIngredient", "FoodIngredient"],
+            &[
+                (ONION, "FoodIngredient,FoodIngredientT3"),
+                (MILK, "FoodIngredient"),
+                (MUSHROOM, "FoodIngredient"),
+            ],
+            FOOD_PER_SLOT,
+        );
+        craft_with_picks(&mut world, entity, RECIPE, 1, &[MILK, ONION, MUSHROOM]);
+        assert!(world.crafts.is_empty(), "milk is no FoodIngredientT3");
+        craft_with_picks(&mut world, entity, RECIPE, 1, &[ONION, MILK, MUSHROOM]);
+        let taken: Vec<&str> = world.crafts[0]
+            .taken
+            .iter()
+            .map(|(item, _, _)| item.as_str())
+            .collect();
+        assert_eq!(taken, [ONION, MILK, MUSHROOM]);
+    }
+
+    /// Player report 2026-12-31 (20 `SeasoningBlendT1`, 31 `Procedural_HealthRecoveryT3` failed at
+    /// their end): every recipe of the game takes the picks of its client, one per slot with an
+    /// empty one for its azoth, both different items and one item for all the slots it fits.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_recipe_takes_the_picks_of_its_slots() {
+        const CRAFTS: u32 = 2;
+        const NAMES_NOTHING: u8 = 0;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let kits = nw_content::starter::StarterKits::from_tables(tables);
+        let recipes = Recipes::from_tables(tables);
+        let items: Vec<&str> = tables
+            .master_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| row.item_id.as_str())
+            .filter(|item| kits.item(item).is_some())
+            .collect();
+        let (world, entity) = at_the_smelter(1, COINS);
+        let empty = world.world.get::<Player>(entity).expect("player");
+        let empty = empty.gear.clone().expect("gear");
+        let mut fitting: HashMap<String, Vec<&str>> = HashMap::new();
+        let mut of = |ingredient: &Ingredient| match &ingredient.kind {
+            IngredientKind::Item(item) => {
+                let known = items.iter().find(|known| known.eq_ignore_ascii_case(item));
+                known.copied().into_iter().collect::<Vec<&str>>()
+            }
+            IngredientKind::Category(category) => fitting
+                .entry(category.clone())
+                .or_insert_with(|| {
+                    let fits = |item: &&str| recipes.fits(ingredient, item);
+                    items.iter().copied().filter(fits).collect()
+                })
+                .clone(),
+        };
+        let azoth_slots: HashMap<&str, usize> = tables
+            .crafting_recipe_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| {
+                let kinds = [
+                    &row.type1, &row.type2, &row.type3, &row.type4, &row.type5, &row.type6,
+                    &row.type7,
+                ];
+                let slot = kinds
+                    .iter()
+                    .position(|kind| kind.as_deref() == Some("Currency"))?;
+                Some((row.recipe_id.as_str(), slot))
+            })
+            .collect();
+        let (mut played, mut unknown, mut middle, mut wrong) = (0, 0, 0, Vec::new());
+        for recipe in recipes.iter() {
+            let choices: Vec<Vec<&str>> = recipe.ingredients.iter().map(&mut of).collect();
+            if choices.iter().any(Vec::is_empty) {
+                unknown += 1;
+                continue;
+            }
+            for same in [false, true] {
+                let mut picks: Vec<&str> = Vec::new();
+                for choice in &choices {
+                    let known = choice.iter().find(|item| picks.contains(item) == same);
+                    picks.push(known.unwrap_or(&choice[0]));
+                }
+                let mut gear = empty.clone();
+                for (item, ingredient) in picks.iter().zip(&recipe.ingredients) {
+                    let row = kits.item(item).expect("an item row");
+                    let quantity = ingredient.quantity * CRAFTS;
+                    assert!(gear.add(row, quantity, ItemReason::GmGive), "{item}");
+                }
+                let mut sent: Vec<CraftIngredient> = picks
+                    .iter()
+                    .map(|item| CraftIngredient {
+                        kind: nw_messages::facet::INGREDIENT_ITEM,
+                        quantity: 1,
+                        item: lowercase_crc32(item),
+                    })
+                    .collect();
+                if let Some(slot) = azoth_slots.get(recipe.id.as_str()) {
+                    middle += u32::from(*slot < sent.len());
+                    sent.insert(
+                        *slot,
+                        CraftIngredient {
+                            kind: NAMES_NOTHING,
+                            quantity: 1,
+                            item: NO_PICKED_ITEM,
+                        },
+                    );
+                }
+                let taken = held_stacks((&gear, false), &recipes, recipe, CRAFTS, &sent);
+                let right = taken.is_some_and(|taken| {
+                    taken.len() == picks.len()
+                        && taken
+                            .iter()
+                            .zip(&picks)
+                            .all(|((item, _, _), pick)| item.eq_ignore_ascii_case(pick))
+                });
+                played += 1;
+                if !right {
+                    wrong.push((recipe.id.clone(), picks.join(",")));
+                }
+            }
+        }
+        eprintln!("crafts {played}, azoth before another slot {middle}, item unknown {unknown}");
+        assert!(
+            wrong.is_empty(),
+            "{}: {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(20)]
+        );
+        assert!(played > 10_000 && middle == 36, "{played} {middle}");
+    }
+
     #[test]
     fn a_batch_craft_takes_its_fee_and_gives_its_items_and_tradeskill_experience() {
         const CRAFTS: u32 = 2;
@@ -2271,6 +2576,49 @@ mod tests {
             .expect("the craft answer");
         assert!(item_change < crafted, "the items first, then the answer");
         assert!(world.after_bundles.is_empty(), "sent with the tick");
+    }
+
+    /// Player report 2026-12-31: `SerumRegenT5` takes 3 potions, 2 lay in the bag and 100 in a
+    /// quick slot. The client counts both.
+    #[test]
+    fn a_craft_takes_from_the_quick_slots_what_the_bag_lacks() {
+        const SHORT: u32 = 1;
+        const CRAFTS: u32 = 2;
+        let quick = nw_messages::paperdoll::slot::QUICK_SLOTS[0];
+        let (mut world, entity) = at_the_smelter(1, COINS);
+        let mut ore = world.content.kits.item(ORE).cloned().expect("ore");
+        ore.max_stack = Some(ORE_PER_CRAFT);
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            gear.renew(&ore, (ORE_PER_CRAFT, quick), 0, ItemReason::GmGive);
+            assert!(gear.add(&ore, ORE_PER_CRAFT - SHORT, ItemReason::GmGive));
+            assert_eq!(gear.bag_count(ORE), ORE_PER_CRAFT - SHORT);
+        }
+        let craft = |world: &mut SimWorld, crafts: u32| {
+            let (crc, choice) = (lowercase_crc32(INGOT), CraftChoice::default());
+            world.craft(
+                entity,
+                NUMBER,
+                crc,
+                crafts,
+                FEE_PER_CRAFT,
+                &[],
+                &choice,
+                NOW,
+            );
+            world.crafts_due(NOW + CRAFT_MS);
+        };
+        let held = |world: &SimWorld| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            let gear = player.gear.as_ref().expect("gear");
+            (gear.bag_count(ORE), gear.held_count(ORE, false))
+        };
+        craft(&mut world, CRAFTS);
+        assert_eq!(bag_count(&world, entity, INGOT), 0, "one short for two");
+        craft(&mut world, 1);
+        assert_eq!(bag_count(&world, entity, INGOT), 1);
+        assert_eq!(held(&world), (0, ORE_PER_CRAFT - SHORT), "the bag's first");
     }
 
     #[test]

@@ -64,7 +64,8 @@ use crate::distribution::{
 use crate::dungeon_scripts::position_of;
 use crate::error::ToolError;
 use crate::plant_gatherables::{
-    PlantGatherables, PlantSlice, plant_points, plant_slice_keys, variation_gatherables,
+    PlantGatherables, PlantSlice, group_points, group_slice_keys, plant_points, plant_slice_keys,
+    variation_gatherables,
 };
 use crate::refresh_zones::ZoneSlices;
 use crate::slice_meta::{slice_key, slice_pak_path};
@@ -432,15 +433,24 @@ fn plant_gatherables(
     .map(|key| slice_pak_path(key))
     .collect();
     let mut slices = HashMap::new();
-    source.for_each_entry(
-        |path| paths.contains(path),
-        |path, bytes| {
-            let plant = PlantSlice::of(&stream_of(path, &bytes)?);
-            if plant != PlantSlice::default() {
-                slices.insert(slice_key(path), plant);
-            }
-            Ok::<(), ToolError>(())
-        },
+    let read = |paths: HashSet<String>, slices: &mut HashMap<String, PlantSlice>| {
+        source.for_each_entry(
+            |path| paths.contains(path),
+            |path, bytes| {
+                let plant = PlantSlice::of(&stream_of(path, &bytes)?);
+                if plant != PlantSlice::default() {
+                    slices.insert(slice_key(path), plant);
+                }
+                Ok::<(), ToolError>(())
+            },
+        )
+    };
+    read(paths, &mut slices)?;
+    // the plants that the groups place
+    let grouped = group_slice_keys(&slices);
+    read(
+        grouped.iter().map(|key| slice_pak_path(key)).collect(),
+        &mut slices,
     )?;
     Ok(PlantGatherables::build(
         slices,
@@ -630,7 +640,13 @@ pub fn run_world(
             .iter()
             .flat_map(|(region, distribution)| plant_points(region, distribution, world, &plants))
             .collect();
+        // The groups' plants come after all others, so those keep their numbers in saved harvests.
+        let grouped: Vec<_> = level_distributions
+            .iter()
+            .flat_map(|(region, distribution)| group_points(region, distribution, world, &plants))
+            .collect();
         world.gatherables.extend(points);
+        world.gatherables.extend(grouped);
     }
     let slice_files: HashSet<String> = built
         .iter()

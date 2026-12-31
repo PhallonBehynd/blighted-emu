@@ -186,3 +186,11 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
 - A paid town project runs on until it has its points, as long as its company owns the territory (`RUN_ON_MS`).
 - A mob killed whole by one hit shows its first damage 100 ms before its death.
 - An order is completed at an open trading post only; a house is entered within 60 m of its door; the least respawn time holds in the open world only; a downed player uses no item from its bag.
+- Achievements count faction missions, crafts, repairs, camps, emotes, revives, duels, arena wins, control points, supplies, group kills, played time, charted places, settlements, lore pages, houses and the best gear score.
+- Trials: the encounter waits for a client that still loads, asks the clients for its cutscenes (6969) and goes on without one that no client starts; a beaten boss does not come back.
+- Achievements count the fish caught, the hooked fish that got away and the length and weight of the fish caught (`TrueFalse` tells the two measures of a row apart).
+- The trees and boulders that a region places in groups (a distribution slice of spawners) are gatherable points of the world file; they come after all others, so saved harvests keep their point numbers (`group_points`).
+- The place and id of a locked target are read from the right field of the input record (BlightedEmu 96a7890a): ground spells and heals with a target lock.
+- Each pick of a craft request fills its own recipe slot, and what one slot takes is not counted for the next (BlightedEmu 9b583540, 64cc06c3); the empty pick of an azoth slot is left out, also where it stands before another slot.
+- A craft counts and takes the stacks of the quick slots too, after the bag and the storages, as the client's crafting list does (`take_quick`).
+- A launcher session lasts 7 days (`game_session_ttl_seconds`): the client renews its login before the end of a session and stopped there after 115 minutes.

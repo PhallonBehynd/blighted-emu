@@ -1295,6 +1295,30 @@ mod tests {
         }
     }
 
+    /// Has the achievement row of the captures (`PvP_ControlPointCount1`).
+    fn with_capture_achievement(world: &mut SimWorld) {
+        use nw_content::meta_achievements::{MetaAchievementRules, MetaRow};
+        let row = MetaRow {
+            id: "PvP_ControlPointCount1",
+            kind: "ControlPointCaptures",
+            category: "PvP",
+            total: Some(1),
+            progress_id: Some("ControlPointCount"),
+            ..MetaRow::default()
+        };
+        let mut content = (*world.content).clone();
+        content.meta_achievements = MetaAchievementRules::build([row], [], []);
+        world.content = Arc::new(content);
+    }
+
+    /// The captures that count for the achievements of the player.
+    fn captures_counted(world: &mut SimWorld) -> u64 {
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let player = world.world.get::<Player>(entity).expect("player");
+        let counters = player.meta.carried_counters();
+        counters.get("controlpointcount").copied().unwrap_or(0)
+    }
+
     fn entry(world: &SimWorld, index: u8) -> u8 {
         let data = world.territories.control().data();
         let byte = data[usize::from(index) / 2];
@@ -1308,11 +1332,14 @@ mod tests {
     #[test]
     fn a_flagged_player_takes_a_free_fort_which_locks_for_an_hour() {
         let mut world = world_with_player_at(CLAIM_POSITIONS[usize::from(CLAIM)]);
+        with_capture_achievement(&mut world);
         run_seconds(&mut world, 1);
         // The capture runs: active and contested, no owner yet; the fort entity is there.
         assert_eq!(entry(&world, CLAIM), ACTIVE_BIT | CONTESTED_BIT);
         assert!(world.faction_control.forts.contains_key(&CLAIM));
+        assert_eq!(captures_counted(&mut world), 0, "it still runs");
         run_seconds(&mut world, FORT_CAPTURE_MS / CAPTURE_TICK_MS + 1);
+        assert_eq!(captures_counted(&mut world), 1, "with no race");
         let point = world.territories.control().points[&CLAIM];
         assert_eq!(point.owner, CAPTURER);
         assert_eq!(point.territory, CLAIM_KEYS[usize::from(CLAIM)]);
@@ -1599,6 +1626,7 @@ mod tests {
     #[test]
     fn a_tower_is_taken_at_any_time_but_in_a_conflict_and_locks_for_an_hour() {
         let mut world = world_with_player_at(TOWER_PLACE);
+        with_capture_achievement(&mut world);
         let mut content = (*world.content).clone();
         content.control_points.towers = vec![TowerPoint {
             entry: TOWER_ENTRY,
@@ -1634,6 +1662,7 @@ mod tests {
             .read_conflicts_for_test(vec![conflict(NO_FACTION)]);
         world.faction_control.next_tick_ms = 0;
         run_seconds(&mut world, TOWER_TABLE_CAPTURE_S + 1);
+        assert_eq!(captures_counted(&mut world), 1, "with no race");
         let point = world.territories.control().points[&TOWER_ENTRY];
         assert_eq!(point.owner, CAPTURER);
         assert_eq!(point.locked_until_ms, point.captured_ms + FORT_LOCK_MS);

@@ -76,8 +76,11 @@ argon2_parallel = 0
 # user name, more tries are refused until the window ends.
 login_fail_limit = 10
 login_fail_window_seconds = 600
-# A game session ends when it is not used for this many seconds.
-game_session_ttl_seconds = 7200
+# A game session ends when it is not used for this many seconds. The game is told this time as the
+# end of its login credentials and renews them 5 minutes before. The patched client (no Steam
+# ticket) dies in that renewal: with 7200 every game stopped after exactly 115 minutes (Game.log
+# "next attempt will start after", 2026-12-31). So keep it longer than anyone plays in one go.
+game_session_ttl_seconds = 604800
 # The contact key file of this machine. It seals the emails, addresses and authenticator secrets
 # that the global database stores, and makes their look-up keys. Each machine makes its own
 # file once: edge-http --config <this file> make-contact-key (it writes 32 random bytes as hex

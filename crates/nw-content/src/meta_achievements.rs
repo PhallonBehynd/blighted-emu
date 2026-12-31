@@ -69,10 +69,17 @@ mod types {
     pub const LORE_PAGES: &str = "LorePages";
     pub const HOUSES_OWNED: &str = "HousesOwned";
     pub const TRADESKILLS_ALL: &str = "TradeskillsAll";
+    pub const FISH_CAUGHT: &str = "FishCaught";
+    pub const FISH_LENGTH_OR_WEIGHT: &str = "FishLengthOrWeight";
 }
 
 /// The minutes of an hour: a play time counts minutes, its row's `Total` is in hours.
 pub const MINUTES_PER_HOUR: u64 = 60;
+
+/// The counters of the length and the weight of the fish caught ([`Deed::FishLength`],
+/// [`Deed::FishWeight`]) run in hundredths, so that no catch loses its fraction; `Total` is in
+/// whole units.
+pub const FISH_MEASURE_STEPS: u64 = 100;
 
 /// Whether a kill's side must be so: `IsPvP` or `InGroup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +158,14 @@ pub enum Deed {
     Encounter(String),
     /// `PlayedTime`: minutes in the game.
     MinutePlayed,
+    /// `FishCaught` with `TrueFalse`: fish caught.
+    FishCaught,
+    /// `FishCaught` without it: hooked fish that got away.
+    FishLost,
+    /// `FishLengthOrWeight` with `TrueFalse`: the length of the fish caught.
+    FishLength,
+    /// `FishLengthOrWeight` without it: their weight.
+    FishWeight,
 }
 
 /// One thing a player did ([`Deed::counts`]).
@@ -201,6 +216,14 @@ pub enum Done<'a> {
     Encounter(&'a str),
     /// It played a minute.
     MinutePlayed,
+    /// Caught a fish.
+    FishCaught,
+    /// A hooked fish got away.
+    FishLost,
+    /// Caught length, one per [`FISH_MEASURE_STEPS`]th.
+    FishLength,
+    /// Caught weight, one per [`FISH_MEASURE_STEPS`]th.
+    FishWeight,
 }
 
 impl Deed {
@@ -252,7 +275,11 @@ impl Deed {
             | (Self::Duel, Done::Duel)
             | (Self::Supplies, Done::Supplies)
             | (Self::ControlPoint, Done::ControlPoint)
-            | (Self::MinutePlayed, Done::MinutePlayed) => true,
+            | (Self::MinutePlayed, Done::MinutePlayed)
+            | (Self::FishCaught, Done::FishCaught)
+            | (Self::FishLost, Done::FishLost)
+            | (Self::FishLength, Done::FishLength)
+            | (Self::FishWeight, Done::FishWeight) => true,
             _ => false,
         }
     }
@@ -446,6 +473,8 @@ pub struct MetaRow<'a> {
     pub mode_result: Option<&'a str>,
     /// `LorePagesTopicIds`.
     pub lore_topic: Option<&'a str>,
+    /// `TrueFalse`: which of its two measures a fishing row has.
+    pub true_false: bool,
 }
 
 /// Every meta achievement of the game data, with the objectives of each quest arc and the
@@ -496,6 +525,7 @@ impl MetaAchievementRules {
                 game_mode: row.game_mode_id.as_deref(),
                 mode_result: row.game_mode_result.as_deref(),
                 lore_topic: row.lore_pages_topic_ids.as_deref(),
+                true_false: row.true_false.unwrap_or_default(),
             });
         let arcs = tables
             .objectives
@@ -712,6 +742,12 @@ fn kind_of(row: &MetaRow<'_>) -> MetaKind {
         }
         types::HOUSES_OWNED => MetaKind::HousesOwned,
         types::TRADESKILLS_ALL => MetaKind::AllTradeskills,
+        // Observed, content bundle 25810808: `Fishing_CaughtTotal1` and `Fishing_ByLength1` have
+        // `TrueFalse`, `Fishing_LostFish` and `Fishing_ByWeight1` do not.
+        types::FISH_CAUGHT if row.true_false => MetaKind::Count(Deed::FishCaught),
+        types::FISH_CAUGHT => MetaKind::Count(Deed::FishLost),
+        types::FISH_LENGTH_OR_WEIGHT if row.true_false => MetaKind::Count(Deed::FishLength),
+        types::FISH_LENGTH_OR_WEIGHT => MetaKind::Count(Deed::FishWeight),
         _ => untracked(row),
     }
 }
@@ -848,6 +884,24 @@ mod tests {
             categories,
             ..KillOf::default()
         }
+    }
+
+    #[test]
+    fn a_fishing_row_measures_what_its_true_false_says() {
+        let kind = |kind, true_false| {
+            kind_of(&MetaRow {
+                kind,
+                true_false,
+                ..MetaRow::default()
+            })
+        };
+        assert_eq!(kind("FishCaught", true), MetaKind::Count(Deed::FishCaught));
+        assert_eq!(kind("FishCaught", false), MetaKind::Count(Deed::FishLost));
+        let measure = "FishLengthOrWeight";
+        assert_eq!(kind(measure, true), MetaKind::Count(Deed::FishLength));
+        assert_eq!(kind(measure, false), MetaKind::Count(Deed::FishWeight));
+        assert!(Deed::FishLost.counts(Done::FishLost));
+        assert!(!Deed::FishLost.counts(Done::FishCaught));
     }
 
     #[test]

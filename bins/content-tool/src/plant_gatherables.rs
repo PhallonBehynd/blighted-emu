@@ -14,6 +14,12 @@
 //! (`gatherables/master_bush`: `BushLarge`). A slice with neither places no gatherable. The point
 //! stands on the terrain (Inferred for the rows on water: the gather reach counts across the
 //! ground).
+//!
+//! A group slice (`gatherables/beechtree_c_all`) has no gatherable of its own: its spawners each
+//! place one plant slice with a variant (`BeechTree_ca`, `_cb`, `_cc`, `_cd`) beside its place.
+//! Report 2026-12-31: every tree of such a group was refused as out of reach (22 gathers at three
+//! groups), as the level had no point for them; the open world places about 12,000 groups. Some
+//! of the spawners stand under a randomizer, so a point may have no tree: nothing names it then.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -22,7 +28,8 @@ use nw_content::gathering::GatherRadii;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_world::WorldFile;
 use nw_world::level_script::{
-    GATHERABLE_CONTROLLER_TYPE, GATHERABLE_ENTRY_NAME, VARIATION_TABLE_NAME,
+    GATHERABLE_CONTROLLER_TYPE, GATHERABLE_ENTRY_NAME, Transform, VARIATION_TABLE_NAME,
+    slice_script,
 };
 use nw_world::records::GatherablePoint;
 
@@ -43,6 +50,19 @@ pub struct PlantSlice {
     pub table: Option<String>,
     /// `m_gatherableRadius` of its gatherable controller, m.
     pub radius_m: Option<f32>,
+    /// The plants its spawners place, when it has no gatherable of its own.
+    pub group: Vec<GroupPlant>,
+}
+
+/// One plant that a group slice places.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupPlant {
+    /// The plant's slice key ([`slice_key`]).
+    pub slice: String,
+    /// Its variant (empty: none).
+    pub variant: String,
+    /// Its place in the group.
+    pub place: Transform,
 }
 
 impl PlantSlice {
@@ -69,8 +89,31 @@ impl PlantSlice {
             }
             pending.extend(element.children.iter().rev());
         }
+        if slice.gatherable.is_none() {
+            slice.group = group_of(root);
+        }
         slice
     }
+}
+
+/// The plants that the spawners of the slice whose ObjectStream is `root` place; none for a slice
+/// the script reader cannot read.
+fn group_of(root: &Element) -> Vec<GroupPlant> {
+    let Ok(script) = slice_script(root) else {
+        return Vec::new();
+    };
+    script
+        .entities
+        .iter()
+        .filter_map(|entity| {
+            let spawner = entity.spawner.as_ref()?;
+            Some(GroupPlant {
+                slice: slice_key(&spawner.slice.as_ref()?.path),
+                variant: spawner.variant.clone().unwrap_or_default(),
+                place: script.placement_of(entity.id),
+            })
+        })
+        .collect()
 }
 
 /// The gatherables of the plant slices and of their variants.
@@ -147,6 +190,16 @@ impl PlantGatherables {
     }
 }
 
+/// The slice keys of the plants that the groups among `slices` place and `slices` does not have.
+pub fn group_slice_keys(slices: &HashMap<String, PlantSlice>) -> BTreeSet<String> {
+    slices
+        .values()
+        .flat_map(|slice| &slice.group)
+        .map(|plant| plant.slice.clone())
+        .filter(|key| !slices.contains_key(key))
+        .collect()
+}
+
 /// The slice keys of the plants of `distributions`.
 pub fn plant_slice_keys<'a>(
     distributions: impl IntoIterator<Item = &'a Distribution>,
@@ -193,6 +246,55 @@ pub fn plant_points(
         .collect()
 }
 
+/// The gatherable points of the plants in the groups that `distribution` (of region folder
+/// `region`) places, turned and scaled with their group.
+#[allow(clippy::cast_possible_truncation, reason = "a place in metres")]
+pub fn group_points(
+    region: &str,
+    distribution: &Distribution,
+    world: &WorldFile,
+    plants: &PlantGatherables,
+) -> Vec<GatherablePoint> {
+    let Some(origin) = region_origin(region) else {
+        return Vec::new();
+    };
+    let groups: Vec<Vec<(u32, Option<f32>, Transform)>> = distribution
+        .slices
+        .iter()
+        .map(|slice| {
+            plants
+                .slices
+                .get(&slice_key(slice))
+                .into_iter()
+                .flat_map(|slice| &slice.group)
+                .filter_map(|plant| {
+                    let kind = plants.gatherable(&plant.slice, &plant.variant)?;
+                    let radius_m = plants.radius_m(&plant.slice, &plant.variant);
+                    Some((lowercase_crc32(kind), radius_m, plant.place))
+                })
+                .collect()
+        })
+        .collect();
+    let mut points = Vec::new();
+    for row in &distribution.rows {
+        let Some(group) = groups.get(usize::from(row.slice)) else {
+            continue;
+        };
+        let at = [origin[0] + row.at[0], origin[1] + row.at[1], 0.0];
+        let placed = Transform::placed(at, row.rotation, row.scale);
+        points.extend(group.iter().filter_map(|(gatherable_id, radius_m, place)| {
+            let [x, y, _] = placed.then(place).translation.map(|axis| axis as f32);
+            Some(GatherablePoint {
+                gatherable_id: *gatherable_id,
+                position: [x, y, world.height_at(x, y)?],
+                radius_m: *radius_m,
+                ..GatherablePoint::default()
+            })
+        }));
+    }
+    points
+}
+
 #[cfg(test)]
 mod tests {
     use nw_world::records::{HeightGrid, LevelInfo, Region};
@@ -219,15 +321,15 @@ mod tests {
                 PlantSlice {
                     gatherable: Some("BushLarge".to_owned()),
                     table: Some(BUSH_TABLE.to_owned()),
-                    radius_m: None,
+                    ..PlantSlice::default()
                 },
             ),
             (
                 slice_key(BEECH),
                 PlantSlice {
                     gatherable: Some("TreeHardwoodMedium".to_owned()),
-                    table: None,
                     radius_m: Some(SLICE_RADIUS_M),
+                    ..PlantSlice::default()
                 },
             ),
         ]);
@@ -286,15 +388,14 @@ mod tests {
             PlantSlice {
                 gatherable: Some("BushLarge".to_owned()),
                 table: Some(BUSH_TABLE.to_owned()),
-                radius_m: None,
+                ..PlantSlice::default()
             }
         );
         assert_eq!(PlantSlice::of(&Element::default()), PlantSlice::default());
     }
 
-    #[test]
-    fn the_gatherable_plants_of_a_distribution_stand_on_the_terrain() {
-        let world = WorldFile {
+    fn flat_world() -> WorldFile {
+        WorldFile {
             level: LevelInfo {
                 region_size: REGION_SIDE,
                 has_terrain: true,
@@ -308,7 +409,68 @@ mod tests {
                 }),
             }],
             ..WorldFile::default()
+        }
+    }
+
+    /// Report 2026-12-31: a group slice places its trees by spawners, a metre beside its place.
+    #[test]
+    fn each_plant_of_a_group_gets_its_own_point_turned_with_the_group() {
+        const GROUP: &str = "gatherables/bushes_all";
+        const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        let beside = |x: f32| GroupPlant {
+            slice: slice_key(BUSH),
+            variant: PAWPAW.1.to_owned(),
+            place: Transform::placed([x, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], 1.0),
         };
+        let mut plants = plants();
+        plants.slices.insert(
+            slice_key(GROUP),
+            PlantSlice {
+                group: vec![beside(1.0), beside(-1.0)],
+                ..PlantSlice::default()
+            },
+        );
+        assert!(
+            group_slice_keys(&plants.slices).is_empty(),
+            "the bush is read"
+        );
+        let distribution = Distribution {
+            slices: vec![GROUP.to_owned(), BUSH.to_owned()],
+            variants: vec![String::new(), PAWPAW.1.to_owned()],
+            rows: [0, 1]
+                .map(|slice| Row {
+                    slice,
+                    at: [10.0, 20.0],
+                    // a quarter turn to the left
+                    rotation: [0.0, 0.0, HALF, HALF],
+                    scale: 2.0,
+                    height: HeightSource::Terrain,
+                })
+                .to_vec(),
+        };
+        let points = group_points("r_+01_+00", &distribution, &flat_world(), &plants);
+        let places: Vec<_> = points.iter().map(|point| point.position).collect();
+        assert_eq!(places.len(), 2, "a single plant is no group");
+        for (place, y) in places.iter().zip([22.0, 18.0]) {
+            assert!((place[0] - 2058.0).abs() < 0.01, "{place:?}");
+            assert!((place[1] - y).abs() < 0.01, "{place:?}");
+        }
+        assert!(
+            points
+                .iter()
+                .all(|point| point.gatherable_id == lowercase_crc32("BushMedium")
+                    && point.radius_m == Some(PAWPAW_RADIUS_M))
+        );
+        assert_eq!(
+            plant_points("r_+01_+00", &distribution, &flat_world(), &plants).len(),
+            1,
+            "the group has no gatherable of its own"
+        );
+    }
+
+    #[test]
+    fn the_gatherable_plants_of_a_distribution_stand_on_the_terrain() {
+        let world = flat_world();
         let row = |slice: u16, at: [f32; 2]| Row {
             slice,
             at,
