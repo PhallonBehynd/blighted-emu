@@ -1698,6 +1698,18 @@ impl ObjectiveTree {
         Some(index)
     }
 
+    /// Whether a container with tasks of its own stands at more than one place of the tree. Build
+    /// 25810808 has one such quest, `99E_MSQ_10_ToCaerDun` (`99E_MSQ_10_d_05_container_completeSwaps`
+    /// in the cave's end and again under the root); its client never sent the turn-in although
+    /// every task was done (live 2026-12-31 17:53).
+    pub fn repeats_a_container(&self) -> bool {
+        let mut seen = HashSet::new();
+        self.tasks
+            .iter()
+            .filter(|task| !task.children.is_empty())
+            .any(|task| !seen.insert(task.id.to_lowercase()))
+    }
+
     /// Tasks in the tree.
     pub fn len(&self) -> usize {
         self.tasks.len()
@@ -2144,6 +2156,11 @@ impl ObjectiveRun {
             owner: Some(owner),
             ..self
         }
+    }
+
+    /// Whether its tree holds a container twice ([`ObjectiveTree::repeats_a_container`]).
+    pub fn repeats_a_container(&self) -> bool {
+        self.tree.repeats_a_container()
     }
 
     /// Whether the whole tree is done.

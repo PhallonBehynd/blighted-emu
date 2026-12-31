@@ -194,3 +194,6 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
 - Each pick of a craft request fills its own recipe slot, and what one slot takes is not counted for the next (BlightedEmu 9b583540, 64cc06c3); the empty pick of an azoth slot is left out, also where it stands before another slot.
 - A craft counts and takes the stacks of the quick slots too, after the bag and the storages, as the client's crafting list does (`take_quick`).
 - A launcher session lasts 7 days (`game_session_ttl_seconds`): the client renews its login before the end of a session and stopped there after 115 minutes.
+- A finished quest whose task tree holds a container twice (`99E_MSQ_10_ToCaerDun`) is turned in by the talk with its NPC:
+  the client never sends that turn-in.
+- The merchant pays for charms by their recipes; `[crafted.per_day]` gives items their own daily quantity by name (`config/market.toml`).

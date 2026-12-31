@@ -80,6 +80,30 @@ pub struct Crafted {
     pub stack_per_day: u32,
     /// Items with their own price, coins, the same at every level and rarity; 0: not bought.
     pub item_value: BTreeMap<String, f64>,
+    /// How many it buys a day of each item whose id starts with the name, in place of
+    /// `gear_per_day` and `stack_per_day`; the longest name counts. Such an item with a price in
+    /// `item_value` is bought even when no tradeskill makes it.
+    pub per_day: BTreeMap<String, u32>,
+}
+
+impl Crafted {
+    /// How many of `item` it buys a day by the item's name ([`Self::per_day`]).
+    fn named_quantity(&self, item: &str) -> Option<u32> {
+        self.per_day
+            .iter()
+            .filter(|(name, _)| item.starts_with(name.as_str()))
+            .max_by_key(|(name, _)| name.len())
+            .map(|(_, quantity)| *quantity)
+    }
+
+    /// How many of `item`, a piece of gear or not (`gear`), it buys a day.
+    fn quantity(&self, item: &str, gear: bool) -> u32 {
+        self.named_quantity(item).unwrap_or(if gear {
+            self.gear_per_day
+        } else {
+            self.stack_per_day
+        })
+    }
 }
 
 impl Default for Crafted {
@@ -92,6 +116,7 @@ impl Default for Crafted {
             gear_per_day: 0,
             stack_per_day: 0,
             item_value: BTreeMap::new(),
+            per_day: BTreeMap::new(),
         }
     }
 }
@@ -304,11 +329,7 @@ impl MarketConfig {
                         .and_then(|at| self.crafted.tier_value.get(at));
                     of_tier.map(|value| value * if gear { 1.0 } else { self.crafted.stack_share })
                 });
-                let quantity = if gear {
-                    self.crafted.gear_per_day
-                } else {
-                    self.crafted.stack_per_day
-                };
+                let quantity = self.crafted.quantity(&item.item_id, gear);
                 let Some(price) = value.map(hundredths).filter(|price| *price > 0) else {
                     continue;
                 };
@@ -323,6 +344,31 @@ impl MarketConfig {
                         },
                     );
                 }
+            }
+            // Items with a price and a quantity of their own that no tradeskill makes.
+            for (id, value) in &self.crafted.item_value {
+                let (Some(item), Some(quantity)) = (
+                    content.trading.by_id(id),
+                    self.crafted.named_quantity(id).filter(|count| *count > 0),
+                ) else {
+                    continue;
+                };
+                let price = hundredths(*value);
+                if price == 0
+                    || bought.contains_key(&item.item_id)
+                    || sold.contains(&lowercase_crc32(id))
+                {
+                    continue;
+                }
+                bought.insert(
+                    item.item_id.clone(),
+                    MarketLine {
+                        kind: OrderKind::Buy,
+                        item: item.order_item(0, Vec::new(), 0, plain()),
+                        price,
+                        quantity,
+                    },
+                );
             }
             if self.loot.enabled {
                 // An item a shop sells for coins could be carried from the shop to the merchant.
@@ -347,14 +393,12 @@ impl MarketConfig {
                         .item_rolls
                         .item(&item.item_id)
                         .is_some_and(|row| row.rolls());
-                    let (share, quantity) = if gear {
-                        (self.loot.share, self.crafted.gear_per_day)
+                    let share = if gear {
+                        self.loot.share
                     } else {
-                        (
-                            self.loot.share * self.crafted.stack_share,
-                            self.crafted.stack_per_day,
-                        )
+                        self.loot.share * self.crafted.stack_share
                     };
+                    let quantity = self.crafted.quantity(&item.item_id, gear);
                     let price = usize::try_from(item.tier)
                         .ok()
                         .and_then(|tier| self.crafted.tier_value.get(tier.checked_sub(1)?))
@@ -733,6 +777,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_named_item_has_its_own_quantity_and_is_bought_without_a_recipe() {
+        let content = crate::world::economy::tests::trading_content(0.05);
+        let item = content
+            .trading
+            .items()
+            .next()
+            .expect("item")
+            .item_id
+            .clone();
+        let mut config = MarketConfig {
+            crafted: Crafted {
+                enabled: true,
+                stack_per_day: 50,
+                gear_per_day: 50,
+                item_value: [(item.clone(), 467.41)].into(),
+                ..Crafted::default()
+            },
+            ..MarketConfig::default()
+        };
+        assert!(
+            config.lines(&content).0.is_empty(),
+            "no recipe makes it and it has no quantity of its own"
+        );
+        config.crafted.per_day = [(item[..3].to_owned(), 5), (item[..2].to_owned(), 9)].into();
+        let lines = config.lines(&content).0;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            (&lines[0].item.item_id, lines[0].price, lines[0].quantity),
+            (&item, 46_741, 5),
+            "the longest name counts"
+        );
+        config.crafted.per_day.insert(item, 0);
+        assert!(config.lines(&content).0.is_empty(), "0: none");
     }
 
     #[test]

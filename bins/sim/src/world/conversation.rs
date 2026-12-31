@@ -60,6 +60,31 @@ impl SimWorld {
             self.quest_event(number, crate::objectives::Event::Talked(npc), now_ms);
         }
         self.update_quest_tracker(number);
+        self.turn_in_by_talk(entity, number, &npcs);
+    }
+
+    /// Player `number` (`entity`) talked to one of `npcs`: a finished quest that ends there and
+    /// whose client offers no turn-in ([`crate::objectives::ObjectiveRun::repeats_a_container`])
+    /// is turned in by the talk. Local fix.
+    fn turn_in_by_talk(&mut self, entity: Entity, number: u64, npcs: &[String]) {
+        let ready: Vec<u32> = self
+            .quests_of_player(number)
+            .iter()
+            .filter(|quest| {
+                quest.run.finished()
+                    && quest.run.repeats_a_container()
+                    && quest
+                        .def
+                        .turn_in
+                        .as_deref()
+                        .is_some_and(|end| npcs.iter().any(|npc| npc.eq_ignore_ascii_case(end)))
+            })
+            .map(|quest| lowercase_crc32(&quest.def.id))
+            .collect();
+        for objective in ready {
+            tracing::info!(target: PLAY_TARGET, player = number, objective, "turn-in by talk");
+            self.turn_in(entity, number, objective);
+        }
     }
 
     /// Player `number` (`entity`) accepts the quest whose lowercase id has the CRC-32
@@ -169,5 +194,133 @@ impl SimWorld {
                 None => self.quest_event(number, event, now_ms),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nw_content::Tables;
+    use nw_content::npc_talk_names::NpcTalkNames;
+    use nw_content::table::Table;
+
+    use super::super::tests::{NOW, beach_world, connection};
+    use super::*;
+    use crate::objectives::{Event, TaskBook, TaskRow};
+    use crate::player_content::{ObjectiveRow, PlayerContent, QuestBook};
+
+    const PLAYER: u64 = 1;
+    /// Two quests of one step, both ended at the same NPC: the first holds its last container
+    /// twice, as `99E_MSQ_10_ToCaerDun` does.
+    const TWICE: &str = "q_twice";
+    const ONCE: &str = "q_once";
+    const END: &str = "Test_Yash_p3";
+    const TALK_NAME: &str = "@Test_Yash";
+    const OTHER_NAME: &str = "@Test_Sun";
+
+    fn world() -> SimWorld {
+        let task = |id: &str, kind: &str, sub: &[&str]| TaskRow {
+            task_id: id.to_owned(),
+            kind: kind.to_owned(),
+            sub_tasks: sub.iter().map(|&sub| sub.to_owned()).collect(),
+            ..TaskRow::default()
+        };
+        let quest = |id: &str, root: &str| ObjectiveRow {
+            id: id.to_owned(),
+            root: root.to_owned(),
+            turn_in: Some(END.to_owned()),
+            ..ObjectiveRow::default()
+        };
+        let npc = |id: &str, name: &str| {
+            serde_json::from_value(serde_json::json!({
+                "npc_id": id, "generic_name": name, "conversation_state_id": {}
+            }))
+            .expect("npc row")
+        };
+        let tables = Tables {
+            npc_data: vec![Table {
+                source_path: String::new(),
+                unique_id: "NPCs".to_owned(),
+                rows: vec![
+                    npc("Test_Yash_p1", TALK_NAME),
+                    npc(END, TALK_NAME),
+                    npc("Test_Sun_p17", OTHER_NAME),
+                ],
+            }],
+            ..Tables::default()
+        };
+        let consecutive = "ConsecutiveTaskContainer";
+        let mut world = beach_world();
+        world.content = Arc::new(PlayerContent {
+            quests: QuestBook::build(
+                [quest(TWICE, "t_twice"), quest(ONCE, "t_once")],
+                TaskBook::new(vec![
+                    task("t_twice", consecutive, &["t_cave", "t_end"]),
+                    task("t_cave", consecutive, &["t_end"]),
+                    task("t_end", consecutive, &["t_topic"]),
+                    task("t_once", consecutive, &["t_topic"]),
+                    task("t_topic", "TaskConversationTopic", &[]),
+                ]),
+            ),
+            npc_talk_names: NpcTalkNames::from_tables(&tables),
+            ..(*world.content).clone()
+        });
+        for quest in [TWICE, ONCE] {
+            world.start_quest(PLAYER, quest, NOW).expect("start");
+        }
+        world
+    }
+
+    fn talk(world: &mut SimWorld, name: &str) {
+        let entity = world.by_connection[&connection(1)];
+        let request = InteractionRequest {
+            target: [0x27; nw_messages::wire::RAW_ID_LEN],
+            target_entity: 0x1234,
+            interaction: 1,
+            kind: super::super::TALK_KIND,
+            gatherable: None,
+        };
+        world.talk(entity, PLAYER, request, name.as_bytes(), NOW);
+    }
+
+    fn running(world: &SimWorld) -> Vec<&str> {
+        world
+            .quests_of_player(PLAYER)
+            .iter()
+            .map(|quest| quest.def.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_talk_at_its_end_turns_in_a_quest_that_holds_a_container_twice() {
+        let mut world = world();
+        talk(&mut world, TALK_NAME);
+        assert_eq!(running(&world), [TWICE, ONCE], "nothing is done yet");
+        let topic = lowercase_crc32("t_topic");
+        // Its step stands twice in the first quest, one after the other.
+        for _ in 0..2 {
+            world.quest_event(PLAYER, Event::TopicFinished(topic), NOW);
+        }
+        assert!(
+            world
+                .quests_of_player(PLAYER)
+                .iter()
+                .all(|quest| quest.run.finished())
+        );
+        talk(&mut world, OTHER_NAME);
+        assert_eq!(running(&world), [TWICE, ONCE], "another NPC");
+        talk(&mut world, TALK_NAME);
+        assert_eq!(running(&world), [ONCE], "the other waits for its client");
+        let entity = world.by_connection[&connection(1)];
+        let done = &world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .done_quests;
+        assert!(done.iter().any(|quest| quest == TWICE));
+        // A late turn-in of its client changes nothing.
+        world.turn_in(entity, PLAYER, lowercase_crc32(TWICE));
+        assert_eq!(running(&world), [ONCE]);
     }
 }
