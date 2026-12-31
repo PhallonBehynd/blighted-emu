@@ -197,3 +197,5 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
 - A finished quest whose task tree holds a container twice (`99E_MSQ_10_ToCaerDun`) is turned in by the talk with its NPC:
   the client never sends that turn-in.
 - The merchant pays for charms by their recipes; `[crafted.per_day]` gives items their own daily quantity by name (`config/market.toml`).
+- The launcher's changed copy of the game: the minimap has a zoom, shows the lore notes the player has not read, and can hide lore
+  notes, animals, ore and plants; the lore table holds the place of each open-world note.
