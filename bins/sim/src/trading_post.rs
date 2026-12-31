@@ -371,6 +371,14 @@ impl Settlements {
         self.all.iter().any(|settlement| settlement.id == outpost)
     }
 
+    /// The place of the capital of settlement `id`; `None` for no settlement of the level.
+    pub fn place_of(&self, id: u64) -> Option<(f32, f32)> {
+        self.all
+            .iter()
+            .find(|settlement| settlement.id == id)
+            .map(|settlement| (settlement.x, settlement.y))
+    }
+
     /// The wire id of the settlement whose capital is nearest to `(x, y)`, within
     /// [`SETTLEMENT_REACH_M`]; `None` far from every one. Retail: a trading post's orders and a
     /// used storage name the nearest settlement's capital (the player 21 m from the Morrowtide

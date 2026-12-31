@@ -2691,7 +2691,7 @@ impl PlayerContent {
 
 /// The UI class of each housing item of `tables` ([`PlayerContent::housing_classes`]). Live
 /// 2026-12-25: a lamp stayed in the bag at "move all" of the furniture section.
-fn housing_classes(tables: &Tables) -> HashMap<String, String> {
+pub(crate) fn housing_classes(tables: &Tables) -> HashMap<String, String> {
     nw_content::starter::housing_item_rows(tables)
         .filter_map(|row| {
             let class = row

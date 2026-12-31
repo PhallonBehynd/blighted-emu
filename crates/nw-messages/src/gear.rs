@@ -252,6 +252,9 @@ pub struct OpenContainer {
     /// player stands at (28.4 s, the slot a take emptied), 47 for a storage seen from afar
     /// (88.3 s, the two empty slots of an empty storage).
     pub empty_reason: u8,
+    /// The weight a storage holds above its base limit (`Bonus Max Encumbrance`), as
+    /// [`GearExtras::bag_carry_bonus`] of the bag.
+    pub weight_bonus: u32,
 }
 
 /// What the gear states show besides the worn items, the bag and the hands.
@@ -514,7 +517,7 @@ impl PlayerGear {
         let second_container = match &extras.open_container {
             Some(open) => ContainerState {
                 items: Some(list(version, container_records(open))),
-                bonus_max_encumbrance: Some(0),
+                bonus_max_encumbrance: Some(open.weight_bonus),
                 can_transfer: Some(open.can_transfer),
                 was_emptied: Some(open.was_emptied),
                 ..ContainerState::default()
@@ -866,6 +869,7 @@ pub(crate) mod tests {
                 was_emptied: false,
                 slots_listed,
                 empty_reason: sync_reason,
+                weight_bonus: 0,
             }),
             ..GearExtras::default()
         };

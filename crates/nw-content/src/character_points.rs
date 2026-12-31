@@ -129,6 +129,18 @@ pub const GATHER_SPEED_BONUS: &str = "TB_GainGatherRate";
 /// The territory standing bonus that raises the standing gained in its territory
 /// (`TerritoryBonusCategory` `GainStanding`).
 pub const STANDING_GAIN_BONUS: &str = "TB_GainStanding";
+/// The territory standing bonus that raises the weight the storage of its territory holds
+/// (`TerritoryBonusCategory` `GainStorage`).
+pub const STORAGE_BONUS: &str = "TB_GainStorage";
+/// What each [`STORAGE_BONUS`] point adds, in the item table's unit (a tenth of the shown weight).
+/// Observed: the client's card (live 2026-12-31) says +225.0 for 9 points and +250.0 for 10.
+const STORAGE_POINT_WEIGHT: u32 = 250;
+
+/// The weight that `points` points of [`STORAGE_BONUS`] add to the storage of their territory, in
+/// the item table's unit.
+pub fn storage_bonus_weight(points: u16) -> u32 {
+    u32::from(points) * STORAGE_POINT_WEIGHT
+}
 /// The share the first [`STATION_FEE_BONUS`] point takes off (Observed with
 /// [`station_fee_discount`]).
 const FIRST_FEE_POINT_SHARE: f64 = 0.05;
@@ -654,6 +666,13 @@ fn small(value: i64) -> u16 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn storage_points_add_what_the_client_s_card_says() {
+        assert_eq!(storage_bonus_weight(0), 0);
+        assert_eq!(storage_bonus_weight(9), 2_250);
+        assert_eq!(storage_bonus_weight(10), 2_500);
+    }
 
     #[test]
     fn territory_experience_points_give_the_retail_shares() {

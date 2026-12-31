@@ -17,6 +17,7 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_bus::ItemState;
+use nw_content::character_points::{STORAGE_BONUS, storage_bonus_weight, territory_pool_crc};
 use nw_content::item_rules::{ItemRules, VitalsEffect};
 use nw_content::passive_abilities::Trigger;
 use nw_content::starter::{KitItem, StarterKits};
@@ -43,6 +44,7 @@ use super::stamina::Stamina;
 use super::storage_search::SearchFor;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::Event;
+use crate::player_content::PlayerContent;
 use crate::trading_post::STORAGE_REACH_M;
 use nw_world::settlements::{settlement_storage, settlement_wire_id};
 
@@ -209,6 +211,25 @@ fn valued_kit_items<'a>(
         .iter()
         .zip(values.iter().cloned().chain(std::iter::repeat(None)))
         .filter_map(|((item_id, quantity), values)| Some((kits.item(item_id)?, *quantity, values)))
+        .collect()
+}
+
+/// The territories whose standing cards count for storage chest `storage`: those its settlement's
+/// capital stands in. An area gives its territory. None for a storage of no settlement.
+fn storage_territories(content: &PlayerContent, storage: &[u8; RAW_ID_LEN]) -> Vec<String> {
+    let mut first = [0; size_of::<u64>()];
+    first.copy_from_slice(&storage[..size_of::<u64>()]);
+    let Some((x, y)) = content.settlements.place_of(u64::from_be_bytes(first)) else {
+        return Vec::new();
+    };
+    content
+        .territory_map
+        .territories_at(x, y)
+        .into_iter()
+        .map(|id| {
+            let id = u32::from(id);
+            content.charting.territory_of(id).unwrap_or(id).to_string()
+        })
         .collect()
 }
 
@@ -954,6 +975,27 @@ impl SimWorld {
                 .get::<Player>(entity)
                 .and_then(|player| player.gear.as_ref())
                 .is_some_and(|gear| gear.stored_items(storage).is_some())
+    }
+
+    /// What the storage cards ([`STORAGE_BONUS`]) of player `entity` add to the weight of the
+    /// storage it shows: those of the territory that storage's settlement lies in, wherever the
+    /// player stands. 0 with no storage shown.
+    pub(super) fn shown_storage_bonus(&self, entity: Entity) -> u32 {
+        let content = &self.content;
+        let bonus = || {
+            let player = self.world.get::<Player>(entity)?;
+            let storage = player.gear.as_ref()?.shown_storage()?;
+            let bonus = lowercase_crc32(STORAGE_BONUS);
+            let points = storage_territories(content, &storage)
+                .iter()
+                .map(|id| {
+                    let pool = territory_pool_crc(id);
+                    player.masteries.territory_point_level(pool, bonus)
+                })
+                .max()?;
+            Some(storage_bonus_weight(points))
+        };
+        bonus().unwrap_or_default()
     }
 
     /// Player `number` (`entity`) uses a storage chest or opens a bag of its dropped items with
@@ -2449,6 +2491,102 @@ mod tests {
                 );
             }
             assert_eq!(gear_of(&world).loadout_swaps(), 1, "one switch");
+        }
+
+        /// Live 2026-12-31 (report 86ae92): 9 storage cards of a territory added nothing to the
+        /// 1,000.0 its storage holds. The cards count for the storage of their own territory, seen
+        /// near or from afar, and a card taken while it shows counts at once.
+        #[test]
+        fn storage_cards_raise_the_limit_of_the_storage_of_their_territory() {
+            use crate::territory_map::TerritoryMap;
+            use crate::territory_map::tests::square;
+            use nw_content::character_points::{STORAGE_BONUS, territory_pool_crc};
+            const HERE: u16 = 12;
+            const THERE: u16 = 13;
+            const HALF_M: f32 = 50.0;
+            let mut world = world_of(PlayerContent {
+                territory_map: TerritoryMap::build(
+                    vec![
+                        square(HERE, [0.0, 10.0, 0.0], HALF_M),
+                        square(THERE, [FAR_TOWN_X, 10.0, 0.0], HALF_M),
+                    ],
+                    [],
+                ),
+                ..PlayerContent::default()
+            });
+            let entity = world.by_connection[&connection(1)];
+            let cards = |world: &mut SimWorld, here: u16, there: u16| {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                let card = |territory: u16, count| {
+                    (
+                        territory_pool_crc(&territory.to_string()),
+                        lowercase_crc32(STORAGE_BONUS),
+                        count,
+                    )
+                };
+                player.masteries = std::mem::take(&mut player.masteries)
+                    .with_territory_points(&[card(HERE, here), card(THERE, there)]);
+            };
+            let limit = |world: &mut SimWorld, now: u64| {
+                tick(world, now);
+                gear_of(world).states().second_container.bonus_max_encumbrance
+            };
+            cards(&mut world, 9, 2);
+            open_storage(&mut world);
+            assert_eq!(limit(&mut world, NOW), Some(2_250), "+225.0");
+            cards(&mut world, 10, 2);
+            assert_eq!(limit(&mut world, NOW + 33), Some(2_500), "a new card");
+            view_from_afar(&mut world, FAR_STORAGE);
+            assert_eq!(limit(&mut world, NOW + 66), Some(500), "the other town's");
+            world.close_container(entity);
+            assert_eq!(limit(&mut world, NOW + 99), Some(0), "closed");
+        }
+
+        /// Every settlement and outpost of the game's open world lies in a territory with cards,
+        /// but for the four of Great Cleave (3) and Shattered Mountain (7), which have none.
+        #[cfg(feature = "local-data")]
+        #[test]
+        fn every_real_storage_has_a_territory_with_cards() {
+            use crate::world::item_calls::storage_territories;
+            use nw_content::character_points::territory_pool_crc;
+            use nw_world::settlements::settlement_storage;
+            const LEVEL: &str = "newworld_vitaeeterna";
+            let layout = nw_content::layout::repo_layout();
+            let tables = nw_content::ContentBundle::load(&layout).expect("bundle").tables;
+            let level = nw_world::WorldFile::load(&layout, LEVEL).expect("world file");
+            let areas = nw_world::territory_areas::LevelTerritoryAreas::load(&layout, LEVEL)
+                .expect("territory areas");
+            let content = PlayerContent {
+                settlements: crate::trading_post::Settlements::from_capitals(&level.capitals),
+                territory_map: crate::territory_map::TerritoryMap::of(areas.areas, &tables),
+                charting: crate::charting::ChartRules::of(&tables, &level),
+                progression: nw_content::progression::Progression::of_tables(&tables),
+                ..PlayerContent::default()
+            };
+            let mut found = std::collections::BTreeMap::<String, u32>::new();
+            let mut without = Vec::new();
+            for capital in &level.capitals {
+                if !nw_world::settlements::is_settlement_slice(&capital.slice_name) {
+                    continue;
+                }
+                let [x, y, _] = capital.position;
+                let id = content.settlements.closest(x, y).expect("a settlement").0;
+                let ids = storage_territories(&content, &settlement_storage(id));
+                let points = &content.progression.points;
+                match ids
+                    .iter()
+                    .find(|id| points.territory_pool(territory_pool_crc(id)).is_some())
+                {
+                    Some(territory) => *found.entry(territory.clone()).or_default() += 1,
+                    None => without.push(ids),
+                }
+            }
+            println!("storages by territory: {found:?}; without: {without:?}");
+            assert!(found.len() > 10, "{found:?}");
+            assert_eq!(found.get("9"), Some(&2), "Elysian Wilds");
+            assert_eq!(without.len(), 4, "{without:?}");
+            let cardless = |ids: &Vec<String>| ids.iter().any(|id| id == "3" || id == "7");
+            assert!(without.iter().all(cardless), "{without:?}");
         }
 
         #[test]

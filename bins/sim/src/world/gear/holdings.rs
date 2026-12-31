@@ -599,6 +599,7 @@ impl Gear {
                 was_emptied: stacks.iter().all(Option::is_none),
                 slots_listed,
                 empty_reason,
+                weight_bonus: 0,
             };
         Some(match self.holdings.opened.as_ref()? {
             Opened::Storage { storage, near, .. } => {
@@ -614,7 +615,10 @@ impl Gear {
                 } else {
                     SYNC_STORAGE_AFAR
                 };
-                view(slots, reason, *near, reason)
+                OpenContainer {
+                    weight_bonus: self.storage_bonus,
+                    ..view(slots, reason, *near, reason)
+                }
             }
             Opened::Dropped { items, .. } => {
                 view(items.as_slice(), SYNC_DROPPED_BAG, true, SYNC_LOGIN)
@@ -626,6 +630,7 @@ impl Gear {
                 was_emptied: false,
                 slots_listed: true,
                 empty_reason: SYNC_LOGIN,
+                weight_bonus: 0,
             },
         })
     }
@@ -1077,6 +1082,14 @@ impl Gear {
             opened_near,
         });
         self.changed = true;
+    }
+
+    /// The storage chest the second container shows, near or seen from afar.
+    pub(in crate::world) fn shown_storage(&self) -> Option<[u8; RAW_ID_LEN]> {
+        match self.holdings.opened {
+            Some(Opened::Storage { storage, .. }) => Some(storage),
+            _ => None,
+        }
     }
 
     /// The storage whose items move: the one the player shows in a session it opened at a chest

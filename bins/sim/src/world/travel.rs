@@ -1278,6 +1278,7 @@ impl SimWorld {
                 });
                 (bonus.max(0.0).floor() as u32, share)
             };
+            let storage_bonus = self.shown_storage_bonus(entity);
             if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                 player.status_effects.bag_share = bag_share;
                 let shown_level = self.content.progression.shown_level_of(player.experience);
@@ -1285,6 +1286,7 @@ impl SimWorld {
                     continue;
                 };
                 gear.set_carry_bonus(bonus);
+                gear.set_storage_bonus(storage_bonus);
                 gear.open_free_loadouts(shown_level);
             }
         }

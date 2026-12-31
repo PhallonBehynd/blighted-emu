@@ -367,6 +367,8 @@ pub(super) struct Gear {
     /// The weight carried above the base encumbrance limit, as last set
     /// ([`Gear::set_carry_bonus`]).
     carry_bonus: u32,
+    /// The weight the storage it shows holds above the base limit ([`Gear::set_storage_bonus`]).
+    storage_bonus: u32,
 }
 
 /// One line a bag change: the slots it sends, each with its quantity and sync reason. User,
@@ -417,6 +419,7 @@ impl Gear {
             holdings: Holdings::default(),
             sent: None,
             carry_bonus: 0,
+            storage_bonus: 0,
         };
         for item in kit {
             if let Some(kind) = item.slot {
@@ -504,6 +507,7 @@ impl Gear {
             holdings: Holdings::default(),
             sent: None,
             carry_bonus: 0,
+            storage_bonus: 0,
         };
         for carried in items {
             let Some(item) = kits.item(&carried.item_id) else {
@@ -1303,6 +1307,15 @@ impl Gear {
     pub(super) fn set_carry_bonus(&mut self, bonus: u32) {
         if self.carry_bonus != bonus {
             self.carry_bonus = bonus;
+            self.changed = true;
+        }
+    }
+
+    /// Sets the weight that the storage the second container shows holds above its base limit; a
+    /// new value goes out with the next change of the states.
+    pub(super) fn set_storage_bonus(&mut self, bonus: u32) {
+        if self.storage_bonus != bonus {
+            self.storage_bonus = bonus;
             self.changed = true;
         }
     }

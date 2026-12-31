@@ -24,6 +24,7 @@ use std::collections::HashMap;
 
 use crate::Tables;
 use crate::loot::SalvageLevels;
+use crate::starter::housing_item_rows;
 
 /// The prefix of a `RepairRecipe` cell that names a loot table.
 const TABLE_PREFIX: &str = "[LTID]";
@@ -78,14 +79,23 @@ impl SalvageRule {
         }
     }
 
-    /// The items a "Salvage Values" recipe source gives back; none for a table source.
+    /// The items a recipe source gives back, none for a table source: a fifth of each
+    /// ingredient, or one of the first when no fifth is whole (Inferred: the client promises at
+    /// least one; a trophy of six others is seven of the 1,101 pieces of furniture that need it).
     pub fn returned(&self) -> Vec<(String, u32)> {
         match &self.source {
-            Some(SalvageSource::Recipe(ingredients)) => ingredients
-                .iter()
-                .map(|(item, quantity)| (item.clone(), quantity / RECIPE_RETURN_DIVISOR))
-                .filter(|(_, quantity)| *quantity > 0)
-                .collect(),
+            Some(SalvageSource::Recipe(ingredients)) => {
+                let returned: Vec<_> = ingredients
+                    .iter()
+                    .map(|(item, quantity)| (item.clone(), quantity / RECIPE_RETURN_DIVISOR))
+                    .filter(|(_, quantity)| *quantity > 0)
+                    .collect();
+                if returned.is_empty() {
+                    let first = ingredients.first().map(|(item, _)| (item.clone(), 1));
+                    return first.into_iter().collect();
+                }
+                returned
+            }
             _ => Vec::new(),
         }
     }
@@ -127,7 +137,7 @@ fn count(cell: Option<i64>) -> u32 {
 }
 
 impl Salvage {
-    /// The rules of `tables`: the master item rows with `IsSalvageable`, and the "Salvage
+    /// The rules of `tables`: the master item and furniture rows with `IsSalvageable`, and the "Salvage
     /// Values" recipes of `CraftingRecipeData` that their plain `RepairRecipe` cells name.
     pub fn from_tables(tables: &Tables) -> Self {
         let recipes = tables
@@ -171,7 +181,22 @@ impl Salvage {
                 rarity: row.force_rarity,
                 container_level: row.container_level,
             });
-        Self::build(rows, recipes)
+        // Furniture has its own sheets with the same columns; its `RepairRecipe` names the
+        // recipe that crafts it (live 2026-12-31: no piece of furniture could be salvaged).
+        let furniture = housing_item_rows(tables).filter_map(|row| {
+            Some(SalvageRow {
+                item: row.house_item_id.clone()?,
+                salvageable: row.is_salvageable.unwrap_or_default(),
+                resources: row.salvage_resources.map(i64::from),
+                repair_recipe: row.repair_recipe.clone(),
+                event: row.salvage_game_event_id.clone(),
+                achievement: None,
+                tier: row.tier,
+                rarity: row.force_rarity,
+                container_level: None,
+            })
+        });
+        Self::build(rows.chain(furniture), recipes)
     }
 
     /// The rules of `rows` with the "Salvage Values" `recipes` (recipe id, item ingredients);
@@ -373,6 +398,18 @@ mod tests {
             cloth.returned(),
             [("ClothT2".to_owned(), 2)],
             "less than five gives none back"
+        );
+        let trophy = SalvageRule {
+            source: Some(SalvageSource::Recipe(vec![
+                ("UberTrophy_Combat_Component".to_owned(), 1),
+                ("ClothT2".to_owned(), 1),
+            ])),
+            ..SalvageRule::default()
+        };
+        assert_eq!(
+            trophy.returned(),
+            [("UberTrophy_Combat_Component".to_owned(), 1)],
+            "never nothing at all"
         );
     }
 

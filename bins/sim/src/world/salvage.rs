@@ -123,9 +123,11 @@ impl SimWorld {
                     .filter(|(_, item_id, _, locked)| {
                         !locked && content.is_of_ui_class(item_id, class)
                     })
-                    .filter(|(bag_slot, _, _, _)| {
+                    .filter(|(bag_slot, item_id, _, _)| {
                         gear.bag_item(*bag_slot).is_some_and(|(_, item)| {
-                            rarity_taken(rarities, rarity(own_perks(&item.perks)))
+                            // Furniture has no perks: its rarity is the forced one of its row.
+                            let forced = content.salvage.of(item_id).map_or(0, |rule| rule.rarity);
+                            rarity_taken(rarities, rarity(own_perks(&item.perks)).max(forced))
                         })
                     })
                     .map(|(bag_slot, _, instance, _)| SalvageTarget {
@@ -850,5 +852,70 @@ mod tests {
             "{} of {HELD} boxes opened into {FREE} free places",
             HELD - left
         );
+    }
+
+    /// Live 2026-12-31 (report 62f09c): no piece of furniture could be salvaged, neither alone
+    /// nor with "salvage all".
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn furniture_is_salvaged_alone_and_with_its_class_by_rarity() {
+        /// 15 `TimberT2`, 10 `IngotT2` and a stain; common.
+        const CHAIR: &str = "House_HousingItem_Chair_Settler_Chair01_A";
+        const CHAIRS: u32 = 4;
+        const TIMBER: &str = "TimberT2";
+        /// The rarity bits of the client's popup.
+        const COMMON: u8 = 1;
+        const UNCOMMON: u8 = 1 << 1;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let (mut world, entity) = admitted(content(), AchievementRules::default());
+        let content = Arc::make_mut(&mut world.content);
+        content.kits = nw_content::starter::StarterKits::from_tables(tables);
+        content.salvage = Salvage::from_tables(tables);
+        content.housing_classes = crate::player_content::housing_classes(tables);
+        let class = (0..512)
+            .find(|class| content.is_of_ui_class(CHAIR, *class))
+            .expect("the class of furniture");
+        let green = nw_content::starter::housing_item_rows(tables)
+            .find(|row| {
+                row.is_salvageable == Some(true)
+                    && row.salvage_resources == Some(true)
+                    && row.force_rarity == Some(1)
+                    && row.ui_item_class.as_deref() == Some("UI_Furniture")
+            })
+            .and_then(|row| row.house_item_id.clone())
+            .expect("an uncommon piece");
+        let kits = content.kits.clone();
+        let give = |world: &mut SimWorld, item: &str, count: u32| {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            assert!(gear.add(kits.item(item).expect("item"), count, ItemReason::GmGive));
+            let held = |slot: &u32| gear.bag_item(*slot).is_some_and(|(id, _)| id == item);
+            (0..500).find(held).expect("slot")
+        };
+        let count = |world: &SimWorld, item: &str| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.gear.as_ref().expect("gear").bag_count(item)
+        };
+        let bag_slot = give(&mut world, CHAIR, CHAIRS);
+        let one = SalvageTarget {
+            bag_slot,
+            instance: None,
+            quantity: Some(1),
+        };
+        world.salvage(entity, PLAYER, &[one], NOW);
+        assert_eq!(count(&world, CHAIR), CHAIRS - 1, "one of the stack");
+        assert_eq!(count(&world, TIMBER), 3, "a fifth of 15");
+        give(&mut world, &green, 1);
+        world.salvage_by_class(entity, PLAYER, class, UNCOMMON, NOW);
+        assert_eq!(count(&world, &green), 0);
+        assert_eq!(count(&world, CHAIR), CHAIRS - 1, "a common one stays");
+        let timber = count(&world, TIMBER);
+        give(&mut world, &green, 1);
+        world.salvage_by_class(entity, PLAYER, class, COMMON, NOW);
+        assert_eq!(count(&world, CHAIR), 0);
+        assert_eq!(count(&world, TIMBER), timber + 3 * (CHAIRS - 1));
+        assert_eq!(count(&world, &green), 1, "an uncommon one stays");
     }
 }
