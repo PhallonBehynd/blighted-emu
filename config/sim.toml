@@ -207,6 +207,14 @@ min_attack_interval_ms = 400
 # 300 s. Only for a mob whose spawner has no comeback time, and for a normal mob in the refresh
 # zones where play does not show the game's time (`comeback.rs`). All others use the game's times.
 mob_respawn_ms = 120000
+# The server owner's rule (2026-12-30), over all of the above: every enemy of the open world stays
+# away at least this long after its death, also when nobody is near, in milliseconds; a longer time
+# of the game stays. 0 turns this and the next value off. Enemies of a scripted fight (a quest
+# boss, an event wave) keep the time of their script.
+enemy_respawn_least_ms = 300000
+# Named monsters that drop named gear of their own (`bins/sim/src/mobs/named_droppers.txt`) come
+# back this long after their death, in milliseconds.
+named_respawn_ms = 90000
 # The shortest time from a player's death to its respawn request, in milliseconds.
 min_respawn_ms = 2000
 # A fixed seed for the dice (critical hits, loot, crafting and gathering), to replay a test the

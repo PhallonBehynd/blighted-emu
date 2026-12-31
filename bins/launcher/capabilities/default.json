@@ -22,6 +22,7 @@
     "allow-find-paths",
     "allow-set-theme",
     "allow-open-link",
+    "allow-open-database",
     "allow-news-view",
     "allow-news-picture",
     "allow-update-view",

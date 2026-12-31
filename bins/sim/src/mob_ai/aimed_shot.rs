@@ -8,6 +8,10 @@
 //! again, up to 100 m. The metres past the vision are what a player covers during one shot
 //! (Inferred). Without the limit an undead pistoleer hit a rider 97.6 m away (live 2026-12-23
 //! 22:08:49).
+//!
+//! And only while no wall or floor stands between them (the server owner's report, live
+//! 2026-12-30: in the tower of Skyview Repose, archers and sorcerers shot at the players from the
+//! floor above).
 
 use nw_ai::data::CageAction;
 

@@ -2660,6 +2660,31 @@ impl ObjectiveRun {
         })
     }
 
+    /// Whether gatherable `gatherable` gives an item of a gather task that has not started, and
+    /// no waiting task takes one from it: gathered now, the object is spent and its step finds
+    /// nothing.
+    pub fn gathers_later(&self, gatherable: &str) -> bool {
+        let of_state = |started: bool| {
+            self.tree
+                .tasks
+                .iter()
+                .zip(&self.states)
+                .filter(move |(_, state)| match state {
+                    TaskState::Active { .. } => started,
+                    TaskState::Idle => !started,
+                    TaskState::Done | TaskState::Paused { .. } => false,
+                })
+                .any(|(task, _)| {
+                    matches!(
+                        &task.kind,
+                        TaskKind::GatherItems { drop: Some(drop), .. }
+                            if drop.names_gatherable(gatherable)
+                    )
+                })
+        };
+        of_state(false) && !of_state(true)
+    }
+
     /// The items of the waiting tasks that drop `from` there, whose drop `drops` and whose place
     /// the player is in, with their chances.
     fn drops(&self, from: DropFrom, drops: impl Fn(&QuestDrop) -> bool) -> Vec<(String, u32)> {

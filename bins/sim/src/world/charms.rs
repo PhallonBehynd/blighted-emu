@@ -18,7 +18,8 @@ use nw_content::crafting::Recipes;
 use nw_content::item_rolls::ItemRolls;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::item_calls::LOCATION_BAG;
-use nw_messages::items::SYNC_SALVAGE_GEAR;
+use nw_messages::items::{PERK_SLOTS, SYNC_SALVAGE_GEAR};
+use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     ItemRef, Replacement, SendNotificationMsg, SendNotificationWithReplacementsMsg, ServerMessage,
 };
@@ -41,6 +42,8 @@ const SEAL_BACK_ONE_IN: u32 = 2;
 /// The seal of a perk charm's recipe, and how the matrices of an artifact charm's begin.
 const SEAL: &str = "ChromaticSeal";
 const MATRIX_PREFIX: &str = "Matrix_";
+/// The chat line for a charm taken out.
+const CHARM_REMOVED: &str = "The charm is removed. The slot is empty again.";
 /// The placeholder of the perk's name.
 const PERK_NAME_KEY: &str = "perkname";
 /// The placeholder of the item's name.
@@ -49,6 +52,11 @@ const ITEM_NAME_KEY: &str = "itemname";
 /// How long after a charm request the same one again is a repeat, ms: the live client asked twice
 /// for one confirm (2026-12-27), and a repeat would use a second gem up or show a false refusal.
 const REPEAT_MS: u64 = 2_000;
+/// How long the requests of one confirm take to come in, ms: they name slots of the order the
+/// window showed, before the first of them changed it (live 2026-12-30: 3 ms from first to last).
+const ONE_CONFIRM_MS: u64 = 700;
+/// The stored place of a slot that the item does not have.
+const NO_PLACE: u32 = u32::MAX;
 
 /// The last charm request of a player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +65,10 @@ pub(super) struct LastCharmRequest {
     charm: ItemRef,
     perk_index: u32,
     at_ms: u64,
+    /// The stored places of the target's perks in the order the client showed them, and since
+    /// when that order counts.
+    order: [u32; PERK_SLOTS],
+    order_ms: u64,
 }
 
 impl LastCharmRequest {
@@ -64,6 +76,11 @@ impl LastCharmRequest {
     fn repeated_by(&self, next: &Self) -> bool {
         (self.target, self.charm, self.perk_index) == (next.target, next.charm, next.perk_index)
             && next.at_ms.saturating_sub(self.at_ms) < REPEAT_MS
+    }
+
+    /// Whether `next` comes from the same confirm on the same item.
+    fn same_confirm(&self, next: &Self) -> bool {
+        self.target == next.target && next.at_ms.saturating_sub(self.order_ms) < ONE_CONFIRM_MS
     }
 }
 
@@ -110,6 +127,26 @@ fn is_seal(item: &str) -> bool {
     item.eq_ignore_ascii_case(SEAL) || item.starts_with(MATRIX_PREFIX)
 }
 
+/// From here on the slot number of a "hide the skin of a slot" request is the launcher's "Remove
+/// Charm" button and no paperdoll slot.
+const TAKE_OUT: u32 = 1 << 22;
+
+/// The item and the perk slot that a "hide the skin of a slot" request of slot `slot` asks to
+/// empty; `None` for a real one. The game itself sends a charm request only with a real charm of
+/// the bag, and a lock request only for some items, but this one always (seen in game
+/// 2026-12-30). The number is [`TAKE_OUT`] + (location * 65536 + item slot) * 8 + perk slot, which
+/// the scripts' 24-bit numbers hold exactly.
+pub(super) fn taken_out(slot: u32) -> Option<(ItemRef, u32)> {
+    let mark = slot.checked_sub(TAKE_OUT)?;
+    let item = ItemRef {
+        location: mark >> 19,
+        slot: (mark >> 3) & 0xFFFF,
+        instance: [0; RAW_ID_LEN],
+        extra: 0,
+    };
+    (item.location <= 4).then_some((item, mark & 7))
+}
+
 impl SimWorld {
     /// Player `number` (`entity`) puts the gem or charm `charm` into perk slot `perk_index` of
     /// the item `target` (6983); the answer is the success or the refusal notification and the
@@ -124,12 +161,22 @@ impl SimWorld {
         perk_index: u32,
         now_ms: u64,
     ) {
-        let request = LastCharmRequest {
+        let mut request = LastCharmRequest {
             target,
             charm,
             perk_index,
             at_ms: self.server_ms,
+            order: [NO_PLACE; PERK_SLOTS],
+            order_ms: self.server_ms,
         };
+        let place = CharmTarget {
+            location: target.location,
+            slot: target.slot,
+            instance: target.instance,
+        };
+        // The item named as its own charm: the player takes the charm of the slot out (the
+        // launcher's charm window, user 2026-12-30).
+        let removes = (charm.location, charm.slot) == (target.location, target.slot);
         let content = Arc::clone(&self.content);
         let dice = &mut self.dice;
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
@@ -150,8 +197,27 @@ impl SimWorld {
             );
             return;
         }
+        if let Some(last) = player.last_charm.filter(|last| last.same_confirm(&request)) {
+            (request.order, request.order_ms) = (last.order, last.order_ms);
+        } else if let Some(gear) = player.gear.as_ref() {
+            for (shown, stored) in request.order.iter_mut().zip(gear.charm_order(place)) {
+                *shown = stored;
+            }
+        }
         player.last_charm = Some(request);
-        let result = if charm.location != LOCATION_BAG {
+        let stored = usize::try_from(perk_index)
+            .ok()
+            .and_then(|shown| request.order.get(shown).copied())
+            .unwrap_or(NO_PLACE);
+        let result = if removes {
+            player
+                .gear
+                .as_mut()
+                .ok_or(CharmRefusal::NoSuchItem)
+                .and_then(|gear| {
+                    gear.remove_charm(&content.kits, &content.item_rolls, place, stored)
+                })
+        } else if charm.location != LOCATION_BAG {
             Err(CharmRefusal::NoCharm)
         } else {
             player
@@ -162,14 +228,10 @@ impl SimWorld {
                     gear.slot_charm(
                         &content.kits,
                         &content.item_rolls,
-                        CharmTarget {
-                            location: target.location,
-                            slot: target.slot,
-                            instance: target.instance,
-                        },
+                        place,
                         charm.slot,
                         charm.instance,
-                        perk_index,
+                        stored,
                         &mut |below| dice.below(below),
                     )
                 })
@@ -186,9 +248,16 @@ impl SimWorld {
                 .unwrap_or_default(),
             Err(_) => Vec::new(),
         };
+        if removes && let Ok(slotted) = &result {
+            tracing::info!(player = number, item = %slotted.item_id, removed = ?slotted.replaced, perk_index, stored, "charm removed");
+            let character = player.character;
+            self.queue_system_lines(vec![character], vec![CHARM_REMOVED.to_owned()]);
+            self.charm_gives_back(number, given, now_ms);
+            return;
+        }
         let (notification, shown) = match result {
             Ok(slotted) => {
-                tracing::info!(player = number, item = %slotted.item_id, perk = %slotted.perk_id, replaced = ?slotted.replaced, perk_index, "gem or charm slotted");
+                tracing::info!(player = number, item = %slotted.item_id, perk = %slotted.perk_id, replaced = ?slotted.replaced, perk_index, stored, "gem or charm slotted");
                 let perk_name = content
                     .item_rolls
                     .perks
@@ -224,6 +293,7 @@ impl SimWorld {
                     ?target,
                     ?charm,
                     perk_index,
+                    stored,
                     "gem or charm refused"
                 );
                 let notification = lowercase_crc32(CHARM_REFUSED);
@@ -241,8 +311,13 @@ impl SimWorld {
             return;
         };
         send_now(&mut self.combat_messages, &connection, &[shown, sync]);
+        self.charm_gives_back(number, given, now_ms);
+    }
+
+    /// Gives player `number` what an overwritten or removed charm gives back.
+    fn charm_gives_back(&mut self, number: u64, given: Vec<(String, u32)>, now_ms: u64) {
         if !given.is_empty() {
-            tracing::info!(player = number, ?given, "an overwritten charm gives back");
+            tracing::info!(player = number, ?given, "a charm that is gone gives back");
             let items = given.into_iter().map(|item| (item, None)).collect();
             let reason = (SYNC_SALVAGE_GEAR, ItemReason::Salvage);
             self.give_drops(number, items, reason, now_ms);
@@ -253,6 +328,21 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marked_hide_skin_request_takes_a_charm_out() {
+        for (location, slot, place) in [(2, 2, 1), (1, 371, 4), (1, 0, 0), (4, 65_535, 7)] {
+            let sent = TAKE_OUT + (location * 65_536 + slot) * 8 + place;
+            assert!(sent < 1 << 24, "exact in the scripts' numbers");
+            let (item, index) = taken_out(sent).expect("marked");
+            assert_eq!((item.location, item.slot, index), (location, slot, place));
+            assert_eq!(item.instance, [0; RAW_ID_LEN], "by its place alone");
+        }
+        for real in 0..64 {
+            assert!(taken_out(real).is_none(), "a paperdoll slot");
+        }
+        assert!(taken_out(u32::MAX).is_none());
+    }
 
     #[test]
     fn the_same_request_at_once_is_a_repeat() {
@@ -267,8 +357,14 @@ mod tests {
             charm: item(9),
             perk_index: 0,
             at_ms: 1_000,
+            order: [NO_PLACE; PERK_SLOTS],
+            order_ms: 1_000,
         };
-        let at = |at_ms| LastCharmRequest { at_ms, ..first };
+        let at = |at_ms| {
+            let mut next = first;
+            next.at_ms = at_ms;
+            next
+        };
         assert!(first.repeated_by(&at(1_000)) && first.repeated_by(&at(1_200)));
         assert!(
             !first.repeated_by(&at(1_000 + REPEAT_MS)),
@@ -284,6 +380,16 @@ mod tests {
             ..first
         };
         assert!(!first.repeated_by(&other_charm));
+        let soon = LastCharmRequest {
+            at_ms: 1_100,
+            ..other_slot
+        };
+        assert!(first.same_confirm(&soon), "the order of the open window");
+        let later = LastCharmRequest {
+            at_ms: 1_000 + ONE_CONFIRM_MS,
+            ..other_slot
+        };
+        assert!(!first.same_confirm(&later), "the window was opened again");
     }
 
     /// Every craftable charm of the game: the charm alone on one side of the coin; on the other

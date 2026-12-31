@@ -726,6 +726,10 @@ pub(super) struct Economy {
     sessions: HashMap<u64, TradeSession>,
     /// The id of the next trade.
     next_trade: u64,
+    /// The version of the last offer list sent. The client keeps the list it has when the next
+    /// one comes with the same version, so each list gets a new one (retail: `0x26_41` for the
+    /// empty list at a trade's end, `0x29_53` for the next offer).
+    offer_version: u64,
     /// The generic invites that wait for their answer.
     pub(super) invites: super::invites::Invites,
     /// The store purchases whose entitlement the loop saves next.
@@ -1149,6 +1153,15 @@ impl SimWorld {
         };
         let refused = |world: &mut Self, failure_reason| {
             count_call("create", false);
+            tracing::info!(
+                character = %caller.character,
+                failure_reason,
+                kind = order.kind,
+                item_crc = order.item_crc,
+                count = order.count,
+                price = order.price,
+                "trading post order refused"
+            );
             let message = action_failed(&caller, failure_reason);
             world.reply(&caller, &[message]);
         };
@@ -2166,7 +2179,8 @@ impl SimWorld {
             .insert(id, TradeSession { sides: [a, b] });
         for (entity, message) in started {
             self.send_to(entity, &[message]);
-            self.put_trade_state(entity, reset_state());
+            let empty = self.offer_list(Vec::new());
+            self.put_trade_state(entity, reset_state(empty));
         }
         true
     }
@@ -2320,6 +2334,15 @@ impl SimWorld {
             .collect()
     }
 
+    /// `records` as an offer list with a version of its own ([`Economy::offer_version`]).
+    fn offer_list(&mut self, records: Vec<ItemRecord>) -> FullList<ItemRecord> {
+        self.economy.offer_version += 1;
+        FullList {
+            version: Some(self.economy.offer_version),
+            elements: records,
+        }
+    }
+
     fn offer_items(&mut self, id: u64, side: usize, stacks: &[OfferedStack]) -> u32 {
         let Some(session) = self.economy.sessions.get(&id) else {
             return trade_failure::TRADE_STATE_MISMATCH;
@@ -2336,7 +2359,7 @@ impl SimWorld {
             session.sides[side].stacks = stacks.to_vec();
             unconfirm(session);
         }
-        let list = FullList::first(records);
+        let list = self.offer_list(records);
         self.put_trade_state(
             me,
             P2PTradeState {
@@ -2672,7 +2695,8 @@ impl SimWorld {
                 reason: reason_value,
             });
             self.send_to(side.entity, &[ended]);
-            self.put_trade_state(side.entity, reset_state());
+            let empty = self.offer_list(Vec::new());
+            self.put_trade_state(side.entity, reset_state(empty));
         }
     }
 }
@@ -2775,12 +2799,12 @@ fn unconfirm(session: &mut TradeSession) {
 
 /// The trade state retail sends when a trade ends (`trading_between_players`: both offers
 /// empty, no coin, neither locked).
-fn reset_state() -> P2PTradeState {
+fn reset_state(empty: FullList<ItemRecord>) -> P2PTradeState {
     P2PTradeState {
-        own_items: Some(FullList::first(Vec::new())),
+        own_items: Some(empty.clone()),
         own_coin: Some(0),
         own_locked: Some(false),
-        other_items: Some(FullList::first(Vec::new())),
+        other_items: Some(empty),
         other_coin: None,
         other_locked: Some(false),
         can_receive: None,
@@ -2989,11 +3013,13 @@ pub(super) mod tests {
         // Retail `trading_between_players` 31478 ms, the own state at a trade's end; this
         // server's list version is its first-state version.
         let mut writer = nw_messages::wire::Writer::new();
-        reset_state().write(&mut writer).expect("write");
+        reset_state(FullList::first(Vec::new()))
+            .write(&mut writer)
+            .expect("write");
         let bytes = writer.finish();
         assert_eq!(&bytes[..2], &[0x01, 0x2f]);
         let state = P2PTradeState::read(&mut nw_messages::wire::Reader::new(&bytes)).expect("read");
-        assert_eq!(state, reset_state());
+        assert_eq!(state, reset_state(FullList::first(Vec::new())));
     }
 
     #[test]
@@ -3391,6 +3417,44 @@ pub(super) mod tests {
                 .any(|job| matches!(job, EconomyJob::RecordTrade { .. })),
             "the trade is audited"
         );
+    }
+
+    /// Each offer list has a version above the one before it: the client leaves out a list whose
+    /// version it already has, and then keeps its "Lock in" button grey.
+    #[test]
+    fn every_offer_of_a_trade_has_a_new_version() {
+        let (mut world, buyer, seller) = traders(0.0);
+        let (_, sword) = worn_out_sword(&mut world, buyer);
+        assert!(world.start_trade(buyer, seller));
+        for stacks in [vec![(sword, 1)], Vec::new()] {
+            let stacks: Vec<OfferedStack> = stacks
+                .into_iter()
+                .map(|(instance, quantity)| OfferedStack { instance, quantity })
+                .collect();
+            let (id, side) = world.trade_of(SELLER_NUMBER).expect("a trade");
+            assert_eq!(world.offer_items(id, side, &stacks), trade_failure::NONE);
+        }
+        world.end_trade(SELLER_NUMBER, trade_failure::TRADE_CANCELED);
+        let versions = |entity, own: bool| -> Vec<u64> {
+            let player = world.world.get::<Player>(entity).expect("player");
+            let lists = player.extra_members.iter().filter_map(|member| {
+                let MemberState::P2PTrade(state) = &member.state else {
+                    return None;
+                };
+                let list = if own {
+                    &state.own_items
+                } else {
+                    &state.other_items
+                };
+                list.as_ref()?.version
+            });
+            lists.collect()
+        };
+        for (entity, own) in [(buyer, true), (seller, false)] {
+            let versions = versions(entity, own);
+            assert_eq!(versions.len(), 4, "start, two offers, end");
+            assert!(versions.is_sorted_by(|a, b| a < b), "{versions:?}");
+        }
     }
 
     /// Unstuck ends a trade, and so does standing too far apart: both players are free again.

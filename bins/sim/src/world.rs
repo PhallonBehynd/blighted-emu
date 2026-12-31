@@ -652,6 +652,25 @@ pub const TIME_SYNCH_INTERVAL_MS: u64 = 3000;
 /// 12-byte position), so 48 members leave room for the headers.
 pub const MAX_BUNDLE_MEMBERS: usize = 48;
 
+/// The territories whose mobs notice players from less far, with the share that is left: the
+/// server owner's choice (the server owner, 2026-12-30: "the aggro range is still too high in this
+/// area, cut it down to half what it is now", in Reekwater).
+const CALM_TERRITORIES: [(u16, f32); 1] = [(REEKWATER, 0.5)];
+/// The territory id of Reekwater.
+const REEKWATER: u16 = 5;
+
+/// The areas of [`CALM_TERRITORIES`] in the level of `map`.
+fn calm_areas(map: &crate::territory_map::TerritoryMap) -> Vec<crate::mobs::CalmArea> {
+    let areas = CALM_TERRITORIES.iter().flat_map(|(territory, share)| {
+        let polygons = map.corners_of(*territory).into_iter();
+        polygons.map(|corners| crate::mobs::CalmArea {
+            corners,
+            share: *share,
+        })
+    });
+    areas.collect()
+}
+
 /// Settings of the world state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorldSettings {
@@ -2238,6 +2257,7 @@ impl SimWorld {
         mobs.set_creature_groups(&content.mob_groups);
         mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
         mobs.set_spawn_buckets(Arc::clone(&content.spawn_buckets));
+        mobs.set_calm_areas(calm_areas(&content.territory_map));
         mobs.set_refresh_zones(Arc::clone(&content.refresh_zones));
         mobs.set_bodies(Arc::new(
             content.mob_looks.bodies(&content.creature_animations),

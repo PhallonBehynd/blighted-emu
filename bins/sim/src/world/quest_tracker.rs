@@ -227,7 +227,8 @@ impl QuestTracker {
                         destination: take.board,
                         accept_time: take.accepted_ns,
                         origin_territory: take.territory,
-                        community_goal: take.community_goal,
+                        // A take saved before the mark was kept says no for a town mission too.
+                        community_goal: take.community_goal || entry.record.community_goal,
                         ..record
                     },
                     None => record,
@@ -607,14 +608,14 @@ mod tests {
 
     #[test]
     fn a_town_board_mission_is_marked_as_a_community_goal() {
-        for community_goal in [true, false] {
+        for (community_goal, saved) in [(true, true), (true, false), (false, false)] {
             let mut tracker = QuestTracker::new(PLAYER);
             let record = JournalRecord {
                 take: Some(MissionTake {
                     board: [1; nw_bus::MISSION_BOARD_ID_LEN],
                     accepted_ns: 1,
                     territory: 14,
-                    community_goal,
+                    community_goal: saved,
                 }),
                 community_goal,
                 ..JournalRecord::of("town_mission")

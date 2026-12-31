@@ -169,6 +169,11 @@ pub struct CombatSettings {
     /// How long no player is near its camp before a dead mob comes back that has no time from
     /// its refresh zone or its spawner.
     pub mob_respawn_ms: u64,
+    /// The least time from a world enemy's death to its return, 0 for no such rule
+    /// ([`crate::config::CombatConfig::enemy_respawn_least_ms`]).
+    pub enemy_respawn_least_ms: u64,
+    /// The return of a named monster with named gear of its own.
+    pub named_respawn_ms: u64,
     /// Whether a dead world mob comes back after its respawn time: `true` from the config, set
     /// to `false` for an expedition's instance sim at its start
     /// ([`crate::config::SimConfig::world_mobs_respawn`]).
@@ -652,7 +657,10 @@ pub(crate) mod tests {
 
     /// The committed config's combat settings on the test rows.
     pub(crate) fn test_combat() -> CombatSettings {
-        committed().combat_settings(
+        // the game's own return times; the least time has tests of its own (`mobs/comeback.rs`)
+        let mut config = committed();
+        config.combat.enemy_respawn_least_ms = 0;
+        config.combat_settings(
             Arc::new(test_data()),
             Arc::from([]),
             test_mob_ai(),

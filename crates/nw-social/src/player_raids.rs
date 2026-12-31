@@ -73,11 +73,11 @@ use nw_messages::social::groups::{
 };
 use nw_messages::social::raid_data::{PLAYER_RAID_GROUPS, RAID_TYPE_PLAYER};
 use nw_messages::social::{CharacterRef, GroupPush, SocialPush};
-use nw_messages::{NS_PER_MS, SERVER_EPOCH_UNIX_MS, as_dynamic_raw_id};
+use nw_messages::{NS_PER_MS, SERVER_EPOCH_UNIX_MS};
 use uuid::Uuid;
 
 use crate::effects::{Effect, StoreOp};
-use crate::groups::GROUP_MEMBER_LIMIT;
+use crate::groups::{GROUP_MEMBER_LIMIT, new_entity_id};
 use crate::raids::Raid;
 use crate::voice::new_group_channel;
 use crate::world::{GroupInvite, METRIC_CALLS, Person, REFUSED, RESULT_LABEL, SocialWorld};
@@ -366,7 +366,7 @@ impl SocialWorld {
             refused();
             return;
         }
-        let spec = self.new_player_raid(character, Uuid::new_v4(), new_group_channel());
+        let spec = self.new_player_raid(character, new_entity_id(), new_group_channel());
         self.join_raid(character, spec, CONVERTED_GROUP);
     }
 
@@ -374,14 +374,14 @@ impl SocialWorld {
     fn new_player_raid(&mut self, leader: Uuid, group: Uuid, voice_channel: String) -> RaidSpec {
         let raid = self.next_player_raid;
         self.next_player_raid = self.next_player_raid.saturating_add(1);
-        let entity = as_dynamic_raw_id(*Uuid::new_v4().as_bytes());
+        let entity = *new_entity_id().as_bytes();
         let spec = RaidSpec {
             raid,
             kind: RAID_TYPE_PLAYER,
             opposing: NO_OPPOSING_RAID,
             entity,
             groups: std::iter::once(group)
-                .chain((1..PLAYER_RAID_GROUPS).map(|_| Uuid::new_v4()))
+                .chain((1..PLAYER_RAID_GROUPS).map(|_| new_entity_id()))
                 .collect(),
         };
         self.raids.insert(

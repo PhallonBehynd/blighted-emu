@@ -16,8 +16,10 @@
 //!   ([`nw_world::spawner_mobs::respawn_of`]): once no player was near it, or near a dead mob
 //!   linked to it, for 120 s, at the latest 300 s after its death (0 of 9)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
+use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::{Position, SpatialGrid};
 use nw_world::collision_index::BoxGrid;
 use nw_world::level_script::SpawnerKind;
@@ -30,6 +32,10 @@ const MS_PER_S: u64 = 1_000;
 /// the refresh configs whose mobs keep the measured rule: play does not show the file's time
 /// (1 of 31 returns), cause unknown
 const UNPROVEN_CONFIGS: [&str; 3] = ["ConfigA", "ConfigB", "Config_SpawnScaling_05WC_Reekwater"];
+/// places whose zones keep the file's times though their config is unproven (our choice):
+/// the castle Syleio Seko in Reekwater, where the measured rule brought a mob back after 90 s
+/// with the player beside it (the server owner, live 2026-12-30: "too fast respawn")
+const FILE_TIME_PLACES: [[f32; 3]; 1] = [[11_987.0, 2_690.0, 107.9]];
 const NAMED_COMEBACK_MS: u64 = 90 * MS_PER_S;
 /// starts of the creature types that come back like a named mob
 const NAMED_TYPES: [&str; 3] = ["Named_", "Solo+", "SoloBoss"];
@@ -68,9 +74,9 @@ impl Comeback {
         if spawner.kind == SpawnerKind::Area {
             return Self::After(ms_of_s(f32::midpoint(least_s, most_s)));
         }
-        if zones_of(spawner, zones)
-            .any(|(_, zone)| UNPROVEN_CONFIGS.contains(&zone.config.as_str()))
-        {
+        if zones_of(spawner, zones).any(|(_, zone)| {
+            UNPROVEN_CONFIGS.contains(&zone.config.as_str()) && !keeps_file_time(zone)
+        }) {
             return Self::measured(creature_type.unwrap_or_default(), most_s, quiet_ms);
         }
         // many a point spawner has its cooldown in the first place and 0 in the second
@@ -85,6 +91,17 @@ impl Comeback {
             .map_or(Self::After(ms_of_s(own_s)), |time_s| {
                 Self::Zone(ms_of_s(time_s))
             })
+    }
+
+    /// the server owner's rule over this one: not before `least_ms` after the death, however empty
+    /// its place is
+    pub fn at_least(self, least_ms: u64) -> Self {
+        let [times, over] = LONGEST_WAIT;
+        let longest_ms = match self {
+            Self::After(after_ms) | Self::Zone(after_ms) => after_ms,
+            Self::Quiet(quiet_ms) => quiet_ms.saturating_mul(times) / over,
+        };
+        Self::After(longest_ms.max(least_ms))
     }
 
     /// the rule of a mob of a point spawner with the most cooldown `most_s`, measured by kind
@@ -102,6 +119,28 @@ impl Comeback {
             Self::Quiet(quiet_ms)
         }
     }
+}
+
+/// the vitals of the named monsters that drop unique named gear (`named_droppers.txt`)
+static NAMED_DROPPERS: LazyLock<HashSet<u32>> = LazyLock::new(|| {
+    include_str!("named_droppers.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split('\t').next())
+        .map(lowercase_crc32)
+        .collect()
+});
+
+/// whether the creature of `vitals_id` is a named monster that drops named gear of its own
+pub(super) fn drops_named_gear(vitals_id: u32) -> bool {
+    NAMED_DROPPERS.contains(&vitals_id)
+}
+
+/// whether `zone` holds one of [`FILE_TIME_PLACES`]
+fn keeps_file_time(zone: &RefreshZone) -> bool {
+    FILE_TIME_PLACES
+        .iter()
+        .any(|place| zone.players.holds(*place))
 }
 
 /// the zones of `zones` that `spawner` belongs to, each with its index
@@ -261,6 +300,44 @@ mod tests {
 
     use super::*;
 
+    /// every rule waits at least 5 minutes, a longer time of the game stays
+    #[test]
+    fn no_enemy_comes_back_before_the_least_time() {
+        const LEAST_MS: u64 = 300_000;
+        for (rule, back_ms) in [
+            (Comeback::After(10_000), LEAST_MS),
+            (Comeback::Zone(90_000), LEAST_MS),
+            (Comeback::Quiet(QUIET_MS), LEAST_MS),
+            (Comeback::Zone(360_000), 360_000),
+            (Comeback::After(3_600_000), 3_600_000),
+        ] {
+            assert_eq!(
+                rule.at_least(LEAST_MS),
+                Comeback::After(back_ms),
+                "{rule:?}"
+            );
+            // nobody near, its zone empty
+            let mob = Waiting {
+                comeback: rule.at_least(LEAST_MS),
+                zone_emptied: true,
+                ..dead(1, 0.0, 0, 0)
+            };
+            assert!(due(&[mob], back_ms - 1).is_empty());
+            assert_eq!(due(&[mob], back_ms), [1]);
+        }
+    }
+
+    #[test]
+    fn the_list_of_named_droppers_reads() {
+        assert_eq!(NAMED_DROPPERS.len(), 303);
+        assert!(drops_named_gear(lowercase_crc32(
+            "Alligator_Black_Named_00"
+        )));
+        assert!(!drops_named_gear(lowercase_crc32("Alligator_Black")));
+        // a shared gear set, also in chests
+        assert!(!drops_named_gear(lowercase_crc32("Loot_Goblin_60")));
+    }
+
     const QUIET_MS: u64 = 120_000;
     const LONGEST_MS: u64 = 300_000;
     const ZONE_F: &str = "ConfigF_SpawnScaling";
@@ -315,6 +392,31 @@ mod tests {
             zone_use,
             zones: zones.to_vec(),
         }
+    }
+
+    /// the server owner, 2026-12-30: the mobs of Syleio Seko, also the named ones, come back by
+    /// the file's 300 s or once the whole castle was empty; other castles keep the measured rule
+    #[test]
+    fn the_castle_syleio_seko_keeps_the_times_of_the_file() {
+        const REEKWATER: &str = "Config_SpawnScaling_05WC_Reekwater";
+        let [x, y, _] = FILE_TIME_PLACES[0];
+        let mut castle = zone(REEKWATER, CONFIG_F);
+        castle.players.corners = vec![
+            [x - 50.0, y - 50.0],
+            [x + 50.0, y - 50.0],
+            [x + 50.0, y + 50.0],
+            [x - 50.0, y + 50.0],
+        ];
+        let zones = [castle, zone(REEKWATER, CONFIG_F)];
+        let of = |kind, index| {
+            let spawner = spawner([360.0, 360.0], ZoneUse::Refresh, &[index]);
+            Comeback::of(Some(kind), Some(&spawner), &zones, QUIET_MS)
+        };
+        for kind in ["Solo", "Solo+", "Named_Solo", "Elite"] {
+            assert_eq!(of(kind, 0), Comeback::Zone(LONGEST_MS), "{kind}");
+        }
+        assert_eq!(of("Solo", 1), Comeback::Quiet(QUIET_MS));
+        assert_eq!(of("Solo+", 1), Comeback::After(NAMED_COMEBACK_MS));
     }
 
     /// retail: `Playthrough_Part_01` 2447.4 s, a limited spawner in a `ConfigF_SpawnScaling`

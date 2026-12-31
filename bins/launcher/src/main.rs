@@ -71,6 +71,7 @@ fn main() -> ExitCode {
             commands::find_paths,
             commands::set_theme,
             commands::open_link,
+            commands::open_database,
             commands::news_view,
             commands::news_picture,
             commands::update_view,

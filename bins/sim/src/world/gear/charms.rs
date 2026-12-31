@@ -6,12 +6,21 @@
 //! gem perk, an armor piece the ward perk) in that same slot, the other slots kept their places
 //! (no new sort), one gem left the bag stack, and nothing else changed: no coins, no counter,
 //! gear score or durability.
+//!
+//! **The client's slot numbers.** The client shows an item's perks by falling CRC-32 of the
+//! lowercase perk id, whatever order it got them in, and a request names a slot by its place in
+//! that order ([`Gear::charm_order`]). Observed on the live server 2026-12-30: on items that had
+//! taken a charm, all four misplaced or refused requests fit it, and none fits the stored order.
 
-use nw_content::charms::{GEM_PERK_TYPE, charm_perk_type, empty_perk, is_gem_socket};
+use nw_content::charms::{
+    GEM_PERK_TYPE, SOCKET_DEFENSE, SOCKET_OFFENSE, SOCKET_SKILL, charm_perk_type, empty_perk,
+    is_empty_perk, is_gem_socket,
+};
 use nw_content::item_rolls::ItemRolls;
 use nw_content::starter::StarterKits;
 use nw_messages::item_calls::{LOCATION_BAG, LOCATION_PAPERDOLL_SLOT};
 use nw_messages::wire::RAW_ID_LEN;
+use nw_formats::objectstream::lowercase_crc32;
 
 use super::ItemReason;
 use super::{Gear, Stack};
@@ -90,8 +99,67 @@ impl Gear {
         (target.instance == NO_INSTANCE || stack.item.instance == target.instance).then_some(stack)
     }
 
+    /// The stored places of the perks of the item `target` names, in the order the client shows
+    /// them (module notes); perks alike keep their order.
+    pub(in crate::world) fn charm_order(&self, target: CharmTarget) -> Vec<u32> {
+        let perks = self
+            .charm_target(target)
+            .map_or(&[][..], |stack| stack.perks.as_slice());
+        let mut order: Vec<(u32, u32)> = (0..)
+            .zip(perks)
+            .map(|(at, perk)| (at, lowercase_crc32(perk)))
+            .collect();
+        order.sort_by_key(|(_, crc)| std::cmp::Reverse(*crc));
+        order.into_iter().map(|(at, _)| at).collect()
+    }
+
+    /// Takes the charm out of perk slot `perk_index` (its stored place) of the item `target`
+    /// names: the slot holds the empty perk of the charm's socket type again (server design, user
+    /// 2026-12-30). A gem, a fixed perk and an empty slot stay.
+    pub(in crate::world) fn remove_charm(
+        &mut self,
+        kits: &StarterKits,
+        rolls: &ItemRolls,
+        target: CharmTarget,
+        perk_index: u32,
+    ) -> Result<SlottedCharm, CharmRefusal> {
+        let index = usize::try_from(perk_index).map_err(|_| CharmRefusal::WrongSlot)?;
+        let stack = self
+            .charm_target_mut(target)
+            .ok_or(CharmRefusal::NoSuchItem)?;
+        let current = stack
+            .perks
+            .get(index)
+            .filter(|perk| !is_empty_perk(perk))
+            .cloned()
+            .ok_or(CharmRefusal::WrongSlot)?;
+        let kind = rolls
+            .perks
+            .perk(&current)
+            .map(|perk| perk.perk_type.as_str())
+            .ok_or(CharmRefusal::WrongSlot)?;
+        let empty = [SOCKET_OFFENSE, SOCKET_DEFENSE, SOCKET_SKILL]
+            .into_iter()
+            .find(|socket| {
+                charm_perk_type(socket).is_some_and(|own| own.eq_ignore_ascii_case(kind))
+            })
+            .and_then(empty_perk)
+            .ok_or(CharmRefusal::WrongSlot)?;
+        let mut perks = stack.perks.clone();
+        empty.clone_into(&mut perks[index]);
+        let item_id = stack.item_id.clone();
+        stack.set_perks(kits, perks);
+        self.changed = true;
+        self.unsaved = true;
+        Ok(SlottedCharm {
+            item_id,
+            perk_id: empty.to_owned(),
+            replaced: Some(current),
+        })
+    }
+
     /// Puts one gem or charm of bag slot `charm_slot` (instance `charm_instance`, all zero for
-    /// any) into perk slot `perk_index` of the item `target` names (6983): the slot must hold
+    /// any) into perk slot `perk_index` (its stored place) of the item `target` names (6983): the slot must hold
     /// the empty perk of the charm's socket type, or a gem perk when the charm is a gem and the
     /// item `CanReplaceGem`, or a charm perk of the charm's own socket type (player report
     /// 2026-12-28: the client offers it). Best guess: the old gem or charm is gone, as no capture
@@ -147,7 +215,7 @@ impl Gear {
             return Err(CharmRefusal::WrongSlot);
         }
         // The slot the player selected, also when another one of its kind is empty (user
-        // 2026-12-29). The charm window sends the selected slot's own index; it opens with the
+        // 2026-12-29): the caller reads it from the client's order. The window opens with the
         // first slot selected (`charmpopup.luac`, `ShowCharms`).
         let index = named;
         let replaced = Some(current.clone()).filter(|perk| !perk.eq_ignore_ascii_case(empty));
@@ -807,5 +875,144 @@ mod tests {
                 "two effects, two charms"
             );
         }
+    }
+
+    /// The slots the player selects are the ones that change, on an item that took charms before:
+    /// the requests of the live server of 2026-12-30, with the game's own perks.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_selected_slot_changes_whatever_order_the_perks_are_stored_in() {
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, connection, world_with_spawns};
+        const PLAYER: u64 = 1;
+        const GLOVES: &str = "LightHands_Slots4_DropT5";
+        const BLIGHT: &str = "PerkID_Artifact_Set1_Blunderbuss";
+        const GEM_PERK: &str = "PerkID_RuneglassGem_PhysicalSub_Heal";
+        const CRIT: &str = "PerkID_Slottable_Common_DmgCrit";
+        const FIXED: &str = "PerkID_Fixed_Armor_LifestealNoConsumable";
+        const LEGS: &str = "PerkID_Artifact_Set1_LightLegs";
+        const POISON: &str = "PerkID_Artifact_Set2_Bow";
+        const EMPTY: &str = "PerkID_Charm_EmptyOffense";
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let mut world = world_with_spawns(Vec::new());
+        let kits = StarterKits::from_tables(&bundle.tables);
+        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            kits: kits.clone(),
+            item_rolls: ItemRolls::from_tables(&bundle.tables),
+            recipes: nw_content::crafting::Recipes::from_tables(&bundle.tables),
+            ..Default::default()
+        });
+        let mut admit = admit_at(PLAYER, 0.0, true);
+        admit.backstory = Some(BACKSTORY.to_owned());
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.by_connection[&connection(PLAYER)];
+        let item = |location, slot| nw_messages::ItemRef {
+            location,
+            slot,
+            instance: NO_INSTANCE,
+            extra: 0,
+        };
+        // The gloves lie in the bag beside the charms.
+        let start = |world: &mut crate::world::SimWorld, perks: &[&str]| -> (u32, u32, u32) {
+            let mut player = world
+                .world
+                .get_mut::<crate::world::Player>(entity)
+                .expect("player");
+            player.last_charm = None;
+            let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
+            for id in [GLOVES, "ACharm_PoisonAffinity", "PerkCharm_DmgCrit"] {
+                assert!(gear.add(kits.item(id).expect(id), 1, ItemReason::GmGive));
+            }
+            let slot = |gear: &Gear, id: &str| {
+                let stacks = gear.bag_stacks();
+                let found = stacks.iter().find(|(_, item, _, _)| item == id);
+                found.map(|(slot, ..)| *slot).expect("slot")
+            };
+            let gloves = slot(&gear, GLOVES);
+            let at = usize::try_from(gloves).expect("slot");
+            let stack = gear.bag[at].as_mut().expect("gloves");
+            stack.set_perks(&kits, perks.iter().map(|perk| (*perk).to_owned()).collect());
+            let found = (
+                gloves,
+                slot(&gear, "ACharm_PoisonAffinity"),
+                slot(&gear, "PerkCharm_DmgCrit"),
+            );
+            player.gear = Some(gear);
+            found
+        };
+        let perks_of = |world: &crate::world::SimWorld, gloves: u32| -> Vec<String> {
+            let player = world.world.get::<crate::world::Player>(entity).expect("player");
+            let at = usize::try_from(gloves).expect("slot");
+            let gear = player.gear.as_ref().expect("gear");
+            gear.bag[at].as_ref().expect("gloves").perks.clone()
+        };
+        // 16:17:01: the player selected Blighted Enchantment, the game sent slot 2.
+        let worn = [BLIGHT, GEM_PERK, CRIT, FIXED, LEGS];
+        let (gloves, poison, _) = start(&mut world, &worn);
+        let target = item(LOCATION_BAG, gloves);
+        world.slot_charm(entity, PLAYER, target, item(LOCATION_BAG, poison), 2, NOW);
+        assert_eq!(
+            perks_of(&world, gloves),
+            [POISON, GEM_PERK, CRIT, FIXED, LEGS],
+            "Blighted Enchantment is gone, nothing else"
+        );
+        // One confirm that changes two slots: both numbers are of the order before it.
+        let (gloves, poison, crit) = start(&mut world, &[EMPTY, GEM_PERK, FIXED, BLIGHT, LEGS]);
+        let target = item(LOCATION_BAG, gloves);
+        let shown = {
+            let player = world.world.get::<crate::world::Player>(entity).expect("player");
+            player.gear.as_ref().expect("gear").charm_order(CharmTarget {
+                location: LOCATION_BAG,
+                slot: gloves,
+                instance: NO_INSTANCE,
+            })
+        };
+        let named = |stored: u32| -> u32 {
+            let at = shown.iter().position(|place| *place == stored);
+            u32::try_from(at.expect("shown")).expect("place")
+        };
+        for (charm, stored) in [(crit, 3), (poison, 0)] {
+            let charm = item(LOCATION_BAG, charm);
+            world.slot_charm(entity, PLAYER, target, charm, named(stored), NOW);
+        }
+        assert_eq!(perks_of(&world, gloves), [POISON, GEM_PERK, FIXED, CRIT, LEGS]);
+        // Taking a charm out: the item named as its own charm. A gem and a fixed perk stay.
+        // The first one comes as the launcher's button sends it.
+        let (gloves, ..) = start(&mut world, &worn);
+        world.transmog_call(
+            &connection(PLAYER),
+            nw_messages::transmog::TransmogClientMsg::SetHidingSkinOnSlot {
+                header: nw_messages::FacetHeader {
+                    target: 0,
+                    entity: 0,
+                },
+                slot: 4_194_304 + (LOCATION_BAG * 65_536 + gloves) * 8 + 2,
+                hide: true,
+            },
+        );
+        let after = [EMPTY, GEM_PERK, CRIT, FIXED, LEGS];
+        assert_eq!(perks_of(&world, gloves), after);
+        for (shown, what) in [(0, "gem"), (3, "fixed perk"), (9, "no slot")] {
+            let (gloves, ..) = start(&mut world, &worn);
+            let target = item(LOCATION_BAG, gloves);
+            world.slot_charm(entity, PLAYER, target, target, shown, NOW);
+            assert_eq!(perks_of(&world, gloves), worn, "{what}");
+        }
+        let (gloves, ..) = start(&mut world, &after);
+        let target = item(LOCATION_BAG, gloves);
+        for shown in 0..5 {
+            world.slot_charm(entity, PLAYER, target, target, shown, NOW);
+        }
+        assert_eq!(
+            perks_of(&world, gloves),
+            [
+                EMPTY,
+                GEM_PERK,
+                EMPTY,
+                FIXED,
+                "PerkID_Charm_EmptyDefense"
+            ],
+            "every charm out, an empty slot stays empty"
+        );
     }
 }

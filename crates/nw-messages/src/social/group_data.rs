@@ -136,6 +136,11 @@ const RAID_GROUP_INDEX: usize = 0;
 const ICON_INDEX: usize = 2;
 /// Index of the colour among the indexes.
 const COLOR_INDEX: usize = 3;
+/// Index of the dungeon state among the indexes.
+const DUNGEON_STATE_INDEX: usize = 5;
+/// The client's `DungeonInstanceState_NoDungeon` (Observed in the client's enum: 0, then
+/// `Queued` 2, `WaitingEntry` 3, `Entered` 4 and `Finished` 5).
+const NO_DUNGEON: u8 = 0;
 const JOIN_QUEUE_THROTTLE: u8 = 48;
 /// Member slot children.
 const MEMBER_PLACE_RELATIVE: u8 = 0;
@@ -488,6 +493,10 @@ impl GroupDataState {
         };
         state.indexes[ICON_INDEX] = Some(NO_GROUP_INDEX);
         state.indexes[COLOR_INDEX] = Some(NO_GROUP_INDEX);
+        // Each player enters an instance alone here, so the group itself is never in one; said
+        // outright, for a client that has the group's place but no state blocks each entry
+        // (a player, live 2026-12-30: "your group already has an active expedition").
+        state.indexes[DUNGEON_STATE_INDEX] = Some(NO_DUNGEON);
         for (index, block) in state.members.iter_mut().enumerate() {
             *block = match members.get(index) {
                 Some(member) => GroupMemberBlock {
@@ -1259,6 +1268,7 @@ mod tests {
         assert_eq!(state.members[1].flags, Some([FLAG_CONNECTED, 0]));
         assert_eq!(state.members[0].role, Some(ROLE_NONE));
         assert_eq!(state.members[1].role, Some(*CHOOSABLE_ROLES.end()));
+        assert_eq!(state.indexes[DUNGEON_STATE_INDEX], Some(NO_DUNGEON));
         assert_eq!(state.members[2].role, None, "an empty block sends no role");
         assert_eq!(state.members[2].flags, Some([0, 0]));
         assert_eq!(state.members[2].card, Some(GroupMemberCard::default()));

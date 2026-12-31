@@ -21,22 +21,26 @@
 //! share 1.0; `CATACOMBS5` 39 entries of share 0.7 with two players, then 28 of 0.6 after the
 //! third joined at 902 s; a solo run 1.0). The share does not scale what the event gives
 //! (Observed: the fodder kills gave 4 souls at 0.6 and at 0.7). Elsewhere only the killer gets
-//! it. Character and weapon experience stay the killer's (Inferred: no ledger shows a group
-//! member below the level cap; the Amrine player was at the cap).
+//! it.
 //!
 //! In the open world a kill credits every player of this sim that hit the mob in the credit time
 //! for the credit's share of its health and stands in the credit range ([`KillCredits`]; the
 //! killer always): each gets the character and weapon experience and the game event, times the
 //! credit modifier of their count ([`nw_content::kill_rewards::event_credit`]; Observed, two
 //! players 0.7 of the raw experience, 0.8 of the coins and 0.7 of the standing, findings
-//! `2026-11-13-kill-xp-rounding.md`). Inferred: the meta achievement and season counters stay the
-//! killer's, and an instance kill keeps the run share above, not the credit modifier.
+//! `2026-11-13-kill-xp-rounding.md`). Inferred: an instance kill keeps the run share above, not
+//! the credit modifier.
 //!
 //! A quest kill and the loot bags of a kill are the killer's and each player's that its credit
 //! takes ([`SimWorld::kill_credit_takers`]), in an instance and in the open world (Observed in
 //! an expedition, [`SimWorld::drop_loot`]; Observed: the "Loot" modifier of the event credit
 //! data is 1.0 for each count of credited players, so each credited player has loot; Inferred:
 //! the open world credits a quest kill and a bag as it credits the experience above).
+//!
+//! The group of a credited player shares its kill (the server owner's choice, 2026-12-30): each
+//! member of this sim in the credit range counts as a player whose hits credit it
+//! ([`SimWorld::with_groups`]), in an instance too. Each credited player's meta achievements and
+//! season count the kill, and in an instance each gets its experience in full.
 //!
 //! A player of another sim (a border ghost here) whose hits credit the kill, or who made the
 //! killing hit, counts as one of the credited players; its own sim gives it the quest kill, the
@@ -271,17 +275,9 @@ impl SimWorld {
             kind,
             Some(InstanceKind::Catacombs | InstanceKind::Expedition)
         );
-        let credited = if instance {
-            self.kill_credits.forget(mob);
-            self.player_by_number(killer)
-                .map(|entity| Credited::Here(entity, killer))
-                .into_iter()
-                .collect()
-        } else {
-            self.credited_players(mob, killer)
-        };
+        let credited = self.credited_players(mob, killer);
         let count = u32::try_from(credited.len()).unwrap_or(u32::MAX);
-        let credit = event_credit(credited.len());
+        let credit = event_credit(if instance { 1 } else { credited.len() });
         let spawn_category = self.mobs.category_of(mob);
         let mut here = Vec::new();
         for player in credited {
@@ -309,6 +305,7 @@ impl SimWorld {
                 (Trigger::ContributedKill, EventCause::default()),
                 self.last_now_ms,
             );
+            self.count_kill(*taker, vitals, mob_level);
         }
         let Some(entity) = self.player_by_number(killer) else {
             if let Some(fired) = content.kill_rewards.kill_event(vitals, mob_level) {
@@ -333,10 +330,9 @@ impl SimWorld {
                 }
             }
         }
-        self.count_kill(entity, vitals, mob_level);
     }
 
-    /// The killer `entity` of a mob of vitals type `vitals` and level `mob_level`: its meta
+    /// The credited player `entity` of a mob of vitals type `vitals` and level `mob_level`: its meta
     /// achievements and its season count the kill.
     fn count_kill(&mut self, entity: Entity, vitals: u32, mob_level: u32) {
         let content = Arc::clone(&self.content);
@@ -369,8 +365,7 @@ impl SimWorld {
 
     /// A kill on another sim credits player `credit.player` of this sim (module text): its
     /// quest kill, its character and weapon experience and the kill's game event under the
-    /// credit modifier of the kill's count, and, for the killer, its meta achievements and
-    /// season. A player this sim handed on gets it on the sim that took it
+    /// credit modifier of the kill's count, and its meta achievements and season. A player this sim handed on gets it on the sim that took it
     /// ([`super::quest_credit`]); a player that left the world gets nothing.
     pub fn remote_kill_credit(&mut self, credit: &KillCredit, now_ms: u64) {
         let Some(entity) = self.player_by_number(credit.player) else {
@@ -403,9 +398,7 @@ impl SimWorld {
             let fired = modifier.event(&fired);
             self.give_kill_event(entity, credit.player, &fired, WHOLE_SHARE);
         }
-        if credit.killer {
-            self.count_kill(entity, credit.vitals, credit.level);
-        }
+        self.count_kill(entity, credit.vitals, credit.level);
     }
 
     /// The kill credits for players of other sims since the last call, each with its sim.
@@ -441,7 +434,33 @@ impl SimWorld {
     fn credited_players(&mut self, mob: u64, killer: u64) -> Vec<Credited> {
         let (max_health, at) = self.credit_mob(mob);
         let hitters = self.kill_credits.take(mob, max_health, self.last_now_ms);
+        let hitters = self.with_groups(hitters, killer);
         self.in_credit_range(hitters, killer, at)
+    }
+
+    /// `hitters` and the other players of this sim in a group of theirs or of `killer`'s (entity
+    /// numbers, module text).
+    fn with_groups(&mut self, mut hitters: Vec<u64>, killer: u64) -> Vec<u64> {
+        let mut query = self.world.query::<&Player>();
+        let grouped: Vec<(u64, uuid::Uuid)> = query
+            .iter(&self.world)
+            .filter_map(|player| Some((player.number, player.social.group()?)))
+            .collect();
+        let sharing: Vec<uuid::Uuid> = grouped
+            .iter()
+            .filter(|(number, _)| *number == killer || hitters.contains(number))
+            .map(|(_, group)| *group)
+            .collect();
+        let mut others: Vec<u64> = grouped
+            .into_iter()
+            .filter(|(number, group)| {
+                sharing.contains(group) && *number != killer && !hitters.contains(number)
+            })
+            .map(|(number, _)| number)
+            .collect();
+        others.sort_unstable();
+        hitters.extend(others);
+        hitters
     }
 
     /// The players a kill of mob `mob` by player `killer` (entity number) credits for its quest
@@ -452,6 +471,7 @@ impl SimWorld {
         let hitters = self
             .kill_credits
             .credited(mob, max_health, self.last_now_ms);
+        let hitters = self.with_groups(hitters, killer);
         let mut takers: Vec<u64> = self
             .in_credit_range(hitters, killer, at)
             .iter()
@@ -1169,6 +1189,40 @@ mod tests {
             [PLAYER],
             "the kill's rewards took the hits"
         );
+    }
+
+    /// The group of the killer shares its kill without a hit of its own, in the credit range; a
+    /// member far away and a player of another group get nothing.
+    #[test]
+    fn a_kill_counts_for_the_whole_group_of_the_killer_in_range() {
+        const OTHER_GROUP: u64 = PLAYER + 3;
+        /// Raw 10 x 0.7 = 7 points, x 2.
+        const SHARED: u32 = 14;
+        let (mut world, mob, _) = world_with_a_credit_mob(&[
+            (PLAYER, 0.0),
+            (HELPER, 1.0),
+            (FAR, FAR_X),
+            (OTHER_GROUP, 2.0),
+        ]);
+        for (number, group) in [(PLAYER, 7), (HELPER, 7), (FAR, 7), (OTHER_GROUP, 8)] {
+            let entity = world.player_by_number(number).expect("player");
+            let character = world.world.get::<Player>(entity).expect("player").character;
+            super::super::social_states::tests::join_group(&mut world, character, group);
+        }
+        assert_eq!(world.kill_credit_takers(mob, PLAYER), [PLAYER, HELPER]);
+        assert_eq!(world.kill_credit_takers(mob, HELPER), [HELPER, PLAYER]);
+        assert_eq!(world.kill_credit_takers(mob, OTHER_GROUP), [OTHER_GROUP]);
+        world.reward_kill(mob, PLAYER);
+        for (number, gained) in [
+            (PLAYER, SHARED),
+            (HELPER, SHARED),
+            (FAR, 0),
+            (OTHER_GROUP, 0),
+        ] {
+            let entity = world.player_by_number(number).expect("player");
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert_eq!(player.experience, gained, "player {number}");
+        }
     }
 
     /// A player of another sim, a border ghost here.

@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 
 use nw_bus::{Companions, GroupAnswer, LayerCount, LayerId};
 use nw_db::SocialGroup;
+use nw_messages::as_dynamic_raw_id;
 use nw_messages::social::group_data::{CHOOSABLE_ROLES, GroupMemberPings, PingData};
 use nw_messages::social::groups::{
     ERROR_INVITEE_OFFLINE, INVITE_ENDED_ACCEPTED, INVITE_ENDED_REJECTED,
@@ -48,6 +49,14 @@ use uuid::Uuid;
 use crate::effects::StoreOp;
 use crate::voice::new_group_channel;
 use crate::world::{GroupInvite, METRIC_CALLS, REFUSED, RESULT_LABEL, SocialWorld};
+
+/// A new random id of a group, lobby or raid. The client gets it as the id of a spawned entity, so
+/// it has the dynamic form: with bit 0 of the first byte set, the client takes the entity for a
+/// level object and never shows the group (seen in the game 2026-12-30: 6 of 6 such groups had no
+/// list, 8 of 8 others had one).
+pub(crate) fn new_entity_id() -> Uuid {
+    Uuid::from_bytes(as_dynamic_raw_id(*Uuid::new_v4().as_bytes()))
+}
 
 /// Most members of a group: the client's `Hud.LocalPlayer.Group.MaxMembers` (Observed: 5, set in
 /// `FUN_14344f6c0` beside `Hud.LocalPlayer.Raid.MaxGroups` 10) and the five member blocks of the
@@ -397,7 +406,7 @@ impl SocialWorld {
             Some(group) => group,
             None => {
                 let group = SocialGroup {
-                    id: Uuid::new_v4(),
+                    id: new_entity_id(),
                     leader: inviter,
                     voice_channel: new_group_channel(),
                     members: vec![inviter],
@@ -558,6 +567,35 @@ pub(crate) mod tests {
                 }],
             }
         );
+    }
+
+    #[test]
+    fn a_new_group_has_the_id_of_a_dynamic_entity() {
+        for _ in 0..64 {
+            let mut world = world();
+            join(&mut world, 1, "Ann", "sim-a");
+            join(&mut world, 2, "Bob", "sim-b");
+            call(
+                &mut world,
+                1,
+                "sim-a",
+                GROUP_INVITE_TYPE_INDEX,
+                &invite_args(2),
+                NOW_MS,
+            );
+            let mut reply = world.group_invites.keys().next().expect("invite").to_vec();
+            reply.extend(REPLY_ACCEPT.to_be_bytes());
+            call(
+                &mut world,
+                2,
+                "sim-b",
+                REPLY_TO_INVITE_TYPE_INDEX,
+                &reply,
+                NOW_MS,
+            );
+            let group = world.groups.keys().next().expect("a group");
+            assert!(nw_messages::is_dynamic_raw_id(group.as_bytes()), "{group}");
+        }
     }
 
     #[test]

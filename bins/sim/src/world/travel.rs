@@ -111,6 +111,7 @@ use super::quest_objects::gain_experience;
 use super::siege_structures::GateDoor;
 use super::wallet::CoinReason;
 use super::{Body, Placement, Player, SimWorld, Vitals, gather_answer, send_now, unix_ns};
+use nw_messages::OPEN_WORLD_LEVEL;
 use nw_world::door_frames::DoorFrame;
 
 /// Whether `at` stands on the level's floor (its collision and its terrain), as a breadcrumb must:
@@ -121,6 +122,45 @@ fn on_floor(ground: &(impl Ground + ?Sized), at: Position) -> bool {
     ground
         .floor_at(at.x, at.y, at.z + super::GROUNDED_SLACK_M)
         .is_none_or(|floor| (at.z - floor).abs() <= super::GROUNDED_SLACK_M)
+}
+
+/// A gap between two rocks of the open world that a body falls through, into a place under the
+/// ground that it cannot leave (local add-on: the gaps are in the game's own level, so its
+/// client falls too, and the server only brings the player back).
+struct GroundGap {
+    /// The place under the gap: x and y from the first to the second corner, everything below
+    /// `under_m`. The surface over all of it is higher, and nothing of the game lies in it.
+    corners: [[f32; 2]; 2],
+    under_m: f32,
+    /// Where the player comes back: beside the gap, on the surface.
+    back: Position,
+}
+
+/// The gaps found so far.
+const GROUND_GAPS: &[GroundGap] = &[
+    // Reekwater, on the way up to the ruin at 10157, 2240 (the server owner 2026-12-30: rode over it,
+    // fell from 114 m to 77 m). The gap is at 10165.7, 2257.5, a second one at 10163.6, 2260.8.
+    GroundGap {
+        corners: [[10_156.0, 2_250.0], [10_175.0, 2_273.0]],
+        under_m: 98.0,
+        back: Position {
+            x: 10_175.82,
+            y: 2_268.15,
+            z: 115.77,
+        },
+    },
+];
+
+impl GroundGap {
+    /// The gap under whose surface `at` is.
+    fn under(at: Position) -> Option<&'static Self> {
+        GROUND_GAPS.iter().find(|gap| {
+            let [low, high] = gap.corners;
+            at.z < gap.under_m
+                && (low[0]..=high[0]).contains(&at.x)
+                && (low[1]..=high[1]).contains(&at.y)
+        })
+    }
 }
 
 /// Interaction kinds of the client's `InteractionUIActions` that travel answers (survey of 721
@@ -1371,12 +1411,28 @@ impl SimWorld {
         let spacing_m = self.content.travel.breadcrumb_spacing_m;
         let max_crumbs = self.content.travel.max_breadcrumbs;
         let ground = &*self.ground;
+        let open_world = self.settings.level == OPEN_WORLD_LEVEL;
         let mut channels = Vec::new();
         let mut unstucks = Vec::new();
         let mut homecomings = Vec::new();
-        let mut query = self.world.query::<(Entity, &mut Player, &Vitals)>();
-        for (entity, mut player, vitals) in query.iter_mut(&mut self.world) {
+        let mut fallen = Vec::new();
+        let mut query = self
+            .world
+            .query::<(Entity, &mut Player, &Vitals, Option<&Body>)>();
+        for (entity, mut player, vitals, body) in query.iter_mut(&mut self.world) {
             let number = player.number;
+            if open_world
+                && !vitals.health.is_dead()
+                && let Some(gap) = body.and_then(|body| GroundGap::under(body.motion.position()))
+            {
+                // No place under the ground stays a place to come back to.
+                player
+                    .travel
+                    .breadcrumbs
+                    .retain(|crumb| GroundGap::under(*crumb).is_none());
+                player.last_grounded = Some(gap.back);
+                fallen.push((entity, number, gap.back));
+            }
             if player.travel.login_inside_due && player.own_card_sent {
                 player.travel.login_inside_due = false;
                 homecomings.push((entity, number));
@@ -1425,6 +1481,14 @@ impl SimWorld {
                     },
                 });
             }
+        }
+        for (entity, number, back) in fallen {
+            tracing::info!(
+                player = number,
+                "fell through a gap in the ground: brought back"
+            );
+            self.mount_teleported(entity, now_ms);
+            self.place_player(entity, back, None, Placement::Drop, now_ms);
         }
         for (entity, number, channel) in channels {
             self.complete_channel(entity, number, channel, now_ms);
@@ -1916,6 +1980,10 @@ impl SimWorld {
                 };
                 self.send_travel(entity, &[accepted]);
                 self.pass_door(entity, number, &request, frame, now_ms);
+                // The use is over with the pass: it counts for the quest step that asks for this
+                // door (live 2026-12-30, `Quest_02790`: the tower door of Skyview Repose was
+                // passed twice, its step never ended, and the map behind it stayed shut).
+                self.interaction_ended(entity, request.interaction, now_ms);
             }
             kind::BIND_TO_CAMP => {
                 let had_camp = self.world.get::<Player>(entity).is_some_and(|player| {
@@ -3979,6 +4047,59 @@ mod tests {
     }
 
     #[test]
+    fn a_fall_through_a_gap_in_the_ground_brings_the_player_back() {
+        let at = |x: f32, y: f32, z: f32| Position { x, y, z };
+        // The places of the live fall; the same spot on the surface is left alone.
+        let fell = at(10_165.826, 2_258.291_5, 76.761);
+        assert!(GroundGap::under(fell).is_some());
+        assert!(GroundGap::under(at(10_164.545, 2_254.201, 78.009)).is_some());
+        assert!(GroundGap::under(at(10_165.826, 2_258.291_5, 114.0)).is_none());
+        for gap in GROUND_GAPS {
+            assert!(GroundGap::under(gap.back).is_none());
+        }
+        let mut world = world();
+        let entity = entity(&mut world);
+        world.place_player(entity, fell, None, Placement::Stand, NOW + 1);
+        assert_eq!(
+            world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position(),
+            fell
+        );
+        world.tick_travel(NOW + 2);
+        let back = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        assert!(
+            back.horizontal_distance(GROUND_GAPS[0].back) < 1.0,
+            "{back:?}"
+        );
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(
+            player
+                .travel
+                .breadcrumbs
+                .iter()
+                .all(|crumb| GroundGap::under(*crumb).is_none())
+        );
+        // Nobody is moved on the surface.
+        world.tick_travel(NOW + 3);
+        let still = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        assert_eq!(still, back);
+    }
+
+    #[test]
     fn an_unstuck_waits_moves_to_the_oldest_breadcrumb_and_starts_its_cooldown() {
         let mut world = world();
         let unstuck = || TravelClientMsg::Unstuck {
@@ -4578,6 +4699,70 @@ mod tests {
             [(kind::DOOR, ACCEPTED)]
         );
         assert!((body(&mut world).x - east).abs() < 0.01);
+    }
+
+    /// Live 2026-12-30, `Quest_02790`: the pass through the tower door of Skyview Repose ended no
+    /// step, and the map behind the door stayed shut.
+    #[test]
+    fn a_door_pass_ends_the_quest_step_that_asks_for_the_door() {
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        const DOOR: &str = "0517_AncientTowerDoor";
+        const TAG: &str = "IO_0517_AncientTowerDoor";
+        const NEXT_TAG: &str = "IO_0510_AncientMap";
+        const QUEST: &str = "Quest_02790";
+        let mut world = world();
+        let target = door_west_of_the_start(&mut world);
+        let task = |id: &str, tag: &str| TaskRow {
+            task_id: id.to_owned(),
+            kind: "TaskInteract".to_owned(),
+            interact_tag: Some(tag.to_owned()),
+            target_qty: Some(1),
+            ..TaskRow::default()
+        };
+        let content = Arc::make_mut(&mut world.content);
+        content.quests = QuestBook::build(
+            [ObjectiveRow {
+                id: QUEST.to_owned(),
+                root: "root".to_owned(),
+                ..ObjectiveRow::default()
+            }],
+            TaskBook::new(vec![
+                TaskRow {
+                    task_id: "root".to_owned(),
+                    kind: "ConsecutiveTaskContainer".to_owned(),
+                    sub_tasks: vec!["door".to_owned(), "map".to_owned()],
+                    ..TaskRow::default()
+                },
+                task("door", TAG),
+                task("map", NEXT_TAG),
+            ]),
+        );
+        content.interact_tags = nw_content::interact_tags::InteractTags::build(
+            &std::collections::HashMap::new(),
+            [],
+            [],
+        )
+        .with_gatherables([(
+            nw_formats::objectstream::lowercase_crc32(DOOR),
+            nw_content::interact_tags::VariantTag {
+                tag: TAG.to_owned(),
+                only_on_quest: true,
+            },
+        )]);
+        world.start_quest(PLAYER, QUEST, NOW).expect("start");
+        let waits_for = |world: &SimWorld, tag: &str| {
+            let quests = world.quests_of_player(PLAYER);
+            quests.iter().any(|quest| quest.run.enables_interact(tag))
+        };
+        assert!(waits_for(&world, TAG) && !waits_for(&world, NEXT_TAG));
+        let door = InteractionRequest {
+            target,
+            gatherable: Some(nw_formats::objectstream::lowercase_crc32(DOOR)),
+            ..request(kind::DOOR, 7)
+        };
+        world.interact(&connection(PLAYER), door, b"", NOW);
+        assert!(waits_for(&world, NEXT_TAG), "the door's step is done");
     }
 
     #[test]

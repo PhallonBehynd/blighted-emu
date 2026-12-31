@@ -302,30 +302,30 @@ impl SummonCancelReason {
     }
 }
 
-/// `mountRemoteFlags`: what other players see of a rider (bits in the order of the client's
-/// remote listeners `OnIsDashingChanged`, `OnDashVfxChanged`, `OnRemoteStaminaFullChanged`,
-/// `OnRemoteStaminaEmptyChanged`, `FUN_144dd1050`; retail values 0x04 for 8,211 bodies, 0x05 at
-/// a dash start at full stamina, then 0x07 and 0x03 once the mount ran, 0x09 at empty).
+/// `mountRemoteFlags`: what other players see of a rider. The client's reader of the state
+/// (`FUN_1438edeb0`, at 0x1438ee3fd) puts the player on its mount with bit 0 (`FUN_143903b90`, the
+/// function that `m_isMounted` runs for the owner) and sets the dash with bit 1; bits 2 and 3 are
+/// the full and the empty stamina. Retail values: 0x04 on foot (8,211 bodies), 0x05 on the mount
+/// at full stamina, then 0x07 and 0x03 with the dash, 0x09 on the mount at empty.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RemoteFlags(pub u8);
 
 impl RemoteFlags {
-    /// It dashes.
-    pub const DASHING: u8 = 0x01;
-    /// The dash effect shows: it dashes on the move.
-    pub const DASH_VFX: u8 = 0x02;
+    /// It rides its mount: without this bit other players see the rider sit in the air.
+    pub const MOUNTED: u8 = 0x01;
+    /// It dashes on the move.
+    pub const DASHING: u8 = 0x02;
     /// Its stamina is full.
     pub const STAMINA_FULL: u8 = 0x04;
     /// Its stamina is empty.
     pub const STAMINA_EMPTY: u8 = 0x08;
 
-    /// The flags of a rider that `dashing`, shows the dash effect when `vfx`, with stamina
-    /// `stamina` of `max`.
-    pub fn of(dashing: bool, vfx: bool, stamina: f32, max: f32) -> Self {
+    /// The flags of a player that is `mounted` and `dashing`, with stamina `stamina` of `max`.
+    pub fn of(mounted: bool, dashing: bool, stamina: f32, max: f32) -> Self {
         let bit = |on: bool, bit: u8| if on { bit } else { 0 };
         Self(
-            bit(dashing, Self::DASHING)
-                | bit(vfx, Self::DASH_VFX)
+            bit(mounted, Self::MOUNTED)
+                | bit(dashing, Self::DASHING)
                 | bit(stamina >= max, Self::STAMINA_FULL)
                 | bit(stamina <= 0.0, Self::STAMINA_EMPTY),
         )

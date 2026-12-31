@@ -977,6 +977,31 @@ pub(super) const fn counter_is_newer(counter: u16, last: u16) -> bool {
     ahead > 0 || ahead < -COUNTER_RESTART_GAP
 }
 
+/// What a weapon's gem does to one hit ([`SimWorld::converted_scale`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Converted {
+    /// The multiple of the whole hit.
+    scale: f64,
+    /// The damage type the gem turns a share of the hit into, and that share of the damage done.
+    part: Option<(u8, f32)>,
+}
+
+impl Converted {
+    /// A hit with no gem that changes it.
+    const NONE: Self = Self {
+        scale: 1.0,
+        part: None,
+    };
+
+    /// `message` with the gem's share as a number of its own.
+    fn shown(self, message: DamageDealtMsg) -> DamageDealtMsg {
+        match self.part {
+            Some((tag, part)) => message.with_part(tag, part),
+            None => message,
+        }
+    }
+}
+
 /// One attack of a player on another player.
 struct PvpStrike<'a> {
     /// The attacker's entity and number.
@@ -1441,7 +1466,7 @@ impl SimWorld {
         });
         let scale = pvp_factor
             * taken.taken_scale()
-            * converted
+            * converted.scale
             * self.player_hit_scale(entity, target, tag);
         // A hit of a few thousand points.
         #[allow(
@@ -1557,9 +1582,9 @@ impl SimWorld {
         };
         self.send_reliable(
             attacker.clone(),
-            &ServerMessage::DamageDealt(DamageDealtMsg::melee(
+            &ServerMessage::DamageDealt(converted.shown(DamageDealtMsg::melee(
                 number, target, item, hit.crit, killed,
-            )),
+            ))),
         );
         Ok(outcome)
     }
@@ -1954,7 +1979,8 @@ impl SimWorld {
                 .map_or(1.0, |kind| kind.taken_share(tag));
             kept * weakness * self.player_hit_scale(entity, target, tag)
         });
-        let effects_scale = self.player_hit_scale(entity, target, tag) * mob_taken * converted;
+        let effects_scale =
+            self.player_hit_scale(entity, target, tag) * mob_taken * converted.scale;
         let through = block.map_or(1.0, |guard| f64::from(1.0 - guard.mitigation));
         // A hit of a few thousand points.
         hit.amount =
@@ -2080,6 +2106,7 @@ impl SimWorld {
             killed,
             ((1.0 - armor_share) * vitals_share) as f32,
         );
+        let message = converted.shown(message);
         let message = if block.is_some() {
             message.resisted()
         } else {
@@ -3948,24 +3975,29 @@ impl SimWorld {
         entity: Entity,
         (tag, category): (u8, DamageCategory),
         through: impl Fn(u8, DamageCategory) -> f64,
-    ) -> f64 {
+    ) -> Converted {
         let conversion = self
             .world
             .get::<Player>(entity)
             .and_then(|player| self.conversion_of(player.gear.as_ref()?));
         let Some(conversion) = conversion else {
-            return 1.0;
+            return Converted::NONE;
         };
         let plain = through(tag, category);
         if conversion.tag == tag || plain <= 0.0 {
-            return 1.0;
+            return Converted::NONE;
         }
         let into = if conversion.elemental {
             DamageCategory::Elemental
         } else {
             DamageCategory::Physical
         };
-        1.0 - conversion.share + conversion.share * through(conversion.tag, into) / plain
+        let part = conversion.share * through(conversion.tag, into) / plain;
+        let scale = 1.0 - conversion.share + part;
+        Converted {
+            scale,
+            part: (scale > 0.0).then(|| (conversion.tag, (part / scale) as f32)),
+        }
     }
 
     /// The least health damage leaves player `entity` ([`StatusEffects::health_floor`]).

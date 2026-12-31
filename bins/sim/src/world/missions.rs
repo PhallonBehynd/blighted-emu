@@ -24,7 +24,7 @@ use super::faction_board::Taken;
 use super::gathering::GATHER_ACCEPTED;
 use super::gear::unix_ns;
 use super::governance::{BoardKind, claim_of};
-use super::{Body, Player, SimWorld, gather_answer, send_now};
+use super::{Body, Player, QuestRefusal, SimWorld, gather_answer, send_now};
 use crate::objectives::Event;
 use nw_sim_core::Position;
 
@@ -35,6 +35,11 @@ pub(super) const TURN_IN_TAGS: [&str; 2] = ["ReturnToGiver", "ReturnToAnyGiver"]
 /// The expiration a town project board's state names (Observed: 0 at the Monarch's Bluffs board
 /// use, `SQ-Monarchs-Bluffs` 39.013 s).
 const TOWN_BOARD_EXPIRATION_NS: u64 = 0;
+
+/// Told to a player who takes a town mission it already has from another town: the journal holds
+/// each mission once.
+const MISSION_HELD: &str = "You already have this mission from another town. Finish or cancel \
+                            that one first, then you can take it here.";
 
 /// The mission board a player opened last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +272,13 @@ impl SimWorld {
             }
             Err(refusal) => {
                 tracing::debug!(player = number, mission = %row.id, %refusal, "mission refused");
+                let character = self
+                    .player_by_number(number)
+                    .and_then(|entity| self.world.get::<Player>(entity))
+                    .map(|player| player.character);
+                if let (QuestRefusal::Active, Some(character)) = (refusal, character) {
+                    self.queue_system_lines(vec![character], vec![MISSION_HELD.to_owned()]);
+                }
             }
         }
     }

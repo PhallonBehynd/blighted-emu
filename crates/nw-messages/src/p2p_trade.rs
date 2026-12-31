@@ -405,6 +405,17 @@ pub struct P2PTradeState {
 }
 
 impl P2PTradeState {
+    /// Takes the children `later` sends in place of this state's, and keeps the others.
+    pub fn merge(&mut self, later: Self) {
+        self.own_items = later.own_items.or(self.own_items.take());
+        self.own_coin = later.own_coin.or(self.own_coin);
+        self.own_locked = later.own_locked.or(self.own_locked);
+        self.other_items = later.other_items.or(self.other_items.take());
+        self.other_coin = later.other_coin.or(self.other_coin);
+        self.other_locked = later.other_locked.or(self.other_locked);
+        self.can_receive = later.can_receive.or(self.can_receive);
+    }
+
     /// Reads the state from the bundle path.
     ///
     /// # Errors
@@ -507,6 +518,30 @@ mod tests {
     const OTHER_LOCKED: &str = "012001";
     const RESET: &str = "012f0001a641000000000000000000000001a6410000";
     const ITEMS: &str = "01010001a95301002e38a9ced2dcad00c6c2a600000000000000000000dcee93748d4045f98f1c96f892676978000000000000000000";
+
+    /// Two changes of one tick go out as one state that holds both.
+    #[test]
+    fn a_later_trade_state_keeps_what_it_does_not_change() {
+        let mut state = P2PTradeState {
+            own_coin: Some(5),
+            own_locked: Some(false),
+            ..P2PTradeState::default()
+        };
+        state.merge(P2PTradeState {
+            own_locked: Some(true),
+            other_coin: Some(7),
+            ..P2PTradeState::default()
+        });
+        assert_eq!(
+            state,
+            P2PTradeState {
+                own_coin: Some(5),
+                own_locked: Some(true),
+                other_coin: Some(7),
+                ..P2PTradeState::default()
+            }
+        );
+    }
 
     /// The retail header: its target is the trade component on the social child of its entity.
     #[test]

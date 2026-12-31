@@ -702,6 +702,14 @@ impl Session {
         }))
     }
 
+    /// The server connection and launcher token of the logged-in account, for a page of the
+    /// community that signs the player in.
+    #[must_use]
+    pub fn page_login(&self) -> Option<(LauncherApi, String)> {
+        self.logged_in_connection()
+            .map(|(api, _, token)| (api, token))
+    }
+
     /// Forgets the recovery state of the account before.
     fn forget_recovery(&mut self) {
         self.recovery = None;

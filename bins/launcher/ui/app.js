@@ -281,7 +281,7 @@ element("change-server").addEventListener("click", () => {
 element("connect").addEventListener("click", () => call("connect", { server: element("server-input").value }));
 element("try-again").addEventListener("click", () => call("connect", { server: view.serverInput }));
 element("report-problem").addEventListener("click", () => call("open_link", { url: view.reportsPage }));
-element("open-database").addEventListener("click", () => call("open_link", { url: view.databasePage }));
+element("open-database").addEventListener("click", () => call("open_database"));
 document.querySelectorAll("[data-link]").forEach((link) => {
   link.addEventListener("click", (event) => {
     event.preventDefault();

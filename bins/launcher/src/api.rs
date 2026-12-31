@@ -60,6 +60,35 @@ pub fn discord_login_page(authorize_url: &str) -> Result<Url, ApiError> {
     }
 }
 
+/// How long the launcher waits for a page's sign-in code before it opens the page without one.
+const PAGE_CODE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// The reply of a community page's sign-in.
+#[derive(serde::Deserialize)]
+struct PageCode {
+    code: String,
+}
+
+/// Where the page at `page` gives out sign-in codes, when it is over HTTPS on the server that has
+/// its launcher API at `host`: on that name, or on the domain without its `login.`.
+fn sign_in_address(page: &str, host: &str) -> Option<Url> {
+    let page = Url::parse(page).ok()?;
+    let own = page.scheme() == "https"
+        && page
+            .host_str()
+            .is_some_and(|name| name == host || host.strip_prefix("login.") == Some(name));
+    if !own || !page.path().ends_with('/') {
+        return None;
+    }
+    page.join("api/start").ok()
+}
+
+/// `page` with a sign-in code after the `#`; `None` for anything that is no code.
+fn page_with_code(page: &str, code: &str) -> Option<String> {
+    let good = code.len() == 64 && code.bytes().all(|byte| byte.is_ascii_hexdigit());
+    good.then(|| format!("{page}#signin={code}"))
+}
+
 /// The launcher API of one server.
 #[derive(Debug, Clone)]
 pub struct LauncherApi {
@@ -134,6 +163,26 @@ impl LauncherApi {
                 .get(self.url(RECOVERY_PATH))
                 .bearer_auth(launcher_token),
         )
+    }
+
+    /// Signs the player in to the community's page at `page`: its sign-in service checks the
+    /// launcher token and gives a code that works once and for a short time. Returns the page's
+    /// address with the code after the `#`, which a browser sends to no server. `None` when the
+    /// page is not on this API's own host over HTTPS (the token goes nowhere else), or when it has
+    /// no sign-in.
+    pub fn signed_in_page(&self, page: &str, launcher_token: &str) -> Option<String> {
+        let start = sign_in_address(page, self.host_name())?;
+        let reply: PageCode = self
+            .call(
+                self.client
+                    .post(start)
+                    .timeout(PAGE_CODE_TIMEOUT)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body("{}")
+                    .bearer_auth(launcher_token),
+            )
+            .ok()?;
+        page_with_code(page, &reply.code)
     }
 
     /// Makes a new recovery code; the old one ends.
@@ -275,6 +324,33 @@ mod tests {
     use nw_protocol::launcher_api::{AuthMode, DISCORD_AUTHORIZE_URL};
 
     use super::*;
+
+    #[test]
+    fn a_sign_in_goes_only_to_the_servers_own_page() {
+        let at = |page: &str| sign_in_address(page, "login.play.example.org").map(String::from);
+        assert_eq!(
+            at("https://play.example.org:8443/items/").as_deref(),
+            Some("https://play.example.org:8443/items/api/start")
+        );
+        assert!(at("https://login.play.example.org/items/").is_some());
+        assert_eq!(at("http://play.example.org/items/"), None);
+        assert_eq!(at("https://example.org/items/"), None);
+        assert_eq!(at("https://other.example.org/items/"), None);
+        assert_eq!(at("https://play.example.org.evil.example/items/"), None);
+        assert_eq!(at("https://play.example.org/items"), None);
+    }
+
+    #[test]
+    fn only_a_real_code_goes_into_the_address() {
+        let code = "0a".repeat(32);
+        assert_eq!(
+            page_with_code("https://e.org/i/", &code),
+            Some(format!("https://e.org/i/#signin={code}"))
+        );
+        assert_eq!(page_with_code("https://e.org/i/", "a b"), None);
+        assert_eq!(page_with_code("https://e.org/i/", &"&".repeat(64)), None);
+    }
+
     use crate::test_server::serve;
 
     const TOKEN: &str = "launcher-token";

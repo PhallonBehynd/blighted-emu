@@ -57,6 +57,10 @@ pub const DEFAULT_MIN_ATTACK_INTERVAL_MS: u64 = 400;
 /// default time with no player near its camp after which a normal dead mob comes back (Observed on
 /// the retail captures: 120 s; the rule and its counts: `mobs/comeback.rs`)
 pub const DEFAULT_MOB_RESPAWN_MS: u64 = 120_000;
+/// The server owner's rule of 2026-12-30.
+const DEFAULT_ENEMY_RESPAWN_LEAST_MS: u64 = 300_000;
+/// See [`DEFAULT_ENEMY_RESPAWN_LEAST_MS`].
+const DEFAULT_NAMED_RESPAWN_MS: u64 = 90_000;
 /// Default shortest time from a death to a respawn request: below the lowest captured gap
 /// (M6-B spec F7).
 pub const DEFAULT_MIN_RESPAWN_MS: u64 = 2_000;
@@ -90,6 +94,11 @@ pub struct CombatConfig {
     /// How long no player is near its camp before a dead mob comes back that has no time from
     /// its refresh zone or its spawner.
     pub mob_respawn_ms: u64,
+    /// The least time from the death of any world enemy to its return; 0 turns this rule and
+    /// [`Self::named_respawn_ms`] off.
+    pub enemy_respawn_least_ms: u64,
+    /// The time from the death of a named monster that drops named gear of its own to its return.
+    pub named_respawn_ms: u64,
     /// Shortest time from a player's death to a respawn on its request.
     pub min_respawn_ms: u64,
     /// A fixed seed of the dice (crits, loot, crafting, salvage, fishing, gathering): a replay
@@ -196,6 +205,8 @@ impl Default for CombatConfig {
             reach_margin_m: DEFAULT_REACH_MARGIN_M,
             min_attack_interval_ms: DEFAULT_MIN_ATTACK_INTERVAL_MS,
             mob_respawn_ms: DEFAULT_MOB_RESPAWN_MS,
+            enemy_respawn_least_ms: DEFAULT_ENEMY_RESPAWN_LEAST_MS,
+            named_respawn_ms: DEFAULT_NAMED_RESPAWN_MS,
             min_respawn_ms: DEFAULT_MIN_RESPAWN_MS,
             seed: None,
             asset_sub_id: DEFAULT_ASSET_SUB_ID,
@@ -932,6 +943,8 @@ impl SimConfig {
             sleep_after_ms: combat.sleep_after_ms,
             attack_reach_m: combat.attack_reach_m,
             mob_respawn_ms: combat.mob_respawn_ms,
+            enemy_respawn_least_ms: combat.enemy_respawn_least_ms,
+            named_respawn_ms: combat.named_respawn_ms,
             world_mobs_respawn: true,
             armor_share: combat.armor_share,
             reach_margin_m: combat.reach_margin_m,

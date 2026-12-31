@@ -300,6 +300,26 @@ pub fn open_link(url: String) -> Result<(), String> {
     open_outside(&link).map_err(|error| format!("cannot open the browser: {error}"))
 }
 
+/// Opens the community's item database, signed in when the player is logged in here. Without a
+/// login, or when the page gives no code in time, it opens as it is.
+///
+/// # Errors
+/// This launcher has no database page, or the browser did not start.
+#[tauri::command]
+pub async fn open_database(state: State<'_, AppState>) -> Result<(), String> {
+    let page = checked_link(crate::built_in::DATABASE.unwrap_or_default())?;
+    let login = lock(&state.session).page_login();
+    let opened = tauri::async_runtime::spawn_blocking(move || {
+        let signed_in = login.and_then(|(api, token)| api.signed_in_page(&page, &token));
+        open_outside(signed_in.as_deref().unwrap_or(&page))
+    });
+    match opened.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("cannot open the browser: {error}")),
+        Err(error) => Err(format!("cannot open the browser: {error}")),
+    }
+}
+
 /// The news as the page shows it.
 #[tauri::command]
 pub fn news_view(state: State<'_, AppState>) -> NewsView {

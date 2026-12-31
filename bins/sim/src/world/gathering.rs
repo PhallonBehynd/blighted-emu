@@ -360,6 +360,8 @@ enum GatherRefusal {
     Opened,
     /// The object is only on quest and no active task of the player's quests names its tag.
     NotOnQuest,
+    /// The object of an instance gives the item of a quest step that has not started.
+    BeforeItsStep,
     /// The gatherable asks for the free-for-all flag (`IsFFARestricted`) and the player has
     /// none.
     NoFfaFlag,
@@ -773,7 +775,7 @@ impl SimWorld {
     /// Player `number` (`entity`) asks at `now_ms` to gather `request` in the open world: a node
     /// of the level (flint, a bush), a loot crate or a dead mob to skin, named by its gatherable
     /// and `name` (a crate's variant name, empty for a node). A known gatherable that nobody
-    /// else gathers is accepted (3743, the running gather in the own states) and ends after its
+    /// else gathers, or an instanced one, is accepted (3743, the running gather in the own states) and ends after its
     /// gather time ([`SimWorld::gathers_due`]); a busy one is refused (3743 status 2).
     /// [`SimWorld::interact`] passes each interaction once.
     pub(super) fn gather_open_world(
@@ -873,6 +875,8 @@ impl SimWorld {
             Err(GatherRefusal::Opened)
         } else if creature.is_none() && !self.quest_opens(number, &request) {
             Err(GatherRefusal::NotOnQuest)
+        } else if self.before_its_step(number, &gatherable) {
+            Err(GatherRefusal::BeforeItsStep)
         } else if object.is_some_and(|object| !self.lock_opens_for(entity, object)) {
             Err(GatherRefusal::NoLorePage)
         } else if tomb.is_none() && node_at.is_some_and(|at| self.loot_locks.covers(at)) {
@@ -935,6 +939,11 @@ impl SimWorld {
                 }
             }
             (Some(mob), _) => self.start_skinning(mob, number).map(|()| SOLE_GATHERER),
+            (None, Some((point, at))) if instanced => self
+                .nodes
+                .open_own(request.target, point, at, NodeLayout::of(&gatherable))
+                .map(|_| NO_GATHERERS)
+                .map_err(|busy| tracing::debug!(player = number, ?busy, "gather refused")),
             (None, Some((point, at))) => self
                 .nodes
                 .join(
@@ -1324,6 +1333,19 @@ impl SimWorld {
             .interact_tags
             .quest_gate(request.target_entity, request.gatherable);
         self.gate_opens(number, gate, request.gatherable)
+    }
+
+    /// Whether `gatherable` is an instance's object for a later step of a quest of player
+    /// `number`. The staff of the Motherwell trial (`99E_Motherwell_MSQ_FinalStaff`) could be
+    /// taken before it was placed and purified; it then stood empty for 200 to 300 s while the
+    /// step asked for it, and the trial had to be left (a player, live 2026-12-30). In the open
+    /// world an object may serve many players and grows back, so it stays free there.
+    fn before_its_step(&self, number: u64, gatherable: &Gatherable) -> bool {
+        self.instance_sim
+            && self
+                .quests_of_player(number)
+                .iter()
+                .any(|quest| quest.run.gathers_later(&gatherable.id))
     }
 
     /// Whether player `entity` has the achievements that lock `object` asks for; true for an
@@ -3237,6 +3259,26 @@ impl Nodes {
             node.untold = true;
         }
         Ok(usize::try_from(node.interactors()).unwrap_or(usize::MAX))
+    }
+
+    /// A player starts to gather the instanced object `gde_ref`, as [`Self::join`]: its gather is
+    /// the player's own, so it counts no gatherer and keeps nobody else away (Observed: 2,584 of
+    /// 2,584 retail gathers of instanced objects sent 0; live 2026-12-30 a second player was
+    /// refused at a chest while the first one opened it).
+    fn open_own(
+        &mut self,
+        gde_ref: [u8; RAW_ID_LEN],
+        point: usize,
+        position: Position,
+        layout: Option<NodeLayout>,
+    ) -> Result<usize, NodeBusy> {
+        let node = self
+            .node_at(gde_ref, point, position, layout)
+            .ok_or(NodeBusy::OtherNode)?;
+        if node.depleted() {
+            return Err(NodeBusy::Depleted);
+        }
+        Ok(usize::from(NO_GATHERERS))
     }
 
     /// Node `gde_ref` at the level's gatherable point `point`, new when nobody knew it; `None`
@@ -6146,6 +6188,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_trials_object_waits_for_the_quest_step_that_takes_it() {
+        // Live 2026-12-30, `99E_MSQ_09_TheMotherwell`: the staff was gathered before its step.
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        const STAFF: &str = "99E_Motherwell_MSQ_FinalStaff";
+        const PURIFIED: &str = "99E_MSQ_09_PurifiedStaff";
+        const QUEST: &str = "99e_msq_09_themotherwell";
+        const PLACED: &str = "99E_Motherwell_MSQ_PlaceStaff_interact";
+        for instance in [true, false] {
+            let (mut world, entity) = admitted();
+            world.instance_sim = instance;
+            let mut content = (*world.content).clone();
+            content.gatherables = Gatherables::build([gatherable(STAFF, true)]);
+            content.kits = gear::tests::kits_with(&[
+                (PICK, "EquippableTool+Axe+PickAxe"),
+                (PURIFIED, "Resource+Quest"),
+            ]);
+            let step = |id: &str, kind: &str| TaskRow {
+                task_id: id.to_owned(),
+                kind: kind.to_owned(),
+                ..TaskRow::default()
+            };
+            content.quests = QuestBook::build(
+                [ObjectiveRow {
+                    id: QUEST.to_owned(),
+                    root: "Staff".to_owned(),
+                    ..ObjectiveRow::default()
+                }],
+                TaskBook::new(vec![
+                    TaskRow {
+                        sub_tasks: vec!["Place".to_owned(), "Take".to_owned()],
+                        ..step("Staff", "ConsecutiveTaskContainer")
+                    },
+                    TaskRow {
+                        kill_enemy_type: Some(PLACED.to_owned()),
+                        target_qty: Some(1),
+                        ..step("Place", "TaskGameEvent")
+                    },
+                    TaskRow {
+                        item_name: Some(PURIFIED.to_owned()),
+                        item_drop_vc: Some(STAFF.to_owned()),
+                        item_drop_probability: Some(100),
+                        target_qty: Some(1),
+                        ..step("Take", "TaskGatherAndReturnItems")
+                    },
+                ]),
+            );
+            world.content = Arc::new(content);
+            place_nodes(&mut world, NUMBER, &[STAFF]);
+            world.start_quest(NUMBER, QUEST, NOW).expect("quest");
+            world.gather_open_world(entity, NUMBER, request(1, 0x16, STAFF), &[], NOW);
+            assert_eq!(world.open_gathers.is_empty(), instance, "too early");
+            if instance {
+                world.quest_event(NUMBER, crate::objectives::Event::GameEvent(PLACED), NOW);
+                world.gather_open_world(entity, NUMBER, request(1, 0x16, STAFF), &[], NOW);
+                assert_eq!(world.open_gathers.len(), 1, "its step runs");
+            }
+        }
+    }
+
+    #[test]
     fn a_cyclic_gather_names_its_state_from_its_gatherable_or_the_turns() {
         // Client rows: a puzzle stone shows one gatherable in its 4 states, the staff ritual one
         // gatherable per state; retail `99c_msq_03_ancientbridge` turned a stone from state 0.
@@ -6403,6 +6506,54 @@ pub(crate) mod tests {
         world.nodes.release(&target, PLAYER);
         world.gather_open_world(entity, NUMBER, request(2, 0x15, CHEST), &[], end_ms);
         assert!(world.open_gathers.is_empty(), "locked for its opener");
+    }
+
+    /// Two players open the same chest at once, each for its own loot (live 2026-12-30).
+    #[test]
+    fn two_players_open_one_chest_at_the_same_time() {
+        const CHEST: &str = "SupplyCrate";
+        for instanced in [true, false] {
+            let (mut world, entity) = admitted();
+            let mut content = (*world.content).clone();
+            content.gatherables = Gatherables::build([Gatherable {
+                loot_container: true,
+                ..gatherable(CHEST, true)
+            }]);
+            with_resets(&mut content);
+            content.instanced_gathers = instanced_objects(instanced);
+            world.content = Arc::new(content);
+            place_nodes(&mut world, NUMBER, &[CHEST]);
+            let at = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            crate::world::tests::join(&mut world, OTHER, at.x);
+            let second = world.player_by_number(OTHER).expect("the second player");
+            world.gather_open_world(entity, NUMBER, request(1, 0x15, CHEST), &[], NOW);
+            world.gather_open_world(second, OTHER, request(1, 0x15, CHEST), &[], NOW + 100);
+            let openers: Vec<u64> = world.open_gathers.iter().map(|open| open.number).collect();
+            if !instanced {
+                assert_eq!(
+                    openers,
+                    [NUMBER],
+                    "a shared one is for one player at a time"
+                );
+                continue;
+            }
+            assert_eq!(openers, [NUMBER, OTHER]);
+            let end_ms = world.open_gathers.iter().map(|open| open.end_ms).max();
+            world.gathers_due(end_ms.expect("both run"));
+            assert!(world.open_gathers.is_empty());
+            for opener in [entity, second] {
+                let player = world.world.get::<Player>(opener).expect("player");
+                assert!(
+                    player.loot.opened(&[0x15; RAW_ID_LEN]),
+                    "each has opened it"
+                );
+            }
+        }
     }
 
     /// Gives `content` the reset clock of the EU Central server (the well ledgers' server).

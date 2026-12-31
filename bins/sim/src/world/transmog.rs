@@ -576,6 +576,12 @@ impl SimWorld {
                 tracing::trace!(player = number, active, "transmog preview");
                 Ok(Vec::new())
             }
+            TransmogClientMsg::SetHidingSkinOnSlot { slot, .. }
+                if let Some((item, perk_index)) = super::charms::taken_out(slot) =>
+            {
+                self.slot_charm(entity, number, item, item, perk_index, self.last_now_ms);
+                Ok(Vec::new())
+            }
             TransmogClientMsg::SetHidingSkinOnSlot { slot, hide, .. } => {
                 if let Some(mut player) = self.world.get_mut::<Player>(entity)
                     && let Some(gear) = player.gear.as_mut()

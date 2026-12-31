@@ -257,7 +257,7 @@ pub struct MountSample {
     /// The player rides (`m_isMounted`), when sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mounted: Option<bool>,
-    /// The mount dashes (`RemoteFlags::DASHING` of what others see), when sent.
+    /// The mount dashes (`RemoteFlags::DASHING` of what others see: bit 1), when sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dashing: Option<bool>,
 }

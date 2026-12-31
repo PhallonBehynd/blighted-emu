@@ -47,8 +47,8 @@ use nw_messages::stat_multipliers::stat_multiplier;
 use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
-    MobState, Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health,
-    mob_start_health, step_toward, weighted,
+    MobState, Position, Seen, SpatialGrid, TUTORIAL_FOLDER, clear_between, mob_base_hit,
+    mob_max_health, mob_start_health, step_toward, weighted,
 };
 use nw_world::alias_spawners::SpawnLooks;
 use nw_world::collision_index::Bounds;
@@ -56,13 +56,14 @@ use nw_world::records::SpawnerRespawn;
 pub use nw_world::records::VitalsSpawn;
 use nw_world::refresh_zones::RefreshZone;
 use nw_world::spawner_buckets::SpawnBuckets;
+use nw_world::territory_areas::polygon_holds;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::combat::CombatSettings;
 use crate::mob_ai::{
-    BeamOrder, COMBAT_LEASH_KEY, DeathDeed, EffectChange, GritHit, GuardHit, HeldEffects, MobAi,
-    NearMob, PATH_ASK_LIFE, Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
-    placed, placed_below, stood_on,
+    BeamOrder, COMBAT_LEASH_KEY, DeathDeed, EYES_M, EffectChange, GritHit, GuardHit,
+    HEARING_HEIGHT_M, HeldEffects, MobAi, NearMob, PATH_ASK_LIFE, Shown, SpawnAi, SpellCast,
+    Strike, Summon, Surroundings, TreeMind, placed, placed_below, stood_on,
 };
 use crate::objectives::KillTypes;
 use crate::random_encounters::throw_succeeds;
@@ -1040,6 +1041,15 @@ struct ResetWalk {
     place: Position,
 }
 
+/// An area whose mobs notice players from less far than their data says (our choice).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalmArea {
+    /// The corners of its polygon on the ground, world x and y.
+    pub corners: Vec<[f32; 2]>,
+    /// The share of their distances that is left.
+    pub share: f32,
+}
+
 /// The mobs of one sim.
 pub struct Mobs {
     spawns: Arc<[VitalsSpawn]>,
@@ -1088,6 +1098,10 @@ pub struct Mobs {
     wake_radius_m: f32,
     sleep_after_ms: u64,
     respawn_ms: u64,
+    /// The least time of any enemy, 0 for no such rule ([`CombatSettings::enemy_respawn_least_ms`]).
+    respawn_least_ms: u64,
+    /// The time of a named monster with named gear of its own.
+    named_respawn_ms: u64,
     /// the last [`RESPAWN_LOOK_MS`] in which the dead mobs were looked at
     respawn_look: Option<u64>,
     /// the refresh zones of the level ([`Mobs::set_refresh_zones`])
@@ -1137,6 +1151,8 @@ pub struct Mobs {
     /// The level of each player, for how far a mob sees it ([`Self::set_player_levels`]).
     player_levels: FxHashMap<u64, u32>,
     sight_levels: SightLevels,
+    /// The areas whose mobs notice players from less far ([`Self::set_calm_areas`]).
+    calm_areas: Vec<CalmArea>,
     /// The mobs whose tree ended their part ([`Self::take_leaving`]).
     leaving: Vec<u64>,
     /// The players that are stealthed now ([`Mobs::set_stealthed`]).
@@ -1711,6 +1727,8 @@ impl Mobs {
             wake_radius_m: combat.wake_radius_m,
             sleep_after_ms: combat.sleep_after_ms,
             respawn_ms: combat.mob_respawn_ms,
+            respawn_least_ms: combat.enemy_respawn_least_ms,
+            named_respawn_ms: combat.named_respawn_ms,
             respawn_look: None,
             refresh_zones: Arc::from([]),
             zone_visits: ZoneVisits::default(),
@@ -1739,6 +1757,7 @@ impl Mobs {
             nests: nests::Nests::default(),
             player_levels: FxHashMap::default(),
             sight_levels: SightLevels::default(),
+            calm_areas: Vec::new(),
             leaving: Vec::new(),
             stealthed: Vec::new(),
             downed: Vec::new(),
@@ -1927,6 +1946,21 @@ impl Mobs {
         self.made.push(mob_entity(index));
     }
 
+    /// Gives the areas whose mobs notice players from less far, by the place of their spawn; it
+    /// holds for the mobs made after it.
+    pub fn set_calm_areas(&mut self, areas: Vec<CalmArea>) {
+        self.calm_areas = areas;
+    }
+
+    /// The share of its usual distances at which a mob spawned at `at` notices players.
+    fn sense_share_at(&self, at: Position) -> f32 {
+        let areas = self.calm_areas.iter();
+        areas
+            .filter(|area| polygon_holds(&area.corners, at.x, at.y))
+            .map(|area| area.share)
+            .fold(1.0, f32::min)
+    }
+
     /// Gives the world spawns the buff buckets of their spawners.
     pub fn set_spawn_buckets(&mut self, buckets: Arc<SpawnBuckets>) {
         self.spawn_buckets = buckets;
@@ -2076,6 +2110,7 @@ impl Mobs {
                     mind.set_guard(guard);
                 }
                 mind.set_stealth_senses(self.data.stealth_senses(kind.creature_type.as_deref()));
+                mind.set_sense_share(self.sense_share_at(at));
                 if let Some(tier) = kind.difficulty_tier {
                     mind.set_difficulty_tier(tier);
                 }
@@ -3463,7 +3498,7 @@ impl Mobs {
         self.end_stuck_resets(now_ms);
         self.end_doors(now_ms);
         clock.mob(MobPart::Apply);
-        self.share_aggro(&acquired, now_ms);
+        self.share_aggro(&acquired, ground, now_ms);
         clock.mob(MobPart::Aggro);
         for index in chasers {
             intents.extend(self.chase(index, &player_grid, wake_m, now_ms, ground));
@@ -4025,16 +4060,29 @@ impl Mobs {
         if let Some(luck) = self.spawn_of(index).and_then(|spawn| spawn.luck) {
             return Comeback::After(ms_of_s(luck.again_s));
         }
+        let least_ms = self.respawn_least_ms;
+        if least_ms > 0
+            && self
+                .spawn_of(index)
+                .is_some_and(|spawn| comeback::drops_named_gear(spawn.vitals_id))
+        {
+            return Comeback::After(self.named_respawn_ms);
+        }
         let creature_type = self
             .spawn_of(index)
             .and_then(|spawn| self.data.mob_type(spawn.vitals_id))
             .and_then(|kind| kind.creature_type.as_deref());
-        Comeback::of(
+        let rule = Comeback::of(
             creature_type,
             self.spawner_of(index),
             &self.refresh_zones,
             self.respawn_ms,
-        )
+        );
+        if least_ms > 0 {
+            rule.at_least(least_ms)
+        } else {
+            rule
+        }
     }
 
     /// The respawn times of the spawner of spawn `index`.
@@ -4240,8 +4288,11 @@ impl Mobs {
     /// The mobs that took a target this tick share it with the mobs of their slice's group aggro
     /// (the slice's `m_groupAggroDistance` and `m_groupAggroShareCap`; Inferred: awake tree mobs
     /// without a target within that distance take the same target, up to the cap), of the classes
-    /// that its call reaches ([`nw_ai::data::Archetype::calls`]).
-    fn share_aggro(&mut self, acquired: &[(u32, u64)], now_ms: u64) {
+    /// that its call reaches ([`nw_ai::data::Archetype::calls`]). A mob higher or lower than one
+    /// hears ([`HEARING_HEIGHT_M`]) takes it only with nothing between it and the caller: not
+    /// through the floor of a tower (the server owner's report, live 2026-12-30: archers and
+    /// sorcerers of Skyview Repose shot from the floor above), but on a slope or a wall.
+    fn share_aggro(&mut self, acquired: &[(u32, u64)], ground: &dyn Ground, now_ms: u64) {
         if acquired.is_empty() {
             return;
         }
@@ -4272,11 +4323,12 @@ impl Mobs {
         };
         for &(index, target) in acquired {
             let Some((at, caller, distance_m, cap)) = self.live.get(&index).and_then(|mob| {
-                let arch = self.ai.arch(mob.tree()?.archetype())?;
+                let mind = mob.tree()?;
+                let arch = self.ai.arch(mind.archetype())?;
                 Some((
                     mob.position,
                     arch,
-                    arch.group_aggro_distance?,
+                    arch.group_aggro_distance? * mind.sense_share(),
                     arch.group_aggro_cap?,
                 ))
             }) else {
@@ -4292,7 +4344,12 @@ impl Mobs {
                         let arch = self.ai.arch(mob.tree()?.archetype())?;
                         Some(caller.calls(arch))
                     };
-                    (distance <= distance_m && hears() == Some(true)).then_some((other, distance))
+                    let called = || {
+                        (mob.position.z - at.z).abs() <= HEARING_HEIGHT_M
+                            || clear_between(ground, at, EYES_M, mob.position)
+                    };
+                    (distance <= distance_m && hears() == Some(true) && called())
+                        .then_some((other, distance))
                 })
                 .collect();
             // The nearest first.
@@ -6291,6 +6348,28 @@ pub(crate) mod tests {
         );
     }
 
+    /// The call of a mob reaches a mob on a slope over it, not one on the floor above.
+    #[test]
+    fn a_mob_calls_no_mob_through_a_floor() {
+        let called = |up_m: f32, ground: &dyn Ground| {
+            let mut mobs = mobs(vec![
+                spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL),
+                spawn_at(SPAWN_X - TEST_GROUP_AGGRO_M / 2.0, TEST_MOB, TEST_LEVEL),
+            ]);
+            mobs.set_cells(every);
+            for index in 0..2 {
+                mobs.wake(mob_entity(index));
+            }
+            mobs.get_mut(mob_entity(1)).expect("mob").position.z += up_m;
+            mobs.share_aggro(&[(0, PLAYER)], ground, 0);
+            let mind = mobs.get(mob_entity(1)).and_then(Mob::tree).expect("a tree");
+            mind.shared()
+        };
+        assert!(called(0.0, &Hidden), "on the same floor");
+        assert!(called(4.0, &Flat), "on a slope");
+        assert!(!called(4.0, &Hidden), "on the floor above");
+    }
+
     /// The Demon Storm veil's box: half size 1.6 x 2.5 x 4, turned 60 degrees.
     fn veil_box(centre: Position) -> HitBox {
         HitBox {
@@ -6941,6 +7020,45 @@ pub(crate) mod tests {
         assert!(shots("CAGE-Damage", SHORT_VISION) > 0, "a blow needs none");
     }
 
+    /// Live 2026-12-30, Skyview Repose: archers and sorcerers shot through the floor of a tower.
+    #[test]
+    fn a_mob_shoots_at_no_player_through_a_floor() {
+        const RUN_MS: u64 = 5_000;
+        let shots = |ground: &(dyn Ground + Sync)| {
+            let mut data = crate::mob_ai::test_support::test_ai_data();
+            let damage = data.intern("CAGE-Damage");
+            let kind = data.intern("CAGE-RangedAttack");
+            let name = data.intern("RangedAttackName");
+            let attack = data.intern(crate::mob_ai::test_support::TEST_RANGED_ATTACK);
+            for window in data
+                .cage_actions
+                .iter_mut()
+                .flat_map(|action| &mut action.variants)
+                .flat_map(|variant| &mut variant.windows)
+                .filter(|window| window.kind == damage)
+            {
+                window.kind = kind;
+                window.params.push((name, attack));
+            }
+            let mut mobs = mob_of_data(data, COMMON_AMBIENT, Some(COMMON_COMBAT));
+            let mut above = player_seen_at(0.0, 1.0);
+            above.position.z += 3.0;
+            mobs.provoke(mob_entity(0), PLAYER, 0);
+            let shots: usize = (0..RUN_MS)
+                .step_by(TICK_MS as usize)
+                .map(|now| mobs.tick(&[above], now, ground, 1).len())
+                .sum();
+            assert_eq!(
+                mobs.target(mob_entity(0)),
+                Some(PLAYER),
+                "it fights the player"
+            );
+            shots
+        };
+        assert!(shots(&Flat) > 0, "nothing between them");
+        assert_eq!(shots(&Hidden), 0, "a floor between them");
+    }
+
     #[test]
     fn a_mob_notices_a_player_close_behind_it_out_of_its_sight_cone() {
         // The beach sailor's ambient vision: 90 deg to each side (`archnav.txt`); the player
@@ -7202,6 +7320,21 @@ pub(crate) mod tests {
             mobs.spawn_gm(spawn_at(10.0, "no_such_mob", TEST_LEVEL), None, None),
             None
         );
+    }
+
+    /// The server owner's rule: a common enemy 5 minutes, a named monster with gear of its own 90 s.
+    #[test]
+    fn a_common_enemy_stays_away_longer_than_a_named_one_with_its_own_gear() {
+        let mut combat = test_combat();
+        combat.enemy_respawn_least_ms = 300_000;
+        combat.named_respawn_ms = 90_000;
+        let spawns = vec![
+            spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL),
+            spawn_at(SPAWN_X, "Alligator_Black_Named_00", TEST_LEVEL),
+        ];
+        let mobs = Mobs::new(spawns.into(), &combat);
+        assert_eq!(mobs.comeback_of(0), Comeback::After(300_000));
+        assert_eq!(mobs.comeback_of(1), Comeback::After(90_000));
     }
 
     #[test]
@@ -8098,6 +8231,45 @@ pub(crate) mod tests {
             Some(PLAYER),
             "it still sees who is near"
         );
+    }
+
+    /// the server owner, 2026-12-30: the enemies of Reekwater take half the distance; those outside
+    /// keep theirs.
+    #[test]
+    fn a_mob_of_a_calm_area_notices_players_from_half_as_far() {
+        let square = |x: f32| {
+            let half = 5.0;
+            let (y, x) = (SPAWN_PLACE.y, x);
+            vec![
+                [x - half, y - half],
+                [x + half, y - half],
+                [x + half, y + half],
+                [x - half, y + half],
+            ]
+        };
+        let taken = |area_x: f32, distance_m: f32| {
+            let mut mobs = mob_with_vision(COMMON_AMBIENT, Some(COMMON_COMBAT));
+            mobs.set_calm_areas(vec![CalmArea {
+                corners: square(area_x),
+                share: 0.5,
+            }]);
+            // made anew, after the areas are known
+            mobs.set_cells(|_| false);
+            mobs.set_cells(every);
+            run(
+                &mut mobs,
+                &[player_seen_at(0.0, distance_m)],
+                0,
+                3 * TICK_MS,
+            );
+            mobs.target(mob_entity(0))
+        };
+        let far = COMMON_AMBIENT.distance_m - 0.5;
+        let half = COMMON_AMBIENT.distance_m / 2.0;
+        assert_eq!(taken(SPAWN_X + 100.0, far), Some(PLAYER), "outside");
+        assert_eq!(taken(SPAWN_X, far), None, "inside, too far now");
+        assert_eq!(taken(SPAWN_X, half + 0.5), None, "just beyond half");
+        assert_eq!(taken(SPAWN_X, half - 0.5), Some(PLAYER), "within half");
     }
 
     /// A flat ground with a wall across the way between the spawn and a player north of it, and
@@ -11248,7 +11420,7 @@ mod retail_tests {
                 position: Position {
                     x,
                     y,
-                    z: ground.height_at(x, y).unwrap_or(home.z),
+                    z: ground.floor_at(x, y, home.z + 1.0).unwrap_or(home.z),
                 },
                 facing: None,
             };
@@ -12788,6 +12960,7 @@ mod retail_tests {
             ),
         ];
         const FIGHT_MS: u64 = 25_000;
+        let mut cast = 0;
         for (place, player) in CASES {
             let (mut mobs, ground) = mob_on_real_ground(ID, SLICE, place, Arc::default());
             let [x, y, z] = player;
@@ -12823,8 +12996,12 @@ mod retail_tests {
             let shields = lines
                 .iter()
                 .filter(|line| line.ends_with("plays Officer_OceanShield"));
-            assert_eq!(shields.count(), 1, "{lines:?}");
+            let shields = shields.count();
+            assert!(shields <= 1, "{lines:?}");
+            cast += shields;
         }
+        // Not at a player whom the edge of the platform hides.
+        assert!(cast > 0, "he casts it at a player he sees");
     }
 
     /// User report 2026-12-28 (Shallow Waters Alpha): the creatures that call helpers by a clip

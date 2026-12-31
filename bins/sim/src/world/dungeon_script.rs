@@ -301,6 +301,9 @@ pub(super) trait ScriptHost {
     /// attack objective, or none when `objectives` is empty. A host without mob minds does
     /// nothing.
     fn aim(&mut self, _mob: u64, _objectives: &[(u64, Position)]) {}
+    /// The quests of player `player` hear of game event `event`. A host without quests does
+    /// nothing.
+    fn tell(&mut self, _player: u64, _event: &str, _now_ms: u64) {}
 }
 
 /// The health a standing start object reports: it is not dead until it is gathered.
@@ -525,9 +528,21 @@ struct AreaTrigger {
     target: usize,
     /// Its place.
     at: [f32; 3],
+    radius_m: f32,
+    /// Whether the players in it hear [`AREA_TRIGGER_EVENT`].
+    tells: bool,
     /// When a player came into it.
     fired_ms: Option<u64>,
+    /// When the players in it were last told so ([`AREA_TRIGGER_EVENT`]).
+    told_ms: Option<u64>,
 }
+
+/// The game event of the gatherable `PressurePlate_Ancient`, which every area trigger slice
+/// holds: the step `Approach the fog wall` of `The Last Soulwarden` waits for it.
+const AREA_TRIGGER_EVENT: &str = "PressurePlate_Ancient_interact";
+/// How often the players in an area trigger are told: again and again, as the quest step that
+/// waits for it can begin after the player came in.
+const AREA_TRIGGER_TELL_MS: u64 = 1_000;
 
 /// The file name start of an encounter's area trigger slice
 /// (`slices/encounters/ai_encounter_area_trigger` and its named kinds `_20m`, `_sol`, `_yonas`):
@@ -540,10 +555,17 @@ const AREA_TRIGGER_STEM: &str = "ai_encounter_area_trigger";
 
 /// Whether slice `path` is an encounter's area trigger ([`AREA_TRIGGER_STEM`]).
 pub(super) fn is_area_trigger(path: &str) -> bool {
-    path.rsplit('/')
-        .next()
-        .is_some_and(|file| file.starts_with(AREA_TRIGGER_STEM) && file.ends_with(SLICE_END))
+    path.rsplit('/').next().is_some_and(|file| {
+        (file.starts_with(AREA_TRIGGER_STEM) || file == INTRO_CHECK) && file.ends_with(SLICE_END)
+    })
 }
+
+/// The leviathan's area trigger, which `Intro 0 - Wait` of `QuestNihilo` tracks: a sphere for
+/// players only that sends the slice its own end, and holds no gatherable. Live 2026-12-31 00:53Z
+/// the trial never left that stage: no arm came and the leviathan stayed under the water.
+const INTRO_CHECK: &str = "start_intro_check.dynamicslice";
+/// The `m_radius` of its `Detection Volume` in the client's slice.
+const INTRO_CHECK_RADIUS_M: f32 = 35.0;
 
 /// The radius of an area trigger slice, m (**Inferred**: its volume is in the slice, which the
 /// content does not read; the retail trial starts came at 10 to 27 m: Isabella's `AreaBossStart`
@@ -2544,15 +2566,22 @@ fn tick_encounter(
     hazard_areas_due(run, host, own_ms);
     gather_clocks_due(encounter, run, host, own_ms);
     deactivators_due(encounter, run, host, own_ms);
-    for trigger in run
-        .area_triggers
-        .iter_mut()
-        .filter(|trigger| trigger.fired_ms.is_none())
-    {
-        if view.living.iter().any(|player| {
-            distance([player.x, player.y, player.z], trigger.at) <= AREA_TRIGGER_RADIUS_M
-        }) {
+    for trigger in &mut run.area_triggers {
+        let at = trigger.at;
+        let within =
+            |player: &Position| distance([player.x, player.y, player.z], at) <= trigger.radius_m;
+        if trigger.fired_ms.is_none() && view.living.iter().any(within) {
             trigger.fired_ms = Some(own_ms);
+        }
+        let due = trigger.tells
+            && trigger
+                .told_ms
+                .is_none_or(|told| now_ms >= told.saturating_add(AREA_TRIGGER_TELL_MS));
+        if due && view.numbered.iter().any(|(_, player)| within(player)) {
+            trigger.told_ms = Some(now_ms);
+            for (number, _) in view.numbered.iter().filter(|(_, player)| within(player)) {
+                host.tell(*number, AREA_TRIGGER_EVENT, now_ms);
+            }
         }
     }
     let reset_asked = !encounter.reset_event.is_empty()
@@ -3373,10 +3402,18 @@ fn spawn_one(
                 // `99C_WorldEvent_SpawnGroup_Brytmar` and its stage never ended).
                 let area_trigger = is_area_trigger(&target_slice.path);
                 if area_trigger {
+                    let intro = target_slice.path.ends_with(INTRO_CHECK);
                     run.area_triggers.push(AreaTrigger {
                         target: spawn.target,
                         at,
+                        radius_m: if intro {
+                            INTRO_CHECK_RADIUS_M
+                        } else {
+                            AREA_TRIGGER_RADIUS_M
+                        },
+                        tells: !intro,
                         fired_ms: None,
+                        told_ms: None,
                     });
                 }
                 match host.spawn_object((&target_slice.path, Some(target_slice.guid)), at, yaw_deg)
@@ -4639,6 +4676,11 @@ struct SimHost<'a> {
 }
 
 impl ScriptHost for SimHost<'_> {
+    fn tell(&mut self, player: u64, event: &str, now_ms: u64) {
+        self.world
+            .quest_event(player, Event::GameEvent(event), now_ms);
+    }
+
     fn spawn(
         &mut self,
         mob: &TargetMob,
@@ -5525,9 +5567,14 @@ mod tests {
         brought: Vec<BroughtCreature>,
         /// The brought creatures that a player killed.
         killed: std::collections::HashSet<u64>,
+        /// The game events each player heard of.
+        told: Vec<(u64, String)>,
     }
 
     impl ScriptHost for Host {
+        fn tell(&mut self, player: u64, event: &str, _now_ms: u64) {
+            self.told.push((player, event.to_owned()));
+        }
         fn spawn(
             &mut self,
             mob: &TargetMob,
@@ -5981,7 +6028,11 @@ mod tests {
     #[test]
     fn the_raid_pays_at_its_last_boss_only() {
         assert_eq!(raid_reward("EncounterCh03Boss"), Some("HercyneRaid_Reward"));
-        for before in ["EncounterCh01Boss", "EncounterCh02Typhon", "EncounterCh03Entry"] {
+        for before in [
+            "EncounterCh01Boss",
+            "EncounterCh02Typhon",
+            "EncounterCh03Entry",
+        ] {
             assert_eq!(raid_reward(before), None, "{before}");
         }
     }
@@ -7154,6 +7205,35 @@ mod tests {
         }
     }
 
+    /// The own trial of the leviathan: its first stage ends as a player comes within the 35 m of
+    /// `start_intro_check`, and not before.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_leviathans_intro_starts_as_a_player_comes_near() {
+        use nw_world::dungeon_scripts::DungeonScripts;
+        // `Intro 0 - Wait` and `Intro 1 - Play`
+        const WAIT: usize = 1;
+        const PLAY: usize = 2;
+        let entrance = [1_033.0, 708.0, 170.0];
+        let by_the_pool = [1_000.0, 722.0, 163.0];
+        let scripts =
+            DungeonScripts::load(&nw_content::layout::repo_layout()).expect("dungeon scripts");
+        let boss = scripts.game_modes["QuestNihilo"].encounters[0].clone();
+        assert_eq!(boss.stages[WAIT].name, "Intro 0 - Wait");
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![boss]));
+        let mut host = Host::default();
+        for tick in 0..100 {
+            run.tick(&mut host, &view(&[entrance]), &[], T0 + tick * 33);
+        }
+        assert_eq!(stage_status(&run, WAIT), StageStatus::Running);
+        for tick in 100..110 {
+            run.tick(&mut host, &view(&[by_the_pool]), &[], T0 + tick * 33);
+        }
+        assert_eq!(stage_status(&run, WAIT), StageStatus::Done);
+        assert_eq!(stage_status(&run, PLAY), StageStatus::Running);
+        assert!(host.told.is_empty(), "it holds no pressure plate");
+    }
+
     fn a_player_in_the_trigger_ends_its_stage(trigger: &str) {
         let trigger_at = [PLACE[0] + 10.0, PLACE[1], PLACE[2]];
         let setup = Stage {
@@ -7202,9 +7282,20 @@ mod tests {
             StageStatus::Running,
             "no player in it"
         );
-        run.tick(&mut host, &view(&[trigger_at]), &[], T0 + 3);
-        run.tick(&mut host, &view(&[trigger_at]), &[], T0 + 4);
+        assert!(host.told.is_empty());
+        run.tick(&mut host, &view(&[far, trigger_at]), &[], T0 + 3);
+        run.tick(&mut host, &view(&[far, trigger_at]), &[], T0 + 4);
         assert_eq!(stage_status(&run, 0), StageStatus::Done);
+        // only the player in it hears of it, and again after a while
+        let heard = (FIRST_PLAYER + 1, AREA_TRIGGER_EVENT.to_owned());
+        assert_eq!(host.told, [heard.clone()]);
+        run.tick(
+            &mut host,
+            &view(&[far, trigger_at]),
+            &[],
+            T0 + 3 + AREA_TRIGGER_TELL_MS,
+        );
+        assert_eq!(host.told, [heard.clone(), heard]);
     }
 
     #[test]

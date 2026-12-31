@@ -148,6 +148,15 @@ impl TerritoryMap {
         inside
     }
 
+    /// The corners of each polygon of `territory`.
+    pub fn corners_of(&self, territory: u16) -> Vec<Vec<[f32; 2]>> {
+        let shapes = self.shapes.iter().map(|shape| &shape.area);
+        shapes
+            .filter(|area| area.territory == territory)
+            .map(|area| area.corners.clone())
+            .collect()
+    }
+
     /// Whether the ground point (`x`, `y`) is inside the outline of a town or an outpost
     /// ([`is_town`]).
     pub fn in_town(&self, x: f32, y: f32) -> bool {

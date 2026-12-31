@@ -145,7 +145,7 @@ const AT_ITSELF: ComesTo = ComesTo::Place(BroughtPlace {
 const SPRINT_NOISE_MPS: f32 = 4.75;
 /// How far above or below it a mob hears a player, m: not on the next floor (rule of this server,
 /// the user, 2026-12-25).
-const HEARING_HEIGHT_M: f32 = 2.5;
+pub(crate) const HEARING_HEIGHT_M: f32 = 2.5;
 /// The least time between two looks at how far a player moved, ms (our engineering limit: a
 /// speed over a shorter time is a single input step).
 const HEARING_SAMPLE_MS: u64 = 500;
@@ -319,8 +319,11 @@ const STAGGER_ACTION: &str = "Reaction_Staggered";
 const ENABLE_STAGGER_EFFECT: &str = "AI_Enable_Stagger";
 /// A player this near is noticed through anything, metres.
 const TOUCHING_M: f32 = 1.5;
+/// The time between two looks of a mob whether a wall or a floor hides its target, ms: the
+/// `TargetEvaluationMs` of the retail trees.
+const LINE_LOOK_MS: u64 = 250;
 /// The height of a mob's eyes above its feet, metres (Inferred).
-const EYES_M: f32 = 1.7;
+pub(crate) const EYES_M: f32 = 1.7;
 /// The trigger of a creature that ends its part in a fight and goes.
 const LEAVE_TRIGGER: &str = "DestroyCharacter";
 /// The markers that keep the stagger from starting (`DisableStagger`: "Fully disables Stagger
@@ -2344,6 +2347,9 @@ struct MindState {
     target_at: Option<Position>,
     /// the place of its target that it knows now ([`SEEN_LATE_MS`])
     target_known_at: Option<Position>,
+    /// Its last look whether something hides its target: the target, when, and whether its line
+    /// was clear ([`Self::has_clear_line`]).
+    line_look: Option<(u64, u64, bool)>,
     /// Where its target stood when, back to the place it knows now ([`SEEN_LATE_MS`]).
     target_places: VecDeque<(u64, Position)>,
     threat: Threat,
@@ -2452,6 +2458,8 @@ struct MindState {
     stealth_senses: Option<StealthSenses>,
     /// How much farther it sees a player by the gap of their levels, metres.
     sight_shifts: Vec<(u64, f32)>,
+    /// The share of its distances at which it notices players ([`TreeMind::set_sense_share`]).
+    sense_share: f32,
     /// The stealthed players near it ([`TreeMind::set_stealthed`]).
     stealthed: Vec<u64>,
     /// the players near it at death's door ([`TreeMind::set_downed`])
@@ -3104,6 +3112,26 @@ impl MindState {
         None
     }
 
+    /// Whether no wall and no floor stands between it at `at` and its target `entity` at `to`:
+    /// the last look at that target while it holds ([`LINE_LOOK_MS`]), else a new one.
+    fn has_clear_line(
+        &mut self,
+        around: &Surroundings<'_>,
+        at: Position,
+        entity: u64,
+        to: Position,
+    ) -> bool {
+        if let Some((seen, looked_ms, clear)) = self.line_look
+            && seen == entity
+            && around.now_ms.saturating_sub(looked_ms) < LINE_LOOK_MS
+        {
+            return clear;
+        }
+        let clear = clear_between(around.ground, at, EYES_M, to);
+        self.line_look = Some((entity, around.now_ms, clear));
+        clear
+    }
+
     /// Whether its target at `to` can be reached from `at`: the last look while it holds, else a
     /// new one. A look without a way is taken again when the next search is due, also when nobody
     /// moves.
@@ -3419,12 +3447,13 @@ impl MindState {
             let speed_mps =
                 from.horizontal_distance(player.position) / (elapsed_ms as f32 / MS_PER_S);
             let stealth = self.stealth_of(player.entity);
-            let radius_m = stealth.map_or(0.0, |senses| senses.hearing_m)
-                + if speed_mps >= SPRINT_NOISE_MPS {
-                    hearing.sprinting_m
-                } else {
-                    hearing.moving_m
-                };
+            let noise_m = if speed_mps >= SPRINT_NOISE_MPS {
+                hearing.sprinting_m
+            } else {
+                hearing.moving_m
+            };
+            let radius_m =
+                (stealth.map_or(0.0, |senses| senses.hearing_m) + noise_m) * self.sense_share;
             if speed_mps >= HEARD_SPEED_MPS && player.position.horizontal_distance(at) <= radius_m {
                 heard.push(player.entity);
             }
@@ -3927,6 +3956,8 @@ impl MindState {
                     .map(|(_, shift_m)| *shift_m)
                     .sum();
                 let (vicinity_m, distance_m) = self.sight_of(player.entity, distance_m + shift_m);
+                let share = self.sense_share;
+                let (vicinity_m, distance_m) = (vicinity_m * share, distance_m * share);
                 let within = distance <= vicinity_m
                     || (distance <= distance_m && bearing.to_degrees() <= angle_deg);
                 within
@@ -3984,11 +4015,15 @@ impl MindState {
                 self.reach_of(around, at, position, max_slope)
             };
             self.count_reach(reach, at, around.now_ms);
+            // Seen in its combat vision, with no wall and no floor between.
+            let visible = combat.is_none_or(|(_, distance)| distance_m <= distance)
+                && (distance_m.hypot(position.z - at.z) <= TOUCHING_M
+                    || self.has_clear_line(around, at, player.entity, position));
             TargetView {
                 position,
                 distance_m,
                 angle_deg: gap.to_degrees(),
-                visible: combat.is_none_or(|(_, distance)| distance_m <= distance),
+                visible,
                 reachable: reach == Reach::Yes,
                 facing: player.facing,
             }
@@ -5378,6 +5413,7 @@ impl TreeMind {
                 target: None,
                 target_at: None,
                 target_known_at: None,
+                line_look: None,
                 target_places: VecDeque::new(),
                 threat: Threat::default(),
                 shared: false,
@@ -5437,6 +5473,7 @@ impl TreeMind {
                 chase_fallback_m: None,
                 stealth_senses: None,
                 sight_shifts: Vec::new(),
+                sense_share: 1.0,
                 stealthed: Vec::new(),
                 downed: Vec::new(),
                 dead: None,
@@ -6964,6 +7001,16 @@ impl TreeMind {
         self.state.stall = None;
     }
 
+    /// It sees and hears players, and calls its group, at `share` of its usual distances.
+    pub const fn set_sense_share(&mut self, share: f32) {
+        self.state.sense_share = share;
+    }
+
+    /// The share of its usual distances at which it notices players and calls its group.
+    pub const fn sense_share(&self) -> f32 {
+        self.state.sense_share
+    }
+
     /// How much farther it sees each player by the gap of their levels, metres.
     pub fn set_sight_shifts(&mut self, shifts: Vec<(u64, f32)>) {
         self.state.sight_shifts = shifts;
@@ -7052,6 +7099,12 @@ impl TreeMind {
             self.state.shared = true;
             self.state.next_tick_ms = 0;
         }
+    }
+
+    /// Whether a target shared by its group waits for its next step.
+    #[cfg(test)]
+    pub const fn shared(&self) -> bool {
+        self.state.shared
     }
 
     /// The mob forgets `entity`.
@@ -8801,9 +8854,9 @@ impl World for View<'_> {
         self.state.route.is_some()
     }
 
-    fn line_of_sight(&self, _from: [f32; 3], _to: [f32; 3]) -> bool {
-        // The server has no level geometry to block a line (Inferred: nothing blocks).
-        true
+    fn line_of_sight(&self, from: [f32; 3], to: [f32; 3]) -> bool {
+        self.ground
+            .is_none_or(|ground| clear_between(ground, position_of(from), EYES_M, position_of(to)))
     }
 
     fn open_above(&self, from: [f32; 3], height_m: f32) -> bool {

@@ -35,6 +35,7 @@ use nw_messages::social::{CharacterRef, ICON_LEN, SocialPush};
 use uuid::Uuid;
 
 use crate::effects::StoreOp;
+use crate::groups::new_entity_id;
 use crate::world::{METRIC_CALLS, REFUSED, RESULT_LABEL, SocialWorld, TAKEN};
 
 /// Maximum listings returned in one `3461` page.
@@ -369,7 +370,7 @@ impl SocialWorld {
         if !self.is_online(creator) || self.group_finder_lobby_of(creator).is_some() {
             return None;
         }
-        let id = Uuid::new_v4();
+        let id = new_entity_id();
         self.group_finder_lobbies.insert(
             id,
             GroupFinderLobby {
@@ -853,7 +854,7 @@ impl SocialWorld {
             return;
         }
         let leader = lobby.creator;
-        let group_id = Uuid::new_v4();
+        let group_id = new_entity_id();
         let group = SocialGroup {
             id: group_id,
             leader,

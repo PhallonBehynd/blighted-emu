@@ -130,7 +130,10 @@ pub(super) fn raid_spec(namespace: Uuid, raid: u64, kind: u8, opposing: u64) -> 
         .map(|index| {
             let mut name = raid_name.to_vec();
             name.extend_from_slice(&index.to_be_bytes());
-            Uuid::new_v5(&namespace, &name)
+            // The client gets each group as a spawned entity, as the raid.
+            Uuid::from_bytes(as_dynamic_raw_id(
+                *Uuid::new_v5(&namespace, &name).as_bytes(),
+            ))
         })
         .collect();
     RaidSpec {
@@ -885,6 +888,9 @@ pub(in crate::world) mod tests {
             as_dynamic_raw_id(first.entity),
             "a dynamic id"
         );
+        for group in &first.groups {
+            assert_eq!(*group.as_bytes(), as_dynamic_raw_id(*group.as_bytes()));
+        }
     }
 
     /// The pre-raid statuses `world` sent to the test player since the last call.

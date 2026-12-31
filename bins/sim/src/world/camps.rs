@@ -1143,6 +1143,8 @@ pub(super) fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) 
                 old.enabled = new.enabled.or(old.enabled);
                 old.has_interactors = new.has_interactors.or(old.has_interactors);
             }
+            // The two sides of a trade, and items and coins, change in one tick.
+            (MemberState::P2PTrade(old), MemberState::P2PTrade(new)) => old.merge(new),
             (state, new) => *state = new,
         },
         None => {

@@ -154,9 +154,26 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
 - Less work per tick: boss phases only for events with such a mob; a freed or kept fort or tower is stored.
 - A normal expedition or raid holds the loot tags of its game mode, as a mutated one did: its own gear and materials drop.
 - The table of a game event's item reward is rolled with the event's loot tags; the Hive of Gorgons pays at its last boss.
-- The launcher has a button for the community's item database (`NW_LAUNCHER_BUILT_IN_DATABASE`).
+- The launcher has a button for the community's item database (`NW_LAUNCHER_BUILT_IN_DATABASE`). It opens the page signed in: the page's sign-in service gives a code for the launcher login (`signed_in_page`).
 - The launcher's changed copy of the game has a minimap beside the compass, with rows in the settings and a place in the HUD editor.
 - The last rank of each faction armory sells the arcana cards The Hermit and Echo in place of two gypsum orbs; the third orb offer gives three.
 - Every tick: dead bodies, encounter roots, object solids, timed slices, the boss rotation and worn perks are read only where
   something changed. The live program is built for x86-64-v3 with whole-program optimisation and a measured profile.
 - The Well of Fortune sells the charms of its two artifacts, as often as a player likes; at most 50 containers of a stack open at once.
+- A charm goes into the slot the player sees: the client orders an item's perks by itself. A charm can be taken out.
+- Group states carry "no dungeon", so that a grouped player can enter an expedition alone; the entry screen reads the player's own state.
+- An object of a trial that a later quest step takes refuses the player until that step; an area trigger of an expedition reports to the quest of each player in it.
+- The part of a hit that a gem converts shows as its own number. Every offer list of a player trade has a new version.
+- Town missions taken before the community goals existed count as town missions again; a town that offers a mission the player already has says so.
+- A mob takes an aimed shot only with no wall or floor before its target, `VisibilityRaycast` asks the level's solids, and a call to the group does not go through a floor (`share_aggro`).
+- A pass through a teleport door ends the `TaskInteract` step that asks for the door (`Quest_02790`).
+- The castle Syleio Seko uses its refresh config's own times instead of the measured rule (`FILE_TIME_PLACES`).
+- Every open-world enemy stays away at least `enemy_respawn_least_ms` (5 min) after its death; named monsters with unique named gear (`named_droppers.txt`) come back after `named_respawn_ms` (90 s). Scripted fights keep their times.
+- Groups, group finder lobbies and raid groups get an id of the dynamic form (`new_entity_id`): the id had bit 0 of its first byte set in half of all groups, the client took such a group for a level object, and it had no group list, no marks on the compass and none on the map.
+- An instanced chest takes several openers at once (`Nodes::open_own`).
+- A kill credits every member of a credited player's group in the credit range (`with_groups` in `kill_rewards.rs`); achievements and seasons count it for each credited player.
+- The leviathan trial (QuestNihilo) leaves its first stage: start_intro_check is an area trigger of 35 m, which a player who comes near ends (dungeon_script.rs).
+- Enemies whose spawn is in Reekwater see and hear players, and call their group, at half their usual distances (`CALM_TERRITORIES`).
+- Other players see a rider's mount for the whole ride: bit 0 of `mountRemoteFlags` says that the player is mounted, not that it dashes.
+- A player who falls through a known gap between two rocks of the open world is put back on the surface (`GROUND_GAPS`).
+- The trading post lists every storage of a player: the client's one-town storage limit no longer stops an order; refused orders are logged.

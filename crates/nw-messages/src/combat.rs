@@ -233,6 +233,25 @@ impl DamageDealtMsg {
         self
     }
 
+    /// The same hit with the share `part` of its damage as an item of damage type `tag` of its own
+    /// (a weapon's gem): the client shows one number per item. A hit without damage stays whole.
+    #[must_use]
+    pub fn with_part(mut self, tag: u8, part: f32) -> Self {
+        let Some(first) = self.items.first_mut() else {
+            return self;
+        };
+        let amount = (first.amount * part).round();
+        if amount > 0.0 {
+            first.amount -= amount;
+            let scale = first.scale;
+            if first.amount <= 0.0 {
+                self.items.clear();
+            }
+            self.items.push(DamageItem { tag, amount, scale });
+        }
+        self
+    }
+
     /// The same hit as a crit.
     #[must_use]
     pub fn critical(mut self) -> Self {
@@ -868,6 +887,35 @@ mod tests {
 
     use super::*;
     use crate::test_support::hex_bytes;
+
+    /// A weapon's gem shows its share of a hit as a second number: both make the whole hit.
+    #[test]
+    fn a_gems_part_of_a_hit_is_an_item_of_its_own() {
+        const SLASH: u8 = 4;
+        const ARCANE: u8 = 7;
+        let item = DamageItem {
+            tag: SLASH,
+            amount: 1899.0,
+            scale: 0.8,
+        };
+        let hit = DamageDealtMsg::melee(1, 2, item, false, false);
+        let shown = |hit: &DamageDealtMsg| -> Vec<(u8, f32)> {
+            hit.items
+                .iter()
+                .map(|item| (item.tag, item.amount))
+                .collect()
+        };
+        assert_eq!(
+            shown(&hit.clone().with_part(ARCANE, 0.5)),
+            [(SLASH, 949.0), (ARCANE, 950.0)]
+        );
+        assert_eq!(
+            shown(&hit.clone().with_part(ARCANE, 1.0)),
+            [(ARCANE, 1899.0)]
+        );
+        let none = DamageDealtMsg::absorbed(1, 2);
+        assert_eq!(none.clone().with_part(ARCANE, 0.5), none);
+    }
 
     #[test]
     fn a_heal_number_is_the_healer_capture() {

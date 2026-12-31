@@ -3,7 +3,7 @@
 //! makes the permission of each command that `capabilities/default.json` grants the page.
 
 /// The commands of `src/commands.rs`, in the order `main.rs` registers them.
-const COMMANDS: [&str; 19] = [
+const COMMANDS: [&str; 20] = [
     "view",
     "connect",
     "rename_server",
@@ -19,6 +19,7 @@ const COMMANDS: [&str; 19] = [
     "find_paths",
     "set_theme",
     "open_link",
+    "open_database",
     "news_view",
     "news_picture",
     "update_view",
