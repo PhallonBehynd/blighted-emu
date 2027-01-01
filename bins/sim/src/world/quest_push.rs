@@ -42,6 +42,23 @@ impl SimWorld {
             .collect();
         for (number, entity, sight) in changed {
             self.give_pushed_quests(number, entity, sight, now_ms);
+            self.give_missed_rank_quest(number, entity, now_ms);
+        }
+    }
+
+    /// a member of a faction at its lowest rank gets the rank 1 quest it should have had since
+    /// the pick: who joined before the pick gave it could never rise (live 2026-12-31: the next
+    /// rank quest asks for 11,000 points, and the lowest rank holds 3,000)
+    fn give_missed_rank_quest(&mut self, number: u64, entity: Entity, now_ms: u64) {
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return;
+        };
+        let faction = player.faction.faction;
+        let lowest = nw_content::factions::faction_name(faction)
+            .and_then(|name| self.content.progression.categorical(name))
+            .is_some_and(|mastery| mastery.rank_of(player.masteries.experience(mastery)).0 == 0);
+        if lowest {
+            self.give_rank_quest(number, faction, now_ms);
         }
     }
 
@@ -236,6 +253,35 @@ mod tests {
         assert_eq!(running(&world), ["9806_C_0001_RankUp"]);
         world.set_faction(entity, PLAYER, SYNDICATE, NOW);
         assert_eq!(running(&world), ["9806_S_0001_RankUp"]);
+    }
+
+    #[test]
+    fn a_member_from_before_gets_the_rank_quest_only_at_the_lowest_rank() {
+        use nw_content::progression::ProgressionSource;
+        const POINTS: u32 = 3_000;
+        let (mut world, entity) = world();
+        let name = nw_content::factions::faction_name(MARAUDERS).expect("a name");
+        let content = Arc::make_mut(&mut world.content);
+        content.progression =
+            std::mem::take(&mut content.progression).with_progressions([ProgressionSource {
+                id: name.to_owned(),
+                max_level: 10,
+                auto_rank_up: true,
+                ranks: vec![(0, 3_000), (1, 11_000)],
+            }]);
+        let content = Arc::clone(&world.content);
+        let mastery = content.progression.categorical(name).expect("a reputation");
+        let first_rank = mastery.experience_for_rank(1);
+        for (experience, given) in [(POINTS.min(first_rank - 1), true), (first_rank, false)] {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.faction.faction = MARAUDERS;
+            player.masteries.set(mastery, experience);
+            player.push_sight = None;
+            world.tick_pushed_quests(NOW);
+            let runs = running(&world).contains(&"9806_M_0001_RankUp".to_owned());
+            assert_eq!(runs, given, "{experience}");
+            drop_quest(&mut world, "9806_M_0001_RankUp");
+        }
     }
 
     #[test]

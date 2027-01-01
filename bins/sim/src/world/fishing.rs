@@ -1749,6 +1749,15 @@ impl SimWorld {
         ] {
             self.meta_event(entity, MetaEvent::Did(done, times));
         }
+        let row = content.item_rolls.item(&fight.item);
+        self.season_event(
+            entity,
+            super::seasons::SeasonEvent::Caught {
+                item: &fight.item,
+                tier: row.map_or(0, |row| row.tier),
+                rarity: row.and_then(|row| row.force_rarity).unwrap_or_default(),
+            },
+        );
         for rank_event in rank_events {
             self.fire_game_event(number, &rank_event, now_ms);
         }

@@ -2287,8 +2287,10 @@ impl SimWorld {
         }
     }
 
-    /// Player `entity` is in the own house it logged in inside of ([`Self::own_house_around`]).
-    pub(super) fn join_in_house(&mut self, entity: Entity) {
+    /// Player `entity` is in the own house around it ([`Self::own_house_around`]): only for an exit
+    /// call without a known visit. A login goes by the save (`inside_home`), not by the place: a
+    /// station in the street can stand as near as the rooms.
+    fn join_in_house(&mut self, entity: Entity) {
         let Some(plot) = self.own_house_around(entity) else {
             return;
         };
@@ -2296,7 +2298,7 @@ impl SimWorld {
             tracing::info!(
                 player = player.number,
                 ?plot,
-                "a login inside the own house"
+                "an exit from the own house without a known visit"
             );
             player.travel.plot = Some(plot);
             player.travel.inside = Some(plot);
@@ -5217,8 +5219,23 @@ mod tests {
         assert_eq!(at(&world), OUTSIDE);
         let [x, y, z] = INSIDE;
         world.place_player(entity, Position { x, y, z }, None, Placement::Drop, NOW);
-        out(&mut world);
-        assert_eq!(at(&world), OUTSIDE);
+        // A logout beside the house, as near as its rooms: the save says that the player was in no
+        // house, and the login keeps to that (the server owner, 2026-12-31: the armoring station of
+        // Prydwen).
+        world.place_player(entity, Position { x, y, z }, None, Placement::Drop, NOW);
+        let departure = world.leave(&connection(PLAYER)).expect("departure");
+        let travel = departure.progression.expect("saved").travel;
+        assert_eq!(travel.inside_home, None);
+        let mut admit = crate::world::tests::admit_at(PLAYER, INSIDE[0], true);
+        admit.progression.travel = travel;
+        admit.position = Point { x, y, z };
+        world
+            .admit(&admit, NOW + 3, crate::world::tests::SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        assert_eq!(world.own_house_around(entity), Some(plot), "near enough");
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(player.travel.inside(), None);
     }
 
     /// Local finding 2026-12-23: a login next to the own house showed neither its prompt nor its

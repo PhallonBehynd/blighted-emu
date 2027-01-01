@@ -116,6 +116,8 @@ pub struct RecipeDetails {
     /// `IsRefining`: a refining recipe, whose fee the territory's refining fee scales; every
     /// other recipe's fee the crafting fee scales.
     pub refining: bool,
+    /// `CraftingCategory`: the group of the crafting screen it is listed in.
+    pub category: Option<String>,
     /// `BaseGearScore`: the gear score a craft starts from; `None`: the item's own.
     pub base_gear_score: Option<u32>,
     /// `BaseTier`: the tier its ingredients are measured against, and the tier of its rank
@@ -371,6 +373,7 @@ impl Recipes {
                         .map(|(_, quantity, _)| count(quantity))
                         .sum(),
                         refining: row.is_refining.unwrap_or_default(),
+                        category: filled(&row.crafting_category),
                         base_gear_score: row
                             .base_gear_score
                             .and_then(|value| u32::try_from(value).ok()),

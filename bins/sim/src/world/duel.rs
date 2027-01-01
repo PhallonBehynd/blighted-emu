@@ -629,6 +629,7 @@ impl SimWorld {
                     super::meta_achievements::ONCE,
                 ),
             );
+            self.season_event(entity, super::seasons::SeasonEvent::DuelDone);
             self.put_affiliations(entity, list_version.saturating_add(1), Vec::new());
             self.put_participant_state(
                 entity,

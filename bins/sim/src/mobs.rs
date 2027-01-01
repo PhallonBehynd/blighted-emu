@@ -86,6 +86,9 @@ use nw_sim_core::way_search::{
     MAX_STEP_DOWN_M, PathPool, floor_line, height_after_move, stand_after_move,
 };
 
+/// The entity number of the first tagged point of a level ([`Mobs::set_marks`]): above every
+/// mob's.
+const FIRST_MARK: u64 = 1 << 62;
 /// How far apart the points a knockback checks on its way are (our choice: a lunge's floor step).
 const KNOCKBACK_STEP_M: f32 = 0.5;
 /// A mob farther than this from its spawn does not fall asleep: its tree walks it home first
@@ -1140,6 +1143,8 @@ pub struct Mobs {
     /// The encounter events the mobs' trees sent since the last
     /// [`Mobs::take_encounter_events`]: (mob, event id).
     encounter_events: Vec<(u64, String)>,
+    /// The tagged points of the level that trees look for ([`Mobs::set_marks`]).
+    marks: Vec<NearMob>,
     /// The slice triggers the mobs ran since the last [`Mobs::take_triggers`]: (mob, trigger).
     triggers: Vec<(u64, SliceTriggerRef)>,
     /// the signals that trees sent since the last [`Mobs::take_signals`]
@@ -1753,6 +1758,7 @@ impl Mobs {
             respawned: Vec::new(),
             slept: Vec::new(),
             encounter_events: Vec::new(),
+            marks: Vec::new(),
             triggers: Vec::new(),
             signals: Vec::new(),
             death_runs: Vec::new(),
@@ -3567,7 +3573,38 @@ impl Mobs {
                 })
             })
             .chain(self.near_objects())
+            .chain(self.marks.iter().cloned())
             .collect()
+    }
+
+    /// The level has the tagged points `marks` (tag, place): objects without a body that a
+    /// boss's tree looks for by their tag and walks to. A tag no tree names is left out.
+    pub fn set_marks(&mut self, marks: &[(&str, Position)]) {
+        self.marks = (FIRST_MARK..)
+            .zip(marks)
+            .filter_map(|(entity, (tag, position))| {
+                Some(NearMob {
+                    entity,
+                    position: *position,
+                    tags: vec![self.ai.data().name_id(tag)?],
+                    is_object: true,
+                    in_combat: false,
+                    health_share: 1.0,
+                })
+            })
+            .collect();
+    }
+
+    /// Mob `entity`'s tag goes from the first of `tags` to the second at `now_ms`
+    /// ([`TreeMind::change_tag`]).
+    pub fn change_tag(&mut self, entity: u64, tags: (NameId, NameId), now_ms: u64) {
+        let ai = Arc::clone(&self.ai);
+        if let Some(mob) = spawn_index(entity).and_then(|index| self.live.get_mut(&index))
+            && !mob.health.is_dead()
+            && let Mind::Tree(mind) = &mut mob.mind
+        {
+            mind.change_tag(&ai, mob.position, now_ms, tags);
+        }
     }
 
     /// The tree of living mob `entity`, at death's door too.
@@ -13073,5 +13110,73 @@ mod retail_tests {
             }
         }
         assert!(missing.is_empty(), "no helpers: {missing:?}");
+    }
+
+    /// Report of a player, 2026-12-31 (and 2026-12-27): Isabella of the Dynasty Shipyard, on her
+    /// retail tree, goes through both changes of her stage and leaves the fight, with the stages
+    /// that `world::boss_stages` gives her and the marks of her room.
+    #[test]
+    fn isabella_of_the_shipyard_goes_through_her_stages() {
+        const ISABELLA: &str = "Isabella_DG_Ebonscale_00";
+        const PHASES: [&str; 3] = ["Phase1", "Phase2", "Phase3"];
+        let slice = asset("e7f09bb0908a595c9c7f34e2ef3f0f49");
+        let mut mobs = retail_mobs(
+            vec![spawn_at(SPAWN_X, ISABELLA, TEST_LEVEL)],
+            &[(ISABELLA, slice)],
+        );
+        let isabella = mob_entity(0);
+        let at = |metres: f32| player_at(SPAWN_X + metres).position;
+        mobs.set_marks(&[
+            ("Stage2_Transition_Mark", at(6.0)),
+            ("Stage2_Transition_Target", at(-6.0)),
+            ("Stage3_Transition_Mark", at(8.0)),
+            ("Stage3_Transition_Target", at(-8.0)),
+        ]);
+        let player = player_at(SPAWN_X + 4.0);
+        let tag = |mobs: &Mobs, name: &str| mobs.ai().data().name_id(name).expect("tag");
+        let mut now = 0;
+        let mut plays = |mobs: &mut Mobs, facts: [(&str, i64); 3], wanted: &str| {
+            for (name, ended) in facts {
+                let key = mobs.ai().data().key(name).expect("key");
+                let fact = crate::mob_ai::RemoteFact {
+                    mob: isabella,
+                    key,
+                    value: nw_ai::value::Value::Int(ended),
+                    overwrite: true,
+                };
+                if let Some(mind) = mobs.tree_mut(isabella) {
+                    mind.set_remote_fact(&fact);
+                }
+            }
+            let end = now + 30_000;
+            while now < end {
+                mobs.tick(&[player], now, &Flat, 1);
+                now += TICK_MS;
+                let events = mobs.take_encounter_events();
+                if events.iter().any(|(_, event)| event == wanted) {
+                    return now;
+                }
+            }
+            panic!("{wanted} never came");
+        };
+        let facts = |stage_2, stage_3| {
+            [
+                ("Intro_Phase", 2),
+                ("Stage2Transition_Phase", stage_2),
+                ("Stage3Transition_Phase", stage_3),
+            ]
+        };
+        let tags: Vec<_> = PHASES.iter().map(|name| tag(&mobs, name)).collect();
+        for _ in 0..100 {
+            mobs.tick(&[player], 0, &Flat, 1);
+        }
+        let own = |mobs: &mut Mobs| mobs.tree_mut(isabella).expect("tree").tags().to_vec();
+        assert!(own(&mut mobs).contains(&tags[0]), "she starts in stage 1");
+        mobs.change_tag(isabella, (tags[0], tags[1]), 0);
+        let now = plays(&mut mobs, facts(0, 0), "Phase1_Complete");
+        let now = now.max(plays(&mut mobs, facts(1, 0), "Phase2_Transition_Complete"));
+        mobs.change_tag(isabella, (tags[1], tags[2]), now);
+        plays(&mut mobs, facts(2, 0), "Phase2_Complete");
+        plays(&mut mobs, facts(2, 1), "Phase3_Transition_Complete");
     }
 }

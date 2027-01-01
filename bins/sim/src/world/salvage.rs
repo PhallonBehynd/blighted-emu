@@ -321,6 +321,14 @@ impl SimWorld {
             },
             now_ms,
         );
+        if let Some(row) = content.item_rolls.item(&item_id) {
+            let salvaged = super::seasons::SeasonEvent::Salvaged {
+                classes: &row.classes,
+                tier: row.tier,
+                count: quantity,
+            };
+            self.season_event(entity, salvaged);
+        }
         Ok(())
     }
 }

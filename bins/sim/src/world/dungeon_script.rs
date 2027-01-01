@@ -3318,6 +3318,10 @@ fn waits_for_parent(encounter: &Encounter, stage: usize) -> bool {
 /// The start of the reward events of won breaches (`Darkness_Minor_DT2_T1`), the one of them that
 /// goes with each, and the `GameEventType` the meta achievements call a breach.
 const BREACH_EVENT: &str = "Darkness_";
+/// What the game modes of the expeditions start with (a trial is `Trial...`, a raid `Raid...`).
+const EXPEDITION_MODE: &str = "Dungeon";
+/// What the events of a major breach start with.
+const MAJOR_BREACH_EVENT: &str = "Darkness_Major_";
 const BREACH_GLOBAL_EVENT: &str = "Darkness_Any_GlobalSuccess";
 const BREACH_KIND: &str = "Darkness";
 
@@ -5642,6 +5646,8 @@ impl SimWorld {
                 nw_content::meta_achievements::Done::Encounter(BREACH_KIND),
                 super::meta_achievements::ONCE,
             );
+            let major = event.starts_with(MAJOR_BREACH_EVENT);
+            self.season_did(number, super::seasons::SeasonEvent::BreachClosed { major });
         }
         let content = std::sync::Arc::clone(&self.content);
         let grant = content.event_grants.get(event);
@@ -5684,6 +5690,12 @@ impl SimWorld {
         else {
             return;
         };
+        let expedition = mode.starts_with(EXPEDITION_MODE);
+        let mutation = self
+            .instance_run
+            .as_ref()
+            .and_then(|run| run.mutation())
+            .map_or(0, |mutation| u32::from(mutation.context.difficulty));
         let numbers: Vec<u64> = {
             let mut query = self.world.query::<&Player>();
             query
@@ -5694,6 +5706,12 @@ impl SimWorld {
         for number in numbers {
             self.quest_event(number, Event::GameModeCompleted(&mode), now_ms);
             self.update_quest_tracker(number);
+            if expedition {
+                self.season_did(
+                    number,
+                    super::seasons::SeasonEvent::ExpeditionDone { mutation },
+                );
+            }
         }
     }
 
@@ -8602,7 +8620,7 @@ mod tests {
         );
         let here = view(&[PLACE]);
         let from = T0 + 10_000;
-        let mut tick = |run: &mut DungeonRun, host: &mut Host, at: u64| {
+        let tick = |run: &mut DungeonRun, host: &mut Host, at: u64| {
             run.tick(host, &here, &[], from + at);
         };
         for at in [0, 1, 2, 500] {

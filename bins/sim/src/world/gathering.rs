@@ -792,6 +792,20 @@ impl SimWorld {
         name: &[u8],
         now_ms: u64,
     ) {
+        // The open chest in the place of a locked one holds what the locked one holds: the client
+        // names the world's own chest ([`super::gates`]).
+        let held = self.dungeon_gates.as_ref();
+        let held = held.and_then(|gates| gates.held_by_open_chest(&request.target));
+        let (request, name) = match held {
+            Some(crc) => (
+                InteractionRequest {
+                    gatherable: Some(crc),
+                    ..request
+                },
+                NO_NAME,
+            ),
+            None => (request, name),
+        };
         let Some(gatherable) = request
             .gatherable
             .and_then(|crc| self.content.gatherables.get(crc))
@@ -1273,14 +1287,12 @@ impl SimWorld {
             self.attribute_effect_sum(entity, |rule| rule.rewards.yield_share(tradeskill))
         });
         let rules = &self.content.status_effects;
-        let Some((effects, experience)) = self
-            .world
-            .get::<Player>(entity)
-            .map(|player| (&player.status_effects, player.experience))
-        else {
+        let Some(player) = self.world.get::<Player>(entity) else {
             return bonuses;
         };
+        let (effects, experience) = (&player.status_effects, player.experience);
         let veteran = super::veteran::luck(&self.content.progression, experience, tradeskill);
+        let boosts = super::season_boosts::luck(&player.masteries, tradeskill);
         // A luck of a few thousand on a 100,000 roll.
         #[allow(
             clippy::cast_possible_truncation,
@@ -1291,7 +1303,8 @@ impl SimWorld {
         bonuses.luck = effects
             .luck(rules, tradeskill)
             .saturating_add(attribute_luck)
-            .saturating_add(veteran);
+            .saturating_add(veteran)
+            .saturating_add(boosts);
         bonuses.tags.extend(effects.loot_tags(rules));
         if let Some(tradeskill) = tradeskill {
             bonuses.yield_scale = effects.yield_scale(rules, tradeskill) + attribute_yield;
@@ -2037,15 +2050,23 @@ impl SimWorld {
                 super::meta_achievements::MetaEvent::Gathered { tradeskill },
             );
         }
-        let items = gathered
+        let items: Vec<super::seasons::GatheredItem> = gathered
             .iter()
-            .fold(0_u32, |sum, (_, quantity)| sum.saturating_add(*quantity));
+            .map(|(item, quantity)| {
+                let row = self.content.item_rolls.item(item);
+                super::seasons::GatheredItem {
+                    classes: row.map(|row| row.classes.clone()).unwrap_or_default(),
+                    tier: row.map_or(0, |row| row.tier),
+                    quantity: *quantity,
+                }
+            })
+            .collect();
         self.season_event(
             entity,
             super::seasons::SeasonEvent::Gathered {
                 gatherable: &gather.gatherable.id,
                 tradeskill: gather.gatherable.tradeskill.as_deref(),
-                items,
+                items: &items,
             },
         );
     }

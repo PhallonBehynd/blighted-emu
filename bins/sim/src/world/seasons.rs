@@ -30,9 +30,11 @@
 //! `ChapterTaskCount` of its tasks are redeemed. Retail keeps the season per account; here it is
 //! per character (world migration 0041).
 //!
-//! **Not built** (each named in the finding): rewards that give entitlements (skins, emotes,
-//! titles) are refused, as the server grants no entitlement from a season reward; the premium
-//! track needs the account's `PremiumEntitlementId`, which no store offer here sells; the
+//! **PhallonWorld** (user 2026-12-31): every account holds the season's `PremiumEntitlementId`, so
+//! the premium track is open to all; a reward's entitlements are granted for nothing
+//! ([`super::store_purchase`]), and its Marks of Fortune are artifact charm caches.
+//!
+//! **Not built** (each named in the finding): the
 //! `wildStampAward*` rule and the pattern bonus (`PatternBonusXp`) are Unknown; a stat whose
 //! filters the server does not read never counts ([`StatKind::Unread`]). The game data has no
 //! season shop (no `ShopData` row names a season).
@@ -78,15 +80,14 @@ const NS_PER_DAY: u64 = 86_400_000_000_000;
 /// Bits of a redeem word and of a claimed task word.
 const REDEEM_WORD_BITS: u16 = 64;
 const CLAIM_WORD_BITS: usize = 16;
-/// A 5611 reward id: the reward's CRC-32 in the low half, the season's in the high half.
-const REWARD_SEASON_SHIFT: u32 = 32;
+/// A 5611 reward id: the season's CRC-32 in the low half, the reward's in the high half (the
+/// real client, 2026-12-31: 0x7a2e4c2d_22215ad9 for `S10_BattlePass_Free_00` of `Season10`).
+const REWARD_CRC_SHIFT: u32 = 32;
 /// The stamp call's square bytes: task, row, column, wild flag.
 const SQUARE_TASK: usize = 0;
 const SQUARE_ROW: usize = 1;
 const SQUARE_COLUMN: usize = 2;
 const SQUARE_WILD: usize = 3;
-/// The items a reward's `ItemId` gives.
-const ONE_ITEM: u32 = 1;
 /// The game event names the season experience gains log.
 const CARD_EVENT: &str = "SeasonsActivities";
 const REWARD_EVENT: &str = "SeasonsRewards";
@@ -113,8 +114,6 @@ pub(super) enum SeasonRefusal {
     NotReached,
     /// A premium reward without the season's premium entitlement.
     NotPremium,
-    /// The reward gives an entitlement, which this server does not grant.
-    Entitlement,
 }
 
 /// What a player did that a tracked stat counts.
@@ -124,21 +123,36 @@ pub(super) enum SeasonEvent<'a> {
     Kill {
         /// The mob's vitals id.
         vitals_id: &'a str,
-        /// The mob's vitals categories.
+        /// The mob's vitals categories; [`nw_content::seasons::PLAYER_CATEGORY`] of a player.
         categories: &'a [String],
+        /// The mob's loot tags.
+        tags: &'a [String],
         /// The mob's level.
         level: u32,
         /// The weapon mastery of the weapon in its hand.
         weapon: Option<&'a str>,
+        /// The `POITag`s of the areas it is in.
+        places: &'a [&'a str],
+        /// The game mode of the instance it is in; `None` in the open world.
+        mode: Option<&'a str>,
     },
-    /// It gathered `items` items of gatherable `gatherable`.
+    /// It gathered `items` from gatherable `gatherable`.
     Gathered {
         /// The gatherable id.
         gatherable: &'a str,
         /// The gatherable's tradeskill.
         tradeskill: Option<&'a str>,
         /// The items it gave.
-        items: u32,
+        items: &'a [GatheredItem],
+    },
+    /// It caught `item` with the fishing pole.
+    Caught {
+        /// The item id.
+        item: &'a str,
+        /// The item's tier.
+        tier: u32,
+        /// The item's rarity (0 common to 4 legendary).
+        rarity: u32,
     },
     /// It crafted `count` items of `item`.
     Crafted {
@@ -148,11 +162,61 @@ pub(super) enum SeasonEvent<'a> {
         classes: &'a [String],
         /// The items made.
         count: u32,
+        /// The item's tier.
+        tier: u32,
+        /// The recipe's category.
+        category: Option<&'a str>,
+        /// The recipe is a refining one.
+        refining: bool,
     },
-    /// It finished a quest; `mission` for a town board mission.
+    /// It salvaged `count` items.
+    Salvaged {
+        /// The item's classes.
+        classes: &'a [String],
+        /// The item's tier.
+        tier: u32,
+        /// The items salvaged.
+        count: u32,
+    },
+    /// It finished a quest.
     QuestDone {
-        /// The quest is a mission.
+        /// The quest is a mission of a town or faction board.
         mission: bool,
+        /// It is a mission of a town project.
+        town: bool,
+        /// It is a PvP mission.
+        pvp: bool,
+    },
+    /// It finished an expedition of mutation `mutation`; 0 for a normal one.
+    ExpeditionDone {
+        /// The difficulty of the mutation.
+        mutation: u32,
+    },
+    /// Its arena match ended.
+    ArenaDone {
+        /// Its team won.
+        won: bool,
+    },
+    /// Its Outpost Rush match ended.
+    OutpostRushDone {
+        /// Its team won.
+        won: bool,
+    },
+    /// It fought a duel.
+    DuelDone,
+    /// It took a fort or a tower.
+    PointCaptured,
+    /// It finished a song.
+    SongDone,
+    /// It dealt or healed `amount` in an arena match.
+    ArenaAmount {
+        /// The damage or the healing.
+        amount: u32,
+    },
+    /// It closed a breach.
+    BreachClosed {
+        /// The breach was a major one.
+        major: bool,
     },
     /// Its categorical progression `id` gained `points` and `ranks`.
     Progression {
@@ -177,6 +241,22 @@ pub(super) enum SeasonEvent<'a> {
     },
 }
 
+/// What a gather gave of one item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GatheredItem {
+    /// The item's classes.
+    pub(super) classes: Vec<String>,
+    /// The item's tier.
+    pub(super) tier: u32,
+    /// How many.
+    pub(super) quantity: u32,
+}
+
+/// Whether `list` is empty or holds one of `values` (any case).
+fn takes_one<'a>(list: &[String], mut values: impl Iterator<Item = &'a str>) -> bool {
+    list.is_empty() || values.any(|value| takes(list, value))
+}
+
 /// Whether `list` is empty or holds `value` (any case).
 fn takes(list: &[String], value: &str) -> bool {
     list.is_empty() || list.iter().any(|item| item.eq_ignore_ascii_case(value))
@@ -189,21 +269,34 @@ fn counted(kind: &StatKind, event: &SeasonEvent<'_>) -> u32 {
         (
             StatKind::Kill {
                 categories,
+                tags,
                 targets,
                 level,
                 weapons,
+                places,
+                mode,
+                open_world,
             },
             SeasonEvent::Kill {
                 vitals_id,
                 categories: mob_categories,
+                tags: mob_tags,
                 level: mob_level,
                 weapon,
+                places: at,
+                mode: played,
             },
         ) => once(
-            (categories.is_empty()
-                || mob_categories
-                    .iter()
-                    .any(|category| takes(categories, category)))
+            takes_one(categories, mob_categories.iter().map(String::as_str))
+                && takes_one(
+                    tags,
+                    mob_tags.iter().chain(mob_categories).map(String::as_str),
+                )
+                && takes_one(places, at.iter().copied())
+                && (!open_world || played.is_none())
+                && mode.as_deref().is_none_or(|mode| {
+                    played.is_some_and(|played| played.eq_ignore_ascii_case(mode))
+                })
                 && takes(targets, vitals_id)
                 && mob_level >= *level
                 && (weapons.is_empty() || weapon.is_some_and(|weapon| takes(weapons, weapon))),
@@ -212,6 +305,8 @@ fn counted(kind: &StatKind, event: &SeasonEvent<'_>) -> u32 {
             StatKind::Gather {
                 gatherables,
                 tradeskills,
+                classes,
+                tier,
                 per_use,
             },
             SeasonEvent::Gathered {
@@ -220,32 +315,99 @@ fn counted(kind: &StatKind, event: &SeasonEvent<'_>) -> u32 {
                 items,
             },
         ) => {
-            let matches = takes(gatherables, gatherable)
+            let given = items
+                .iter()
+                .filter(|item| {
+                    item.tier >= *tier
+                        && takes_one(classes, item.classes.iter().map(String::as_str))
+                })
+                .fold(0_u32, |sum, item| sum.saturating_add(item.quantity));
+            let any_item = classes.is_empty() && *tier == 0;
+            let matches = (given > 0 || any_item)
+                && takes(gatherables, gatherable)
                 && (tradeskills.is_empty()
                     || tradeskill.is_some_and(|tradeskill| takes(tradeskills, tradeskill)));
             match (matches, per_use) {
                 (false, _) => 0,
                 (true, true) => 1,
-                (true, false) => items,
+                (true, false) => given,
             }
         }
         (
-            StatKind::Craft { items, classes },
+            StatKind::Fishing {
+                targets,
+                tier,
+                rarity,
+            },
+            SeasonEvent::Caught {
+                item,
+                tier: of,
+                rarity: found,
+            },
+        ) => once(takes(targets, item) && of >= *tier && found >= *rarity),
+        (
+            StatKind::Craft {
+                items,
+                classes,
+                tier,
+                categories,
+                refining,
+            },
             SeasonEvent::Crafted {
                 item,
                 classes: of,
                 count,
+                tier: made,
+                category,
+                refining: refined,
             },
         ) => {
-            let class_matches = classes.is_empty() || of.iter().any(|class| takes(classes, class));
-            if takes(items, item) && class_matches {
-                count
-            } else {
-                0
-            }
+            let counts = takes(items, item)
+                && takes_one(classes, of.iter().map(String::as_str))
+                && made >= *tier
+                && takes_one(categories, category.into_iter())
+                && (refined || !refining);
+            if counts { count } else { 0 }
         }
-        (StatKind::CompleteQuest { missions_only }, SeasonEvent::QuestDone { mission }) => {
-            once(mission || !missions_only)
+        (
+            StatKind::Salvage { tier, without },
+            SeasonEvent::Salvaged {
+                classes,
+                tier: of,
+                count,
+            },
+        ) => {
+            let left_out = classes
+                .iter()
+                .any(|class| !without.is_empty() && takes(without, class));
+            if of >= *tier && !left_out { count } else { 0 }
+        }
+        (
+            StatKind::CompleteQuest {
+                missions_only,
+                town_only,
+                pvp,
+            },
+            SeasonEvent::QuestDone {
+                mission,
+                town,
+                pvp: flagged,
+            },
+        ) => once((mission || !missions_only) && (town || !town_only) && (flagged || !pvp)),
+        (
+            StatKind::CompleteExpedition { mutation },
+            SeasonEvent::ExpeditionDone { mutation: done },
+        ) => once(done >= *mutation),
+        (StatKind::CompleteArena { won }, SeasonEvent::ArenaDone { won: did })
+        | (StatKind::CompleteOutpostRush { won }, SeasonEvent::OutpostRushDone { won: did }) => {
+            once(did || !won)
+        }
+        (StatKind::CompleteDuel, SeasonEvent::DuelDone)
+        | (StatKind::CapturePoint, SeasonEvent::PointCaptured)
+        | (StatKind::CompleteSong, SeasonEvent::SongDone) => 1,
+        (StatKind::ArenaAmount, SeasonEvent::ArenaAmount { amount }) => amount,
+        (StatKind::Breach { major }, SeasonEvent::BreachClosed { major: closed }) => {
+            once(*major == closed)
         }
         (
             StatKind::CategoricalProgression {
@@ -692,15 +854,15 @@ impl SeasonPass {
         premium: bool,
         level: u32,
     ) -> Result<SeasonReward, SeasonRefusal> {
-        let season = u32::try_from(reward_id >> REWARD_SEASON_SHIFT).unwrap_or_default();
+        let season = u32::try_from(reward_id & u64::from(u32::MAX)).unwrap_or_default();
         if catalog.season_crc == 0 || season != catalog.season_crc {
             return Err(SeasonRefusal::NoSeason);
         }
-        let low = u32::try_from(reward_id & u64::from(u32::MAX)).unwrap_or_default();
+        let crc = u32::try_from(reward_id >> REWARD_CRC_SHIFT).unwrap_or_default();
         let position = catalog
             .rewards
             .iter()
-            .position(|reward| reward.crc == low)
+            .position(|reward| reward.crc == crc)
             .ok_or(SeasonRefusal::UnknownReward)?;
         let reward = &catalog.rewards[position];
         if self.redeemed(reward.index) {
@@ -731,9 +893,6 @@ impl SeasonPass {
         if !reached {
             return Err(SeasonRefusal::NotReached);
         }
-        if reward.entitlements.is_some() {
-            return Err(SeasonRefusal::Entitlement);
-        }
         let word = usize::from(reward.index / REDEEM_WORD_BITS);
         if self.state.redeemed.len() <= word {
             self.state.redeemed.resize(word + 1, 0);
@@ -756,6 +915,17 @@ impl SeasonPass {
     /// (Observed: retail sent `SeasonXpBySeason` only with a redeem).
     pub(super) fn show_experience(&mut self, experience: u64) {
         self.shown_experience = experience;
+    }
+
+    /// The reward of index `index` was not saved: it can be redeemed again.
+    fn take_back(&mut self, index: u16) {
+        if let Some(word) = self
+            .state
+            .redeemed
+            .get_mut(usize::from(index / REDEEM_WORD_BITS))
+        {
+            *word &= !(1 << (index % REDEEM_WORD_BITS));
+        }
     }
 
     fn redeemed(&self, index: u16) -> bool {
@@ -844,7 +1014,12 @@ impl SimWorld {
             content.progression.level_of(player.experience),
         );
         let season_level = player.masteries.rank(&content.progression, SEASON_PASS);
-        let premium = player.entitlements.contains(&catalog.premium_entitlement);
+        let premium = player.entitlements.contains(&catalog.premium_entitlement)
+            || content
+                .store
+                .held_by_all
+                .iter()
+                .any(|held| held.entitlement == catalog.premium_entitlement);
         let mut pass = player.season.clone();
         let outcome = match *call {
             SeasonsCall::StampSquare { square, card, .. } => {
@@ -860,12 +1035,12 @@ impl SimWorld {
                 .map(|()| (0, None, CARD_EVENT)),
             SeasonsCall::Redeem { reward, .. } => pass
                 .redeem(catalog, reward, season_level, premium, level)
-                .map(|reward| (reward.experience, reward.item, REWARD_EVENT)),
+                .map(|reward| (reward.experience, Some(reward), REWARD_EVENT)),
         };
-        let (experience, item, event) = match outcome {
+        let (experience, reward, event) = match outcome {
             Ok(done) => done,
             Err(refusal) => {
-                tracing::debug!(player = number, ?refusal, "season call refused");
+                tracing::info!(target: "play", player = number, ?refusal, ?call, "season call refused");
                 return response::FAILURE;
             }
         };
@@ -883,13 +1058,15 @@ impl SimWorld {
                 ONE_FIRING,
             );
         }
-        if let Some(item) = item {
-            self.give_loot(
-                number,
-                vec![(item, ONE_ITEM)],
-                ItemReason::GameEvent,
-                self.last_now_ms,
-            );
+        if let Some(reward) = reward {
+            tracing::info!(target: "play", player = number, reward = %reward.id, item = ?reward.item, quantity = reward.quantity, entitlements = ?reward.entitlements, "season reward");
+            for entitlement in reward.entitlements {
+                self.grant_season_entitlement(number, entitlement, reward.index);
+            }
+            if let Some(item) = reward.item {
+                let items = vec![(item, reward.quantity)];
+                self.give_loot(number, items, ItemReason::GameEvent, self.last_now_ms);
+            }
         }
         if matches!(call, SeasonsCall::Redeem { .. }) {
             let shown = self
@@ -901,6 +1078,24 @@ impl SimWorld {
             }
         }
         response::SUCCESS
+    }
+
+    /// The season reward of index `index` of player `number` could not be saved: the player can
+    /// take it again.
+    pub(super) fn season_reward_failed(&mut self, number: u64, index: u16) {
+        if let Some(mut player) = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get_mut::<Player>(entity))
+        {
+            player.season.take_back(index);
+        }
+    }
+
+    /// Player `number` did `event`: its season stats count it.
+    pub(super) fn season_did(&mut self, number: u64, event: SeasonEvent<'_>) {
+        if let Some(entity) = self.player_by_number(number) {
+            self.season_event(entity, event);
+        }
     }
 
     /// Player `entity` did `event`: its season stats count it.
@@ -944,7 +1139,7 @@ impl SimWorld {
 
 #[cfg(test)]
 mod tests {
-    use nw_content::seasons::{CardBonus, CardSquare, SeasonTask, TrackedStat};
+    use nw_content::seasons::{CardBonus, CardSquare, SeasonEntitlement, SeasonTask, TrackedStat};
 
     use super::*;
 
@@ -982,8 +1177,10 @@ mod tests {
                     kind: RewardKind::Free,
                     level: Some(1),
                     item: Some("Welcome_Box_S10".to_owned()),
+                    quantity: 1,
                     experience: 0,
-                    entitlements: None,
+                    entitlements: Vec::new(),
+                    limit: None,
                 },
                 SeasonReward {
                     id: "S10_BattlePass_Premium_01".to_owned(),
@@ -992,8 +1189,10 @@ mod tests {
                     kind: RewardKind::Premium,
                     level: Some(1),
                     item: None,
+                    quantity: 1,
                     experience: 100,
-                    entitlements: None,
+                    entitlements: Vec::new(),
+                    limit: None,
                 },
                 SeasonReward {
                     id: "S10_Journey_Ch01_T01".to_owned(),
@@ -1002,8 +1201,10 @@ mod tests {
                     kind: RewardKind::Journey,
                     level: None,
                     item: None,
+                    quantity: 1,
                     experience: 3_750,
-                    entitlements: None,
+                    entitlements: Vec::new(),
+                    limit: None,
                 },
                 SeasonReward {
                     id: "S10_BattlePass_Free_05".to_owned(),
@@ -1012,8 +1213,14 @@ mod tests {
                     kind: RewardKind::Free,
                     level: Some(5),
                     item: None,
+                    quantity: 1,
                     experience: 0,
-                    entitlements: Some("PremiumEmote_Firework1:2".to_owned()),
+                    entitlements: vec![SeasonEntitlement {
+                        id: "PremiumEmote_Firework1".to_owned(),
+                        amount: 2,
+                        consumable: true,
+                    }],
+                    limit: None,
                 },
             ],
             stats: vec![
@@ -1022,9 +1229,13 @@ mod tests {
                     crc: KILL_STAT,
                     kind: StatKind::Kill {
                         categories: vec!["Lost".to_owned()],
+                        tags: Vec::new(),
                         targets: Vec::new(),
                         level: 0,
                         weapons: Vec::new(),
+                        places: Vec::new(),
+                        mode: None,
+                        open_world: false,
                     },
                 },
                 TrackedStat {
@@ -1070,8 +1281,11 @@ mod tests {
         SeasonEvent::Kill {
             vitals_id: "Undead_Grunt",
             categories,
+            tags: &[],
             level: 10,
             weapon: None,
+            places: &[],
+            mode: None,
         }
     }
 
@@ -1197,9 +1411,11 @@ mod tests {
         let lost = lost();
         let catalog = catalog();
         let mut pass = arrived();
-        let id = |name: &str| {
-            u64::from(SEASON) << REWARD_SEASON_SHIFT | u64::from(lowercase_crc32(name))
-        };
+        let id =
+            |name: &str| u64::from(lowercase_crc32(name)) << REWARD_CRC_SHIFT | u64::from(SEASON);
+        // The numbers the real client sent when it closed the welcome popup and claimed a task.
+        assert_eq!(id("S10_BattlePass_Free_00"), 8_804_058_078_285_748_953);
+        assert_eq!(id("S10_Journey_Ch01_T05"), 7_924_212_252_215_958_233);
         let free = id("S10_BattlePass_Free_01");
         assert_eq!(
             pass.redeem(&catalog, free, 0, false, 1),
@@ -1234,9 +1450,13 @@ mod tests {
             Ok(3_750)
         );
         let emote = id("S10_BattlePass_Free_05");
-        assert_eq!(
-            pass.redeem(&catalog, emote, 5, false, 1),
-            Err(SeasonRefusal::Entitlement)
+        let given = pass.redeem(&catalog, emote, 5, false, 1).expect("level 5");
+        assert_eq!(given.entitlements.len(), 1);
+        assert!(pass.redeem(&catalog, emote, 5, false, 1).is_err(), "once");
+        pass.take_back(given.index);
+        assert!(
+            pass.redeem(&catalog, emote, 5, false, 1).is_ok(),
+            "again after a failed save"
         );
         let other_season = u64::from(lowercase_crc32("s10_battlepass_free_01"));
         assert_eq!(
@@ -1296,15 +1516,22 @@ mod tests {
         let lost = vec!["Lost".to_owned()];
         let kill = StatKind::Kill {
             categories: lost.clone(),
+            tags: Vec::new(),
             targets: Vec::new(),
             level: 60,
             weapons: vec!["SwordAbilityTable".to_owned()],
+            places: Vec::new(),
+            mode: None,
+            open_world: false,
         };
         let event = |level, weapon| SeasonEvent::Kill {
             vitals_id: "Undead_Grunt",
             categories: &lost,
+            tags: &[],
             level,
             weapon,
+            places: &[],
+            mode: None,
         };
         assert_eq!(counted(&kill, &event(60, Some("swordabilitytable"))), 1);
         assert_eq!(counted(&kill, &event(59, Some("SwordAbilityTable"))), 0);
@@ -1312,14 +1539,39 @@ mod tests {
         let gather = StatKind::Gather {
             gatherables: Vec::new(),
             tradeskills: vec!["Mining".to_owned()],
+            classes: Vec::new(),
+            tier: 0,
             per_use: false,
         };
+        let ore = [GatheredItem {
+            classes: vec!["Resource".to_owned()],
+            tier: 5,
+            quantity: 4,
+        }];
         let mined = SeasonEvent::Gathered {
             gatherable: "IronVeinSmall",
             tradeskill: Some("Mining"),
-            items: 4,
+            items: &ore,
         };
         assert_eq!(counted(&gather, &mined), 4);
+        let rare = StatKind::Fishing {
+            targets: Vec::new(),
+            tier: 2,
+            rarity: 1,
+        };
+        let treasure = StatKind::Fishing {
+            targets: vec!["FishingTreasureChestT3".to_owned()],
+            tier: 0,
+            rarity: 0,
+        };
+        let catch = |item, tier, rarity| SeasonEvent::Caught { item, tier, rarity };
+        assert_eq!(counted(&rare, &catch("FishingPikeMediumT2", 3, 1)), 1);
+        assert_eq!(counted(&rare, &catch("FishingPikeSmallT1", 2, 0)), 0);
+        assert_eq!(
+            counted(&treasure, &catch("fishingtreasurechestt3", 4, 2)),
+            1
+        );
+        assert_eq!(counted(&treasure, &catch("FishingPikeMediumT2", 3, 1)), 0);
         let points = StatKind::CategoricalProgression {
             progressions: vec!["UmbralCurrency".to_owned()],
             ranks: false,
@@ -1333,15 +1585,101 @@ mod tests {
         assert_eq!(counted(&StatKind::Unread, &gained), 0);
         let missions = StatKind::CompleteQuest {
             missions_only: true,
+            town_only: false,
+            pvp: false,
+        };
+        let done = |mission, town, pvp| SeasonEvent::QuestDone { mission, town, pvp };
+        assert_eq!(counted(&missions, &done(false, false, false)), 0);
+        assert_eq!(counted(&missions, &done(true, false, false)), 1);
+        let town = StatKind::CompleteQuest {
+            missions_only: true,
+            town_only: true,
+            pvp: false,
+        };
+        assert_eq!(counted(&town, &done(true, false, false)), 0);
+        assert_eq!(counted(&town, &done(true, true, false)), 1);
+        let tier_five = |classes: &[&str], tier| StatKind::Gather {
+            gatherables: Vec::new(),
+            tradeskills: Vec::new(),
+            classes: classes.iter().map(|class| (*class).to_owned()).collect(),
+            tier,
+            per_use: true,
+        };
+        assert_eq!(counted(&tier_five(&[], 5), &mined), 1, "once a node");
+        assert_eq!(counted(&tier_five(&[], 6), &mined), 0);
+        assert_eq!(counted(&tier_five(&["Rawhide"], 5), &mined), 0);
+    }
+
+    #[test]
+    fn a_kill_stat_asks_for_its_tag_its_place_and_the_open_world() {
+        let player = vec!["Player".to_owned()];
+        let elite = vec!["Lost".to_owned(), "Elite".to_owned()];
+        let stat =
+            |tags: &[&str], places: &[&str], open_world, mode: Option<&str>| StatKind::Kill {
+                categories: Vec::new(),
+                tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+                targets: Vec::new(),
+                level: 0,
+                weapons: Vec::new(),
+                places: places.iter().map(|place| (*place).to_owned()).collect(),
+                mode: mode.map(str::to_owned),
+                open_world,
+            };
+        let kill = |tags, places, mode| SeasonEvent::Kill {
+            vitals_id: "",
+            categories: &player,
+            tags,
+            level: 65,
+            weapon: None,
+            places,
+            mode,
         };
         assert_eq!(
-            counted(&missions, &SeasonEvent::QuestDone { mission: false }),
-            0
-        );
-        assert_eq!(
-            counted(&missions, &SeasonEvent::QuestDone { mission: true }),
+            counted(
+                &stat(&["Elite"], &[], false, None),
+                &kill(&elite, &[], None)
+            ),
             1
         );
+        assert_eq!(
+            counted(&stat(&["Elite"], &[], false, None), &kill(&[], &[], None)),
+            0
+        );
+        let haven = stat(&[], &["dunwood1", "dunwood2"], false, None);
+        assert_eq!(counted(&haven, &kill(&[], &["dunwood2"], None)), 1);
+        assert_eq!(counted(&haven, &kill(&[], &["windsward"], None)), 0);
+        let outside = stat(&[], &[], true, None);
+        assert_eq!(counted(&outside, &kill(&[], &[], None)), 1);
+        assert_eq!(counted(&outside, &kill(&[], &[], Some("Arena3v3"))), 0);
+        let rush = stat(&[], &[], false, Some("OutpostRush"));
+        assert_eq!(counted(&rush, &kill(&[], &[], Some("OutpostRush"))), 1);
+        assert_eq!(counted(&rush, &kill(&[], &[], None)), 0);
+    }
+
+    #[test]
+    fn a_match_or_an_expedition_counts_by_its_result() {
+        let won = StatKind::CompleteArena { won: true };
+        let played = StatKind::CompleteArena { won: false };
+        let lost = SeasonEvent::ArenaDone { won: false };
+        assert_eq!((counted(&won, &lost), counted(&played, &lost)), (0, 1));
+        assert_eq!(counted(&won, &SeasonEvent::ArenaDone { won: true }), 1);
+        let mutated = StatKind::CompleteExpedition { mutation: 1 };
+        let normal = SeasonEvent::ExpeditionDone { mutation: 0 };
+        assert_eq!(counted(&mutated, &normal), 0);
+        let any = StatKind::CompleteExpedition { mutation: 0 };
+        assert_eq!(counted(&any, &normal), 1);
+        let gear = StatKind::Salvage {
+            tier: 5,
+            without: vec!["LootContainer".to_owned()],
+        };
+        let salvaged = |classes| SeasonEvent::Salvaged {
+            classes,
+            tier: 5,
+            count: 2,
+        };
+        let (weapon, box_) = (["Weapon".to_owned()], ["LootContainer".to_owned()]);
+        assert_eq!(counted(&gear, &salvaged(&weapon)), 2);
+        assert_eq!(counted(&gear, &salvaged(&box_)), 0);
     }
 
     #[test]

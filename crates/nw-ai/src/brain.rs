@@ -1385,6 +1385,10 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         else {
             return;
         };
+        // A stage tag that the sim changes by itself ([`Brain::keep_tags`]).
+        if matches!(owner, TagOwner::Engine(_)) && self.brain.kept_tags.contains(&case.tag) {
+            return;
+        }
         let known = |entered: &EnteredTag| entered.owner == owner && entered.activity == index;
         if enter {
             self.brain.entered_tags.retain(|entered| !known(entered));

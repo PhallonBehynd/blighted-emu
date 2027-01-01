@@ -199,3 +199,9 @@ AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for the launcher. The exact 
 - The merchant pays for charms by their recipes; `[crafted.per_day]` gives items their own daily quantity by name (`config/market.toml`).
 - The launcher's changed copy of the game: the minimap has a zoom, shows the lore notes the player has not read, and can hide lore
   notes, animals, ore and plants; the lore table holds the place of each open-world note.
+- The season track gives its rewards to everyone: every account holds the premium track; Marks of Fortune in a reward are Artifact Charm
+  Caches (500 are one, 1,000 are two) and an artifact is the charm with its perk (`MARKS_PER_CACHE`, `charms_for_artifacts`).
+- The season counts what it never counted: refining, crafting, gathering, salvaging, elite and named kills, expeditions, duels, arenas and control points.
+- Season experience past level 100 earns season boosts, one for each 2,750: the player chooses combat, gathering, crafting or luck
+  (`season_boosts.rs`); the client's changed scripts show the cards and the totals of all bonuses.
+- A player who logs in beside the own house stays in the street: only a login inside it goes to the house.

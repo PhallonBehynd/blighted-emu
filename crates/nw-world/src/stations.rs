@@ -91,6 +91,65 @@ pub struct CraftingStation {
     pub components: StationSlice,
 }
 
+/// The crafting tables of quests that a level holds as objects of its own, not as slices of a
+/// spawner ([`placed_quest_tables`]): the slice and its station type. Players could not craft at
+/// them (live 2026-12-31: no action at the table of the Soulwarden Banner).
+const QUEST_TABLES: [(&str, &str, &str); 2] = [
+    // `99F_MSQ_ER_InspireAllies`
+    (
+        "worldevents/msq3_ebonscale/99f_craft_refuge",
+        "Camp1_Standing",
+        "@ui_craft",
+    ),
+    // `17_MSQ_UpyrCure_Recipe`
+    (
+        "worldevents/msq_nh/17_msq_lightshield_alchemytable",
+        "Lightshield_AlchemyT1",
+        "@alchemy_station",
+    ),
+];
+/// The rule of the ownership component that lets everybody use a station.
+const PUBLIC_STATION: u8 = 1;
+
+/// The stations of the [`QUEST_TABLES`] among a level's `capitals`. Their components are those of
+/// both slices (read 2026-12-31: a standing camp table of blueprint `CampT1`).
+pub fn placed_quest_tables(capitals: &[crate::records::Capital]) -> Vec<CraftingStation> {
+    let table_of = |slice: &str| {
+        let slice = slice.to_lowercase();
+        let slice = slice.strip_suffix(".dynamicslice").unwrap_or(&slice);
+        let slice = slice.strip_prefix("slices/").unwrap_or(slice);
+        QUEST_TABLES.iter().find(|(path, ..)| *path == slice)
+    };
+    let side = |side| StationGridSide {
+        side,
+        points: 1,
+        active: false,
+    };
+    capitals
+        .iter()
+        .filter_map(|capital| {
+            let (_, station_type, name) = table_of(&capital.slice_name)?;
+            Some(CraftingStation {
+                id: crate::capitals::capital_id(&capital.id)?,
+                slice: capital.slice_name.clone(),
+                position: capital.position,
+                components: StationSlice {
+                    station_type: (*station_type).to_owned(),
+                    name: (*name).to_owned(),
+                    buildable: Some((4, 5)),
+                    structure: "CampT1".to_owned(),
+                    ownership: Some((10, PUBLIC_STATION)),
+                    structure_name: String::new(),
+                    obstruction: Some((3, true)),
+                    territory: Some(5),
+                    grid: Some((6, (1..=4).map(side).collect())),
+                    delayed_event: Some(8),
+                },
+            })
+        })
+        .collect()
+}
+
 /// The names read, as their name CRCs.
 struct Names {
     initial_state: u32,

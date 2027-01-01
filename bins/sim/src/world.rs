@@ -86,6 +86,7 @@ mod block_handover;
 mod boss_phases;
 mod boss_plan;
 mod boss_scripts;
+mod boss_stages;
 mod camp_raids;
 mod camp_rests;
 mod camps;
@@ -225,6 +226,7 @@ mod script_slices;
 mod script_step;
 mod script_travel;
 mod scripts;
+mod season_boosts;
 mod seasonal_spawns;
 mod seasons;
 mod shot_entity;
@@ -1949,6 +1951,10 @@ pub struct SimWorld {
     cutscenes_ended: Vec<u32>,
     /// How many `Boss_Phase` phases of each boss with phase data ended (its module `boss_phases`).
     boss_fight_phases: HashMap<u64, u32>,
+    /// The game mode whose tagged points the mobs know ([`boss_stages`]).
+    marks_of: Option<String>,
+    /// The bosses hit since their stages were last looked at ([`boss_stages`]).
+    boss_stage_hits: BTreeSet<u64>,
     /// The scripted bosses of the story trials ([`boss_scripts`]).
     boss_fights: boss_scripts::BossFights,
     /// The health floors of the mobs that have one ([`health_floors`]).
@@ -2297,6 +2303,8 @@ impl SimWorld {
             creature_animations: animations_of(&content.creature_animations),
             boss_phases: HashMap::new(),
             boss_fight_phases: HashMap::new(),
+            marks_of: None,
+            boss_stage_hits: BTreeSet::new(),
             cutscenes_ended: Vec::new(),
             boss_fights: boss_scripts::BossFights::default(),
             health_floors: health_floors::HealthFloors::default(),
@@ -3847,6 +3855,7 @@ impl SimWorld {
         self.tick_palatine_fight(now_ms);
         self.tick_relic_fight(now_ms);
         self.tick_boss_phases();
+        self.tick_boss_stages(now_ms);
         groups.play(PlayGroup::Bosses);
         self.tick_dungeon_script(now_ms);
         // The bosses' trees read the phases the script just ended before they think again: a tick
@@ -3874,6 +3883,7 @@ impl SimWorld {
         self.give_post_cap_rewards();
         self.give_flagged_salt();
         self.give_veteran_rewards();
+        self.tick_season_boosts();
         self.tick_town_stations();
         self.tick_region_goals();
         self.tick_object_solids(now_ms);
@@ -4527,7 +4537,13 @@ impl SimWorld {
         );
         if let Some(entity) = self.player_by_number(number) {
             let mission = quest.def.mission.is_some();
-            self.season_event(entity, seasons::SeasonEvent::QuestDone { mission });
+            let row = self.content.quests.mission(&quest.def.id);
+            let done = seasons::SeasonEvent::QuestDone {
+                mission,
+                town: mission && row.is_some_and(|row| row.required_faction.is_none()),
+                pvp: row.is_some_and(|row| row.pvp),
+            };
+            self.season_event(entity, done);
         }
         // Another quest's step can wait for this success event (`09A_S5_SavePrivateer` on
         // `09A_S5_Success`, `Mission_Success_Procurer_T1`).
@@ -6531,6 +6547,7 @@ impl SimWorld {
             status_effects: &content.status_effects,
             store: &content.store,
             entitlement_indexes: &content.entitlement_indexes,
+            season_rewards: &content.seasons.rewards,
             reset_clock: content.loot_limits.as_ref().map(|rules| rules.clock),
             shops: &content.shops,
             equip_loads: &content.equip_loads,
@@ -6986,7 +7003,6 @@ impl SimWorld {
             ))
             .id();
         self.rebind_own_homes(entity);
-        self.join_in_house(entity);
         if arrival.god_mode {
             self.world.entity_mut(entity).insert(admin::GodMode);
         }
@@ -7280,6 +7296,8 @@ struct Neighbourhood<'a> {
     /// The store table and the bit of each entitlement, for the entitlement state.
     store: &'a StoreTable,
     entitlement_indexes: &'a EntitlementIndexes,
+    /// The season's rewards: the limits of theirs that every account holds.
+    season_rewards: &'a [nw_content::seasons::SeasonReward],
     /// The server's resets ([`PlayerContent::loot_limits`]) and the shops' offers, for the next
     /// resets and the shop purchase cooldowns of the cooldowns state.
     reset_clock: Option<ResetClock>,
@@ -7786,6 +7804,7 @@ impl Neighbourhood<'_> {
                             self.entitlement_indexes,
                             &player.entitlements,
                             &player.balances,
+                            self.season_rewards,
                         )
                     });
                 // The health goes with each card; between cards, a change of it goes as its own

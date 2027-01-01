@@ -1356,6 +1356,8 @@ impl SimWorld {
         self.change_game_mode_state(entity, change);
         for (player, number, team, score) in players {
             self.give_mode_event(player, number, end_event(team, winner, score));
+            let won = winner == Some(team);
+            self.season_event(player, super::seasons::SeasonEvent::OutpostRushDone { won });
             self.put_affiliations(player, list_version, Vec::new());
         }
         tracing::info!(?winner, "Outpost Rush match ended");

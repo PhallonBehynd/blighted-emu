@@ -708,6 +708,7 @@ impl SimWorld {
                         nw_content::meta_achievements::Done::ControlPoint,
                         super::meta_achievements::ONCE,
                     );
+                    self.season_did(*number, super::seasons::SeasonEvent::PointCaptured);
                     self.quest_event(*number, Event::GameEvent(takeover), sim_now_ms);
                     self.quest_event(*number, taken, sim_now_ms);
                 }

@@ -359,13 +359,43 @@ impl SimWorld {
             .get::<Player>(entity)
             .and_then(|player| player.gear.as_ref()?.main_weapon())
             .and_then(|(item, _)| content.kill_rewards.weapon_mastery(item));
+        let tags = content
+            .mob_loot
+            .of(vitals)
+            .map(|drop| drop.tags.clone())
+            .unwrap_or_default();
+        self.season_kill(entity, (vitals_id, &categories, &tags), mob_level, weapon);
+    }
+
+    /// The season of player `entity` counts its kill of `victim` (vitals id, categories, loot tags)
+    /// of level `level` with a weapon of mastery `weapon`, where the player is.
+    pub(super) fn season_kill(
+        &mut self,
+        entity: Entity,
+        (vitals_id, categories, tags): (&str, &[String], &[String]),
+        level: u32,
+        weapon: Option<&str>,
+    ) {
+        let content = Arc::clone(&self.content);
+        let areas = self
+            .world
+            .get::<Player>(entity)
+            .map(|player| player.territories.clone())
+            .unwrap_or_default();
+        let mode = self
+            .instance_run
+            .as_ref()
+            .map(|run| run.game_mode().to_owned());
         self.season_event(
             entity,
             SeasonEvent::Kill {
                 vitals_id,
-                categories: &categories,
-                level: mob_level,
+                categories,
+                tags,
+                level,
                 weapon,
+                places: &super::quest_objects::places(&content.poi_tags, &areas),
+                mode: mode.as_deref(),
             },
         );
     }

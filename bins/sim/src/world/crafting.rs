@@ -690,6 +690,10 @@ pub(super) struct PendingCraft {
     skips_item: bool,
     /// The recipe's tradeskill.
     tradeskill: Option<String>,
+    /// The recipe's crafting category.
+    category: Option<String>,
+    /// The recipe is a refining one.
+    refining: bool,
     /// It is made at a camp.
     at_camp: bool,
 }
@@ -882,6 +886,8 @@ impl SimWorld {
             cooldown: details.cooldown,
             skips_item: details.skips_item,
             tradeskill: details.tradeskill,
+            category: details.category,
+            refining: details.refining,
             at_camp,
         });
     }
@@ -1336,6 +1342,13 @@ impl SimWorld {
                     item: &craft.item,
                     classes: &families,
                     count: craft.quantity,
+                    tier: self
+                        .content
+                        .item_rolls
+                        .item(&craft.item)
+                        .map_or(0, |row| row.tier),
+                    category: craft.category.as_deref(),
+                    refining: craft.refining,
                 },
             );
             if !craft.skips_item
@@ -1389,6 +1402,7 @@ impl SimWorld {
                         .status_effects
                         .luck(&content.status_effects, Some(tradeskill));
                     f64::from(luck) / ROLL_BONUS_SCALE
+                        + super::season_boosts::craft_chance(&player.masteries)
                 });
         let dice = &mut self.dice;
         bonus_crafts(chance + rank_bonus + effect_bonus, crafts, &mut |below| {
@@ -3232,5 +3246,44 @@ mod tests {
             made += 1;
         }
         println!("{made} artifact charms crafted");
+    }
+
+    /// The two quest tables that the level holds itself are stations, and their quest recipes
+    /// are made there.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_quest_tables_of_the_level_are_stations() {
+        const TABLES: [(&str, [f32; 2]); 2] = [
+            ("99F_MSQ04_SoulwardenBanner", [7_274.0, 6_246.7]),
+            ("17_MSQ_UpyrCure_Recipe", [5_446.8, 6_749.4]),
+        ];
+        let layout = nw_content::layout::repo_layout();
+        let bundle = nw_content::ContentBundle::load(&layout).expect("bundle");
+        let level = nw_world::records::WorldFile::load(
+            &layout,
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        )
+        .expect("world");
+        let placed = nw_world::stations::placed_quest_tables(&level.capitals);
+        assert_eq!(placed.len(), TABLES.len());
+        let stations = Stations::build(
+            &placed,
+            &StructureCosts::from_tables(&bundle.tables),
+            &[],
+            &TownProps::default(),
+        );
+        let recipes = Recipes::from_tables(&bundle.tables);
+        for (id, [x, y]) in TABLES {
+            let recipe = recipes.iter().find(|recipe| recipe.id == id).expect(id);
+            let at = Position { x, y, z: 0.0 };
+            let near = stations.stations.iter().find(|station| {
+                station.position.horizontal_distance(at) < 1.0
+                    && recipe.made_at(&station.station_type)
+            });
+            assert!(
+                near.is_some_and(|station| !station.members.is_empty()),
+                "{id}"
+            );
+        }
     }
 }

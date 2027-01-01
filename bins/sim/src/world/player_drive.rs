@@ -1628,6 +1628,49 @@ fn a_rider_plays_with_no_script_error() {
     }
 }
 
+/// The weapon stays away after a talk, also when the player picked an answer with the `1` key
+/// (`dialogueOption1` shares the first weapon key's binding). Live 2026-12-25: a player turned a
+/// quest in with the weapon away and had it in the hand after the talk.
+#[test]
+fn a_talk_leaves_the_weapon_away_whatever_key_answers() {
+    let (weapon, _) = &installed().weapons[0];
+    let request = nw_messages::client_input::InteractionRequest {
+        target: [0x27; nw_messages::wire::RAW_ID_LEN],
+        target_entity: 0x1234,
+        interaction: 1,
+        kind: nw_messages::client_input::TALK_KIND,
+        gatherable: None,
+    };
+    let talks = nw_messages::client_input::Bit8::of_interaction(request, b"@npc").expect("a talk");
+    for (drawn_before, answers) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("drawn before: {drawn_before}, answered with 1: {answers}");
+        let mut drive = Drive::new(&[weapon], false);
+        drive.hold(&[], REST);
+        let drawn = |drive: &Drive| drive.player().gear.as_ref().expect("gear").drawn();
+        if drawn(&drive).is_some() != drawn_before {
+            drive.tap(ClientKey::Weapon1, REST);
+        }
+        assert_eq!(drawn(&drive).is_some(), drawn_before, "{what}: the start");
+        let mut talk = |keys: &[ClientKey], records: usize| {
+            for _ in 0..records {
+                drive.send_with(
+                    ClientControls::new(InputDevice::Keys).with_keys(keys),
+                    |record| record.bit_8 = Some(talks.clone()),
+                );
+            }
+        };
+        talk(&[], REST);
+        if answers {
+            talk(&[ClientKey::Weapon1], TAP);
+            talk(&[], REST);
+        }
+        let in_talk = drawn(&drive);
+        drive.hold(&[], REST);
+        assert_eq!((in_talk, drawn(&drive)), (None, None), "{what}");
+        assert_no_error(&drive.errors);
+    }
+}
+
 /// A player gathers one object of each `GatheringAction` that needs no tool, with no script
 /// error.
 #[test]

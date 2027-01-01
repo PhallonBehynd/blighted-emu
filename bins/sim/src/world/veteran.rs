@@ -52,7 +52,7 @@ const LUCK_PER_LEVEL: u32 = 5;
 /// The tradeskill whose luck stays as it is.
 const FISHING: &str = "Fishing";
 /// The effect of the Ultimate Combat Trophy: `DMGVitalsCategory` 0.05 for each enemy family.
-const COMBAT_EFFECT: &str = "HousingDmg_AllCombatT3";
+pub(super) const COMBAT_EFFECT: &str = "HousingDmg_AllCombatT3";
 /// The share of that effect each [`SMALL_STEP`] gives: 1 % of its 5 %.
 const COMBAT_POTENCY: f64 = 0.2;
 
@@ -144,10 +144,18 @@ pub(super) fn add_combat_bonus(
     experience: u32,
 ) {
     let steps = progression.veteran_level_of(experience) / SMALL_STEP;
-    let Some(rule) = effects.by_id(COMBAT_EFFECT).filter(|_| steps > 0) else {
+    add_combat_potency(trophies, effects, f64::from(steps) * COMBAT_POTENCY);
+}
+
+/// Adds `potency` of the effect of the Ultimate Combat Trophy to the trophy effects `trophies`.
+pub(super) fn add_combat_potency(
+    trophies: &mut Vec<(u32, f64)>,
+    effects: &StatusEffectRules,
+    potency: f64,
+) {
+    let Some(rule) = effects.by_id(COMBAT_EFFECT).filter(|_| potency > 0.0) else {
         return;
     };
-    let potency = f64::from(steps) * COMBAT_POTENCY;
     match trophies.binary_search_by_key(&rule.crc, |(crc, _)| *crc) {
         Ok(at) => trophies[at].1 += potency,
         Err(at) => trophies.insert(at, (rule.crc, potency)),

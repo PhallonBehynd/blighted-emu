@@ -49,10 +49,34 @@ const CHAPTER_REWARD: &str = "Chapter";
 const CHALLENGE_CHAPTER: &str = "Challenge";
 /// `TrackingType` of a categorical progression stat that counts ranks.
 const RANKED_TRACKING: &str = "Ranked";
-/// The one `LootTags` value a kill stat reads: `Named` is also a vitals category of the named
-/// mobs (Observed: 699 `VitalsBaseData` rows); no vitals category is `Elite`, so an `Elite` stat
-/// is not read.
-const NAMED_LOOT_TAG: &str = "Named";
+/// The separator of a class list cell.
+const CLASS_SEPARATOR: char = '+';
+/// The `VitalsCategories` value of the player kill stats.
+pub const PLAYER_CATEGORY: &str = "Player";
+/// `QuestType` of a town project's mission, and of any mission.
+const TOWN_QUEST: &str = "CommunityGoal";
+const MISSION_QUEST: &str = "Mission";
+/// The game mode of the `Combat` stat this server counts (`DamageOrHealInArena3v3`).
+const ARENA_MODE: &str = "Arena3v3";
+/// `CraftingType` of the refining stats.
+const REFINING_CRAFT: &str = "Refining";
+/// `ItemType` of the gather stats: all that the gathering tradeskills give is a resource.
+const RESOURCE_ITEM: &str = "Resource";
+/// `GameEventTypes` of the breaches, and what the `CreatureTypes` of a major and of a minor one
+/// start with.
+const BREACH_EVENTS: &str = "Darkness";
+const MAJOR_BREACH: &str = "DarknessMajor";
+const MINOR_BREACH: &str = "DarknessMinor";
+/// The progression whose `Reasons` filter is left out: this server gives PvP experience for
+/// missions, captures and matches and none for a kill, so the filter would let nothing count.
+const PVP_EXPERIENCE: &str = "PvP_XP";
+/// The store currency as a reward (`Marks of Fortune:500`): everything is free here, so it buys
+/// nothing. PhallonWorld gives one [`CHARM_CACHE`] for each [`MARKS_PER_CACHE`] (user
+/// 2026-12-31).
+const MARKS_REWARD: &str = "Marks of Fortune";
+const MARKS_PER_CACHE: u32 = 500;
+/// The box of one random artifact charm (`content/items`).
+const CHARM_CACHE: &str = "PW_ArtifactCharmCache";
 /// The separator of a list cell.
 const LIST_SEPARATOR: char = ',';
 
@@ -75,7 +99,7 @@ pub enum RewardKind {
 pub struct SeasonReward {
     /// `RewardId`.
     pub id: String,
-    /// Its CRC-32 (lowercase): the low half of a 5611 call's reward id.
+    /// Its CRC-32 (lowercase): the high half of a 5611 call's reward id.
     pub crc: u32,
     /// `RewardIndex`: its bit in the redeem words.
     pub index: u16,
@@ -85,52 +109,175 @@ pub struct SeasonReward {
     pub level: Option<u16>,
     /// `ItemId`: the item it gives.
     pub item: Option<String>,
+    /// How many of [`Self::item`] it gives.
+    pub quantity: u32,
     /// `SeasonsXp`: the season experience it gives.
     pub experience: u32,
     /// `EntitlementIds`: the entitlements it gives (`id:count` list).
-    pub entitlements: Option<String>,
+    pub entitlements: Vec<SeasonEntitlement>,
+    /// `LimitingEntitlementId`: the client offers the reward only to an account that holds one
+    /// of it (its bit in the entitlement state), and shows it as claimed on the account otherwise.
+    pub limit: Option<String>,
+}
+
+/// One entitlement of a season reward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeasonEntitlement {
+    /// `UniqueTagID`.
+    pub id: String,
+    /// How many of it: an account holds a durable one once.
+    pub amount: u32,
+    /// `IsConsumable`: a balance that is used up (a dye, a boost, a firework).
+    pub consumable: bool,
+}
+
+/// The entitlements of an `EntitlementIds` cell; `consumable` tells the ones that are used up.
+fn entitlements_of(
+    cell: Option<&str>,
+    consumable: impl Fn(&str) -> bool,
+) -> Vec<SeasonEntitlement> {
+    list_of(cell, LIST_SEPARATOR)
+        .into_iter()
+        .map(|entry| {
+            let (id, amount) = entry
+                .split_once(':')
+                .and_then(|(id, amount)| Some((id.trim().to_owned(), amount.trim().parse().ok()?)))
+                .unwrap_or((entry, 1));
+            SeasonEntitlement {
+                consumable: consumable(&id),
+                id,
+                amount,
+            }
+        })
+        .collect()
+}
+
+/// Takes the store currency out of `entitlements`: the charm caches given for it.
+fn caches_for_marks(entitlements: &mut Vec<SeasonEntitlement>) -> u32 {
+    let mut caches = 0_u32;
+    entitlements.retain(|entitlement| {
+        let marks = entitlement.id.eq_ignore_ascii_case(MARKS_REWARD);
+        if marks {
+            caches = caches.saturating_add((entitlement.amount / MARKS_PER_CACHE).max(1));
+        }
+        !marks
+    });
+    caches
 }
 
 /// What a tracked stat counts (`StatType`), with the filters this server reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatKind {
-    /// `Kill`: a mob kill of a mob of one of `categories` (`VitalsCategories`, or the
-    /// `LootTags` `Named`, a vitals category of the named mobs too),
-    /// of one of `targets` (`TargetId`, the vitals id), at least `level`, with a weapon of one
-    /// of `weapons` (`WeaponMasteryIds`). An empty list takes any.
+    /// `Kill`: a kill of a mob of one of `categories` (`VitalsCategories`; `Player` for a player)
+    /// with one of `tags` (`LootTags`), of one of `targets` (`TargetId`, the vitals id), at least
+    /// `level`, with a weapon of one of `weapons` (`WeaponMasteryIds`), at one of `places`
+    /// (`POITags`). An empty list takes any.
     Kill {
         /// Vitals categories (any one).
         categories: Vec<String>,
+        /// Loot tags (any one).
+        tags: Vec<String>,
         /// Vitals ids (any one).
         targets: Vec<String>,
         /// The lowest mob level.
         level: u32,
         /// Weapon masteries of the weapon in the hand (any one).
         weapons: Vec<String>,
+        /// `POITag`s of the areas the player is in (any one).
+        places: Vec<String>,
+        /// `GameMode`: only in an instance of it.
+        mode: Option<String>,
+        /// `OpenWorldOnly`: not in an instance.
+        open_world: bool,
     },
-    /// `Gather`: a gather of one of `gatherables` (`GatherableIds`) with one of `tradeskills`;
-    /// each gather counts one when `per_use`, else the items it gave.
+    /// `Gather`: a gather of one of `gatherables` (`GatherableIds`) with one of `tradeskills`
+    /// that gave an item of one of `classes` (`ItemClass`) and at least `tier` (`Level`); each
+    /// gather counts one when `per_use`, else the items it gave.
     Gather {
         /// Gatherable ids (any one).
         gatherables: Vec<String>,
         /// Tradeskills (any one).
         tradeskills: Vec<String>,
+        /// Item classes (any one).
+        classes: Vec<String>,
+        /// The lowest item tier; 0 for any.
+        tier: u32,
         /// `PerUse`.
         per_use: bool,
     },
     /// `Craft`: a craft of one of `items` (`ResultItemId`), of one of `classes` (`ItemClass`,
-    /// `+` separated: any one); each made item counts.
+    /// `+` separated: any one), of at least `tier` (`ItemTier`), by a recipe of one of
+    /// `categories` (`CraftingCategories`), a refining one when `refining` (`CraftingType`);
+    /// each made item counts.
     Craft {
         /// Result item ids (any one).
         items: Vec<String>,
         /// Item classes (any one).
         classes: Vec<String>,
+        /// The lowest item tier; 0 for any.
+        tier: u32,
+        /// Recipe categories (any one).
+        categories: Vec<String>,
+        /// Only refining recipes.
+        refining: bool,
+    },
+    /// `Salvage`: a salvaged item of at least `tier` (`Level`) of none of the classes `without`
+    /// (`ExcludeItemClass`).
+    Salvage {
+        /// The lowest item tier.
+        tier: u32,
+        /// The classes that do not count.
+        without: Vec<String>,
+    },
+    /// `Fishing`: a catch of one of `targets` (`TargetID`, item ids), of at least `tier` (`Level`)
+    /// and of at least rarity `rarity` (`ItemRarity`, the item's `ForceRarity`). Observed,
+    /// content bundle 25810808: `CatchTreasureChest` names ten items, `CatchRareFish` asks for
+    /// tier 2 and rarity 1.
+    Fishing {
+        /// Item ids (any one).
+        targets: Vec<String>,
+        /// The lowest item tier; 0 for any.
+        tier: u32,
+        /// The lowest rarity; 0 for any.
+        rarity: u32,
     },
     /// `CompleteQuest`: a finished quest; a mission when `missions_only` (`QuestType`
-    /// `Mission`).
+    /// `Mission`), a town project's when `town_only` (`CommunityGoal`), a PvP one when `pvp`.
     CompleteQuest {
-        /// Only town board missions count.
+        /// Only missions count.
         missions_only: bool,
+        /// Only the missions of a town project count.
+        town_only: bool,
+        /// Only the PvP missions count.
+        pvp: bool,
+    },
+    /// `CompleteExpedition`: a finished expedition of at least mutation `mutation`; 0 for any.
+    CompleteExpedition {
+        /// `MutationLevel`.
+        mutation: u32,
+    },
+    /// `CompleteArena`: a finished arena match; a won one when `won`.
+    CompleteArena {
+        /// `MustWin`.
+        won: bool,
+    },
+    /// `CompleteOutpostRush`: a finished Outpost Rush match; a won one when `won`.
+    CompleteOutpostRush {
+        /// `MustWin`.
+        won: bool,
+    },
+    /// `CompleteDuel`: a finished duel.
+    CompleteDuel,
+    /// `CaptureFCP`: a taken fort or tower.
+    CapturePoint,
+    /// `CompleteSong`: a finished song.
+    CompleteSong,
+    /// `Combat` in the arena: the damage and the healing of its matches.
+    ArenaAmount,
+    /// `GameEvent` of type `Darkness`: a closed breach, a major one when `major`.
+    Breach {
+        /// The breach is a major one.
+        major: bool,
     },
     /// `CategoricalProgression`: a gain of one of `progressions`: its points, or its ranks when
     /// `ranks` (`TrackingType` `Ranked`).
@@ -273,6 +420,19 @@ fn set(flag: Option<bool>) -> bool {
     flag == Some(true)
 }
 
+/// Whether the breach stat `row` asks for major ones; `None` for a stat of no breach.
+fn breach_size(row: &SeasonsRewardsStats) -> Option<bool> {
+    let types = row.creature_types.as_deref()?;
+    (row.game_event_types.as_deref() == Some(BREACH_EVENTS)
+        && (types.starts_with(MAJOR_BREACH) || types.starts_with(MINOR_BREACH)))
+    .then(|| types.starts_with(MAJOR_BREACH))
+}
+
+/// Whether the kill stat `row` is of players: only the one who killed a player gets that kill.
+fn kills_players(row: &SeasonsRewardsStats) -> bool {
+    row.stat_type == "Kill" && row.vitals_categories.as_deref() == Some(PLAYER_CATEGORY)
+}
+
 /// Whether `row` sets a filter that its stat kind's reader does not read: such a stat never
 /// counts. Read are the filters [`StatKind`] names, `IsPermanent` (one season runs here) and
 /// `PerUse`.
@@ -281,16 +441,25 @@ fn unread_filters(row: &SeasonsRewardsStats) -> bool {
     let gather = row.stat_type == "Gather";
     let craft = row.stat_type == "Craft";
     let game_event = row.stat_type == "GameEvent";
-    let level_read = kill || row.stat_type == "ObtainLevel";
-    let loot_tags_read = kill
-        && row.vitals_categories.is_none()
-        && list_of(row.loot_tags.as_deref(), LIST_SEPARATOR)
-            .iter()
-            .all(|tag| tag == NAMED_LOOT_TAG);
+    let salvage = row.stat_type == "Salvage";
+    let quest = row.stat_type == "CompleteQuest";
+    let arena = row.stat_type == "CompleteArena";
+    let combat = row.stat_type == "Combat";
+    let fishing = row.stat_type == "Fishing";
+    let level_read = kill || gather || salvage || fishing || row.stat_type == "ObtainLevel";
+    let win_read = arena || row.stat_type == "CompleteOutpostRush";
+    let breach = game_event && breach_size(row).is_some();
+    let arena_combat = combat
+        && row.game_mode.as_deref() == Some(ARENA_MODE)
+        && set(row.is_damage)
+        && set(row.is_healing);
     let quest_type_read = row
         .quest_type
         .as_deref()
-        .is_none_or(|kind| kind == "Mission");
+        .is_none_or(|kind| kind == MISSION_QUEST || kind == TOWN_QUEST);
+    // `FlawlessVictoryArena3x3` and `WinArena3x3Map2` name what they ask for in their id only.
+    let other_arena =
+        arena && !matches!(row.tracked_stat_id.as_str(), "PlayArena3x3" | "WinArena3x3");
     let tracking_read = row
         .tracking_type
         .as_deref()
@@ -299,45 +468,47 @@ fn unread_filters(row: &SeasonsRewardsStats) -> bool {
         row.categories.is_some(),
         row.challenge_task_id.is_some(),
         row.chapter_index.is_some(),
-        row.crafting_categories.is_some(),
+        row.crafting_categories.is_some() && !craft,
         row.crafting_groups.is_some(),
-        row.crafting_type.is_some(),
-        row.creature_types.is_some(),
-        row.exclude_item_class.is_some(),
+        row.crafting_type.is_some()
+            && !(craft && row.crafting_type.as_deref() == Some(REFINING_CRAFT)),
+        row.creature_types.is_some() && !breach,
+        row.exclude_item_class.is_some() && !salvage,
         row.game_event_i_ds.is_some() && !game_event,
-        row.game_event_types.is_some(),
-        row.game_mode.is_some(),
-        row.game_mode_result.is_some(),
+        row.game_event_types.is_some() && !breach,
+        row.game_mode.is_some() && !kill && !arena_combat,
+        row.game_mode_result.is_some() && !arena,
+        other_arena,
         row.gatherable_ids.is_some() && !gather,
         row.ingredient_id.is_some(),
         row.ingredient_item_id.is_some(),
-        set(row.is_damage),
+        set(row.is_damage) && !arena_combat,
         set(row.is_debit),
         set(row.is_flawless),
-        set(row.is_healing),
+        set(row.is_healing) && !arena_combat,
         set(row.is_invasion),
-        set(row.is_killing_blow),
+        set(row.is_killing_blow) && !kills_players(row),
         row.is_mutated_expedition.is_some(),
         set(row.is_outpost_rush),
-        set(row.is_pvp),
+        set(row.is_pvp) && !quest && !arena_combat,
         row.is_war.is_some(),
-        row.item_class.is_some() && !craft,
+        row.item_class.is_some() && !craft && !gather,
         row.item_class_equipped_min_count.is_some(),
         row.item_gs.is_some(),
-        row.item_rarity.is_some(),
-        row.item_tier.is_some(),
-        row.item_type.is_some(),
+        row.item_rarity.is_some() && !fishing,
+        row.item_tier.is_some() && !craft,
+        row.item_type.is_some() && !(gather && row.item_type.as_deref() == Some(RESOURCE_ITEM)),
         row.level.is_some() && !level_read,
-        row.loot_tags.is_some() && !loot_tags_read,
+        row.loot_tags.is_some() && !kill,
         row.max_participants_on_dungeon_clear.is_some(),
         row.min_weight.is_some(),
-        set(row.must_win),
-        row.mutation_level.is_some(),
-        set(row.open_world_only),
-        row.poi_tags.is_some(),
+        set(row.must_win) && !win_read,
+        row.mutation_level.is_some() && row.stat_type != "CompleteExpedition",
+        set(row.open_world_only) && !kill,
+        row.poi_tags.is_some() && !kill,
         row.precision.is_some(),
         !quest_type_read,
-        row.reasons.is_some(),
+        row.reasons.is_some() && row.categorical_progression_ids.as_deref() != Some(PVP_EXPERIENCE),
         set(row.require_group),
         row.required_world_tag.is_some(),
         set(row.requires_pristine_group),
@@ -346,7 +517,7 @@ fn unread_filters(row: &SeasonsRewardsStats) -> bool {
         row.score.is_some(),
         row.song_difficulty.is_some(),
         row.song_rank.is_some(),
-        row.target_id.is_some() && !kill,
+        row.target_id.is_some() && !kill && !fishing,
         !tracking_read,
         row.tradeskills.is_some() && !gather,
         row.trading_categories.is_some(),
@@ -364,32 +535,66 @@ fn stat_kind(row: &SeasonsRewardsStats) -> StatKind {
         return StatKind::Unread;
     }
     let list = |cell: &Option<String>| list_of(cell.as_deref(), LIST_SEPARATOR);
-    let level = row
-        .level
-        .and_then(|level| u32::try_from(level).ok())
-        .unwrap_or_default();
+    let count = |cell: Option<i64>| {
+        cell.and_then(|value| u32::try_from(value).ok())
+            .unwrap_or_default()
+    };
+    let level = count(row.level);
+    if let Some(major) = breach_size(row).filter(|_| row.stat_type == "GameEvent") {
+        return StatKind::Breach { major };
+    }
     match row.stat_type.as_str() {
         "Kill" => StatKind::Kill {
-            categories: list(&row.vitals_categories)
-                .into_iter()
-                .chain(list(&row.loot_tags))
-                .collect(),
+            categories: list(&row.vitals_categories),
+            tags: list(&row.loot_tags),
             targets: list(&row.target_id),
             level,
             weapons: list(&row.weapon_mastery_ids),
+            places: list(&row.poi_tags),
+            mode: row.game_mode.clone(),
+            open_world: set(row.open_world_only),
         },
         "Gather" => StatKind::Gather {
             gatherables: list(&row.gatherable_ids),
             tradeskills: list(&row.tradeskills),
+            classes: list_of(row.item_class.as_deref(), CLASS_SEPARATOR),
+            tier: level,
             per_use: set(row.per_use),
         },
         "Craft" => StatKind::Craft {
             items: list(&row.result_item_id),
-            classes: list_of(row.item_class.as_deref(), '+'),
+            classes: list_of(row.item_class.as_deref(), CLASS_SEPARATOR),
+            tier: count(row.item_tier),
+            categories: list(&row.crafting_categories),
+            refining: row.crafting_type.is_some(),
+        },
+        "Salvage" => StatKind::Salvage {
+            tier: level,
+            without: list_of(row.exclude_item_class.as_deref(), CLASS_SEPARATOR),
+        },
+        "Fishing" => StatKind::Fishing {
+            targets: list(&row.target_id),
+            tier: level,
+            rarity: count(row.item_rarity),
         },
         "CompleteQuest" => StatKind::CompleteQuest {
             missions_only: row.quest_type.is_some(),
+            town_only: row.quest_type.as_deref() == Some(TOWN_QUEST),
+            pvp: set(row.is_pvp),
         },
+        "CompleteExpedition" => StatKind::CompleteExpedition {
+            mutation: count(row.mutation_level),
+        },
+        "CompleteArena" => StatKind::CompleteArena {
+            won: set(row.must_win),
+        },
+        "CompleteOutpostRush" => StatKind::CompleteOutpostRush {
+            won: set(row.must_win),
+        },
+        "CompleteDuel" => StatKind::CompleteDuel,
+        "CaptureFCP" => StatKind::CapturePoint,
+        "CompleteSong" => StatKind::CompleteSong,
+        "Combat" if row.game_mode.as_deref() == Some(ARENA_MODE) => StatKind::ArenaAmount,
         "CategoricalProgression" => StatKind::CategoricalProgression {
             progressions: list(&row.categorical_progression_ids),
             ranks: row.tracking_type.as_deref() == Some(RANKED_TRACKING),
@@ -460,6 +665,13 @@ impl SeasonCatalog {
                 ))
             })
             .collect();
+        let used_up: BTreeSet<String> = tables
+            .entitlement_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter(|row| set(row.is_consumable))
+            .map(|row| row.unique_tag_id.to_lowercase())
+            .collect();
         let rewards: Vec<SeasonReward> = tables
             .seasons_reward_data
             .iter()
@@ -481,18 +693,32 @@ impl SeasonCatalog {
                                 .is_some_and(|premium| premium.eq_ignore_ascii_case(&row.reward_id))
                     })
                     .map(|(level, _, _)| *level);
+                let mut entitlements = entitlements_of(row.entitlement_ids.as_deref(), |id| {
+                    used_up.contains(&id.to_lowercase())
+                });
+                let caches = caches_for_marks(&mut entitlements);
+                let item = row.item_id.clone().filter(|item| !item.is_empty());
+                let (item, quantity) = match (item, caches) {
+                    (None, caches) if caches > 0 => (Some(CHARM_CACHE.to_owned()), caches),
+                    (item, _) => (item, 1),
+                };
                 Some(SeasonReward {
                     id: row.reward_id.clone(),
                     crc: lowercase_crc32(&row.reward_id),
                     index: u16::try_from(row.reward_index).ok()?,
                     kind,
                     level,
-                    item: row.item_id.clone().filter(|item| !item.is_empty()),
+                    item,
+                    quantity,
                     experience: row
                         .seasons_xp
                         .and_then(|xp| u32::try_from(xp).ok())
                         .unwrap_or_default(),
-                    entitlements: row.entitlement_ids.clone().filter(|ids| !ids.is_empty()),
+                    entitlements,
+                    limit: row
+                        .limiting_entitlement_id
+                        .clone()
+                        .filter(|limit| !limit.is_empty()),
                 })
             })
             .collect();
@@ -711,36 +937,94 @@ mod tests {
         assert_eq!(
             stat_kind(&named),
             StatKind::Kill {
-                categories: vec!["Named".to_owned()],
+                categories: Vec::new(),
+                tags: vec!["Named".to_owned()],
                 targets: Vec::new(),
                 level: 60,
                 weapons: Vec::new(),
+                places: Vec::new(),
+                mode: None,
+                open_world: false,
             }
         );
-        // `KillLost65Nighthaven` asks for a place: not read here.
+        // `KillLost65Nighthaven` asks for a place.
         let mut placed = stat_row("Kill");
-        placed.poi_tags = Some("dunwood1".to_owned());
-        assert_eq!(stat_kind(&placed), StatKind::Unread);
-        // `RefineT5Resource`: the item tier is not read.
+        placed.poi_tags = Some("dunwood1,dunwood2".to_owned());
+        assert!(matches!(
+            stat_kind(&placed),
+            StatKind::Kill { places, .. } if places == ["dunwood1", "dunwood2"]
+        ));
+        // `KillingBlowInOutpostRush` is of players; a mob's last blow is not told apart.
+        let mut blow = stat_row("Kill");
+        blow.is_killing_blow = Some(true);
+        assert_eq!(stat_kind(&blow), StatKind::Unread);
+        blow.vitals_categories = Some("Player".to_owned());
+        assert!(matches!(stat_kind(&blow), StatKind::Kill { .. }));
         let mut refine = stat_row("Craft");
         refine.item_tier = Some(5);
-        assert_eq!(stat_kind(&refine), StatKind::Unread);
+        refine.crafting_type = Some("Refining".to_owned());
+        assert!(matches!(
+            stat_kind(&refine),
+            StatKind::Craft {
+                tier: 5,
+                refining: true,
+                ..
+            }
+        ));
+        let mut scored = stat_row("CompleteOutpostRush");
+        scored.score = Some(750);
+        assert_eq!(
+            stat_kind(&scored),
+            StatKind::Unread,
+            "the score is not read"
+        );
         let mut town = stat_row("CompleteQuest");
         town.quest_type = Some("CommunityGoal".to_owned());
-        assert_eq!(stat_kind(&town), StatKind::Unread);
+        assert_eq!(
+            stat_kind(&town),
+            StatKind::CompleteQuest {
+                missions_only: true,
+                town_only: true,
+                pvp: false,
+            }
+        );
         let mut mission = stat_row("CompleteQuest");
         mission.quest_type = Some("Mission".to_owned());
         assert_eq!(
             stat_kind(&mission),
             StatKind::CompleteQuest {
-                missions_only: true
+                missions_only: true,
+                town_only: false,
+                pvp: false,
             }
         );
         let mut level = stat_row("ObtainLevel");
         level.level = Some(70);
         level.is_permanent = Some(true);
         assert_eq!(stat_kind(&level), StatKind::ObtainLevel { level: 70 });
-        assert_eq!(stat_kind(&stat_row("CompleteSong")), StatKind::Unread);
+        assert_eq!(stat_kind(&stat_row("CompleteSong")), StatKind::CompleteSong);
+        let mut rare = stat_row("Fishing");
+        rare.level = Some(2);
+        rare.item_rarity = Some(1);
+        rare.per_use = Some(true);
+        assert_eq!(
+            stat_kind(&rare),
+            StatKind::Fishing {
+                targets: Vec::new(),
+                tier: 2,
+                rarity: 1,
+            }
+        );
+        let mut treasure = stat_row("Fishing");
+        treasure.target_id = Some("FishingTreasureChestT3,FishingTreasureBootT2".to_owned());
+        assert!(matches!(
+            stat_kind(&treasure),
+            StatKind::Fishing { targets, tier: 0, rarity: 0 } if targets.len() == 2
+        ));
+        let mut pounds = stat_row("Fishing");
+        pounds.precision = Some(2);
+        assert_eq!(stat_kind(&pounds), StatKind::Unread, "no weight is counted");
+        assert_eq!(stat_kind(&stat_row("Trade")), StatKind::Unread);
     }
 
     #[test]
@@ -766,8 +1050,33 @@ mod tests {
             StatKind::Unread,
             "event types are not read"
         );
+        typed.game_event_types = Some("Darkness".to_owned());
+        typed.creature_types = Some("DarknessMajor,DarknessMajor+,Myrkgard".to_owned());
+        assert_eq!(stat_kind(&typed), StatKind::Breach { major: true });
         let mut kill = stat_row("Kill");
         kill.game_event_i_ds = Some("CaptureTheFlag_T4".to_owned());
         assert_eq!(stat_kind(&kill), StatKind::Unread);
+    }
+
+    #[test]
+    fn the_store_currency_becomes_charm_caches() {
+        let of = |cell: &str| entitlements_of(Some(cell), |id| id.ends_with("_dye"));
+        let mut marks = of("Marks of Fortune:1000");
+        assert_eq!(caches_for_marks(&mut marks), 2);
+        assert!(marks.is_empty());
+        assert_eq!(caches_for_marks(&mut of("Marks of Fortune:500")), 1);
+        let mut dyes = of("angelicsatin_dye:5,Ent_Emote_ThumbsDown");
+        assert_eq!(caches_for_marks(&mut dyes), 0);
+        let read: Vec<(&str, u32, bool)> = dyes
+            .iter()
+            .map(|got| (got.id.as_str(), got.amount, got.consumable))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("angelicsatin_dye", 5, true),
+                ("Ent_Emote_ThumbsDown", 1, false)
+            ]
+        );
     }
 }

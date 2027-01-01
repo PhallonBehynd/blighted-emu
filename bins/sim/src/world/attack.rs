@@ -3745,6 +3745,18 @@ impl SimWorld {
                 ..nw_content::meta_achievements::KillOf::default()
             }),
         );
+        let content = Arc::clone(&self.content);
+        let level = self
+            .world
+            .get::<Player>(victim)
+            .map_or(0, |player| content.progression.level_of(player.experience));
+        let weapon = self
+            .world
+            .get::<Player>(killer)
+            .and_then(|player| player.gear.as_ref()?.main_weapon())
+            .and_then(|(item, _)| content.kill_rewards.weapon_mastery(item));
+        let of_player = [nw_content::seasons::PLAYER_CATEGORY.to_owned()];
+        self.season_kill(killer, ("", &of_player, &[]), level, weapon);
     }
 
     /// The death recap of player `target` (`entity`), who died by `killer`, of the damage of

@@ -1305,6 +1305,7 @@ impl SimWorld {
                 "song finished"
             );
         }
+        self.season_did(number, super::seasons::SeasonEvent::SongDone);
         let mut events = vec![song.completion_event.clone()];
         if let Some((index, grade)) = grade {
             events.extend(grade.event.clone());

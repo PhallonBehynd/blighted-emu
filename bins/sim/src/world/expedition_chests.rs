@@ -159,6 +159,29 @@ fn cards(
         (ABANDONED_ROW, own)
     };
     let id = |card: usize| dynamic_ref(namespace, index * CARDS_PER_CHEST + card);
+    standing_cards(&id, row, pictures, (chest.position, half_yaw))
+}
+
+/// The open chest that takes the place of a locked one at `place` (position, half its yaw): the
+/// chest itself (its gatherable state is component [`OPEN_CHEST_PARTS`].1), then its pictures.
+/// `id` gives the id of each.
+pub(super) fn open_chest(
+    id: &dyn Fn(usize) -> [u8; RAW_ID_LEN],
+    place: ([f32; 3], f32),
+) -> Vec<([u8; RAW_ID_LEN], Vec<BundleMember>)> {
+    standing_cards(id, ANCIENT_ROW, ANCIENT_PICTURES.to_vec(), place)
+}
+
+/// The components of an [`open_chest`]'s position and gatherable states.
+pub(super) const OPEN_CHEST_PARTS: (u64, u64) = (POSITION, GATHERABLE);
+
+/// The world's own chest with variant `row` and `pictures` at a place.
+fn standing_cards(
+    id: &dyn Fn(usize) -> [u8; RAW_ID_LEN],
+    row: u8,
+    pictures: Vec<[u8; 16]>,
+    (position, half_yaw): ([f32; 3], f32),
+) -> Vec<([u8; RAW_ID_LEN], Vec<BundleMember>)> {
     let itself = vec![
         card(OPEN_CHEST, id(0)),
         recorded(
@@ -166,14 +189,14 @@ fn cards(
             VARIATION_TYPE_INDEX,
             [&VARIATION_HEAD[..], &[row]].concat(),
         ),
-        place_member(POSITION, chest.position, half_yaw),
+        place_member(POSITION, position, half_yaw),
         gatherable_member(GATHERABLE, HEALTHY_GATHERABLE),
     ];
     let mut all = vec![(id(0), itself)];
     for (picture, asset) in (1..CARDS_PER_CHEST).zip(pictures) {
         let members = vec![
             card(asset, id(picture)),
-            place_member(PICTURE_POSITION, chest.position, half_yaw),
+            place_member(PICTURE_POSITION, position, half_yaw),
         ];
         all.push((id(picture), members));
     }

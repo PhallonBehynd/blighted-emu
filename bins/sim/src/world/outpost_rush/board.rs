@@ -656,6 +656,9 @@ impl SimWorld {
             board.note_hit(attacker, target, now_ms);
         }
         self.note_board_stat(attacker, slot, amount);
+        if slot == stat::DAMAGE_TO_PLAYERS {
+            self.season_arena_amount(attacker, amount);
+        }
     }
 
     /// A heal of `amount` by `healer` on `target` in an Outpost Rush or arena match:
@@ -672,6 +675,15 @@ impl SimWorld {
             return;
         };
         self.note_board_stat(healer, slot, amount);
+        self.season_arena_amount(healer, amount);
+    }
+
+    /// Participant `number` dealt or healed `amount`: its season counts it in an arena match.
+    fn season_arena_amount(&mut self, number: u64, amount: u32) {
+        if self.arena_matches.outpost_rush.is_none() {
+            let done = crate::world::seasons::SeasonEvent::ArenaAmount { amount };
+            self.season_did(number, done);
+        }
     }
 
     /// A block of participant `blocker` stopped `amount` of damage.

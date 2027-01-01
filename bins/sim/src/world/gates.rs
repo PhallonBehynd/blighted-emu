@@ -85,6 +85,7 @@ use super::dungeon_script::DungeonRun;
 use super::effect_areas::yaw_place;
 use super::encounter_roots::object_hits::OBJECT_BODY;
 use super::encounter_roots::{card, place_member};
+use super::expedition_chests::{OPEN_CHEST_PARTS, open_chest};
 use super::gathering::GATHER_REACH_M;
 use super::level_scripts::{AreaFights, NEED_THROWN_ITEMS, Roster, ScriptEvent, ScriptRun};
 use super::teleport_pads::{Arrival, arrival_of};
@@ -201,6 +202,14 @@ pub(super) enum GateChange {
     Creature {
         /// The gate's index in its level.
         gate: usize,
+    },
+    /// The open chest stands in the place of gate `gate`: its cards, itself first, then its
+    /// pictures.
+    OpenChest {
+        /// The gate's index in its level.
+        gate: usize,
+        /// The id and the members of each.
+        cards: Vec<ChestCard>,
     },
     /// Gate `gate`'s slot stops.
     Remove {
@@ -335,7 +344,17 @@ struct LiveGate {
     areas: Option<GateAreas>,
     /// Where it takes the player who uses it ([`super::teleport_pads`]).
     pad: Option<Arrival>,
+    /// What the ids of the open chest are made from that takes its place at the unlock
+    /// ([`LOCKED_CHESTS`]).
+    chest_ids: (u64, usize),
+    /// The locked chest that it was, while the open one stands in its place.
+    was_locked: Option<Box<Gate>>,
+    /// The slot keys of the open chest's pictures.
+    pictures: Vec<u64>,
 }
+
+/// A card of an open chest: its id and its members.
+type ChestCard = ([u8; RAW_ID_LEN], Vec<BundleMember>);
 
 /// the open effect areas of a gate's slice
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,6 +365,60 @@ struct GateAreas {
     state: u8,
     /// [`LiveGate::came`] of the gate that they are of
     came: u32,
+}
+
+/// The objects that come into the world locked and whose use part starts switched off in their
+/// slice, by slice file: the component of that part (the one their gatherable controller names)
+/// and of their "Locked" part, which shows only the name (read 2026-12-31). The unlock switches
+/// the first on and the second off. The level data names the "Locked" part of the shrine instead,
+/// the first one in its slice.
+const OPENED_PARTS: [(&str, u64, Option<u64>); 6] = [
+    ("dungeon_everfall_00_azoth_shrine", 6, Some(3)),
+    ("dungeon_shattermtn00_relic_statue", 3, None),
+    ("dungeon_cutlasskeys00_explosives", 3, None),
+    ("dungeon_cutlasskeys00_spring", 3, None),
+    ("dungeon_cutlasskeys00_waterstatue", 3, None),
+    ("interactobject_gatherable_orbgatekey", 3, None),
+];
+
+/// The locked chests, by slice file. The client never leaves the "Locked" part of such a slice:
+/// neither a healthy state nor the switches of both parts bring its action, also for a player who
+/// comes near afterwards (key chest of the Starstone Barrows, seen in the game 2026-12-31; the
+/// chests of Amrine, 2026-12-26). So the unlock puts the world's own chest in its place
+/// ([`open_chest`]), with the gatherable of the locked one.
+const LOCKED_CHESTS: [&str; 9] = [
+    "dungeon_everfal00_chest_obelisk_key",
+    "dungeon_shattermtn00_chest_cellar_key",
+    "dungeon_cutlasskeys00_chest_fuse",
+    "dungeon_mutation_treasure_chest_00",
+    "dungeon_mutation_treasure_chest_01",
+    "dungeon_mutation_treasure_chest_02",
+    "dungeon_mutation_treasure_chest_03",
+    "dungeon_mutation_treasure_chest_04",
+    "dungeon_mutation_treasure_chest_05",
+];
+/// The ids of the open chests differ from those of the level's gates by this.
+const OPEN_CHEST_NAMESPACE: u64 = 0x6f70_656e_6564;
+/// The cards of one open chest, at most.
+const CARDS_PER_OPEN_CHEST: usize = 8;
+
+/// The file name of slice `slice`, in small letters and without its ending.
+fn slice_file(slice: &str) -> String {
+    let slice = slice.to_lowercase();
+    let file = slice.rsplit(['/', '\\']).next().unwrap_or(&slice);
+    file.strip_suffix(".dynamicslice")
+        .unwrap_or(file)
+        .to_owned()
+}
+
+/// The use part of slice `slice` that its unlock switches on, and the one that it switches off
+/// ([`OPENED_PARTS`]).
+fn opened_part(slice: &str) -> Option<(u64, Option<u64>)> {
+    let file = slice_file(slice);
+    OPENED_PARTS
+        .iter()
+        .find(|(known, _, _)| *known == file)
+        .map(|(_, component, locked)| (*component, *locked))
 }
 
 /// The gatherable state member of component `component`.
@@ -451,7 +524,9 @@ fn state_of(name: Name) -> Option<u8> {
 
 impl LiveGate {
     /// The gate `def`, not in the world yet and without an id.
-    fn of(def: Gate, uses: &dyn Fn(&str) -> Option<PartUse>) -> Self {
+    fn of(mut def: Gate, uses: &dyn Fn(&str) -> Option<PartUse>) -> Self {
+        let opened = opened_part(&def.slice);
+        def.interact_component = opened.map(|(part, _)| part).or(def.interact_component);
         Self {
             name: lowercase_crc32(&def.name),
             part_names: def
@@ -482,6 +557,9 @@ impl LiveGate {
             came: 0,
             areas: None,
             pad: None,
+            chest_ids: (0, 0),
+            was_locked: None,
+            pictures: Vec::new(),
             def,
         }
     }
@@ -516,6 +594,46 @@ impl LiveGate {
             WHOLE
         } else {
             self.part_names[part]
+        }
+    }
+
+    /// The open chest takes the place of this locked one ([`LOCKED_CHESTS`]), healthy: its cards,
+    /// itself first. `None` for another gate.
+    fn open_in_place(&mut self) -> Option<Vec<ChestCard>> {
+        let file = slice_file(&self.def.slice);
+        if self.was_locked.is_some() || !LOCKED_CHESTS.contains(&file.as_str()) {
+            return None;
+        }
+        self.was_locked = Some(Box::new(self.def.clone()));
+        let (namespace, index) = self.chest_ids;
+        let id = |card: usize| {
+            dynamic_ref(
+                namespace ^ OPEN_CHEST_NAMESPACE,
+                index * CARDS_PER_OPEN_CHEST + card,
+            )
+        };
+        let half_yaw = self.def.yaw_deg.to_radians() * HALF;
+        let cards = open_chest(&id, (self.def.position, half_yaw));
+        self.gde_ref = id(0);
+        self.came += 1;
+        let (place, gatherable) = OPEN_CHEST_PARTS;
+        self.def.position_component = Some(place);
+        self.def.interact_component = None;
+        self.def.timelines.clear();
+        self.due.clear();
+        for part in &mut self.def.parts {
+            part.component = gatherable;
+            part.plays.clear();
+            part.use_plays.clear();
+        }
+        Some(cards)
+    }
+
+    /// It is the locked chest of its level again, before it comes back.
+    fn lock_again(&mut self) {
+        if let Some(def) = self.was_locked.take() {
+            self.def = *def;
+            self.gde_ref = dynamic_ref(self.chest_ids.0, self.chest_ids.1);
         }
     }
 
@@ -650,6 +768,24 @@ impl LiveGate {
                 does: DueAct::Start { every_s, resumes },
             }
         }));
+        if let Some((_, locked)) = opened_part(&self.def.slice) {
+            let switched = |on| InteractState {
+                enabled: Some(on),
+                has_interactors: None,
+            };
+            if let (Some(component), true) = (
+                locked,
+                from == LOCKED_GATHERABLE || state == LOCKED_GATHERABLE,
+            ) {
+                members.push(BundleMember {
+                    component,
+                    state: MemberState::Interact(switched(state == LOCKED_GATHERABLE)),
+                });
+            }
+            if from == HEALTHY_GATHERABLE || state == HEALTHY_GATHERABLE {
+                members.extend(self.interact(switched(state == HEALTHY_GATHERABLE)));
+            }
+        }
         members.extend(self.run_timelines(now_ms));
         Some(members)
     }
@@ -1057,6 +1193,7 @@ impl LevelGates {
             .enumerate()
             .map(|(index, gate)| LiveGate {
                 gde_ref: dynamic_ref(namespace, index),
+                chest_ids: (namespace, index),
                 pad: arrival_of(&level.script_slice, &gate.name),
                 ..LiveGate::of(gate.clone(), uses)
             })
@@ -1145,7 +1282,11 @@ impl LevelGates {
 
     /// The slot keys of every gate in the world.
     pub(super) fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
-        self.gates.iter().filter_map(|live| live.number)
+        let of = |live: &LiveGate| {
+            let pictures = live.pictures.clone();
+            live.number.into_iter().chain(pictures)
+        };
+        self.gates.iter().flat_map(of)
     }
 
     /// The `GdeRef` and place of gate `gate`.
@@ -1169,6 +1310,15 @@ impl LevelGates {
             .into_iter()
             .any(|place| position(place).horizontal_distance(at) <= reach_m);
         live.number.filter(|_| near)
+    }
+
+    /// The CRC-32 of the gatherable that the open chest with `GdeRef` `gde_ref` holds, which took
+    /// the place of a locked one ([`LOCKED_CHESTS`]); `None` for another object.
+    pub(super) fn held_by_open_chest(&self, gde_ref: &[u8; RAW_ID_LEN]) -> Option<u32> {
+        let live = self.gates.iter().find(|live| live.gde_ref == *gde_ref)?;
+        live.was_locked.as_ref()?;
+        let part = live.def.parts.first()?;
+        part.gatherable.as_deref().map(lowercase_crc32)
     }
 
     /// Whether the gate of slot key `number` is a gathering node.
@@ -1545,6 +1695,7 @@ impl LevelGates {
                 }
                 match *action {
                     LevelAction::Spawn { state, slice, .. } if !live.present => {
+                        live.lock_again();
                         let given = slice.and_then(|asset| {
                             self.slices.iter().find(|given| given.def.asset == asset)
                         });
@@ -1574,9 +1725,18 @@ impl LevelGates {
                         let Some(state) = state_of(state) else {
                             continue;
                         };
+                        let was_locked = live.present && live.state() == LOCKED_GATHERABLE;
                         for part in live.parts_of(child) {
                             let members = live.set(part, state, now_ms);
                             change(&mut changes, gate, members.unwrap_or_default());
+                        }
+                        if was_locked
+                            && live.state() == HEALTHY_GATHERABLE
+                            && let Some(cards) = live.open_in_place()
+                        {
+                            tracing::info!(chest = live.def.name, "an open chest takes its place");
+                            changes.push(GateChange::Remove { gate });
+                            changes.push(GateChange::OpenChest { gate, cards });
                         }
                     }
                     LevelAction::SetUsable { on, .. } if live.usable != on => {
@@ -2227,8 +2387,26 @@ impl SimWorld {
                         );
                     }
                 }
+                GateChange::OpenChest { gate, cards } => {
+                    let position = gates.gates[gate].position();
+                    let place = |(gde_ref, members): ChestCard| {
+                        self.stations.place_camp(|_| Station {
+                            gde_ref,
+                            position,
+                            station_type: String::new(),
+                            name: Vec::new(),
+                            members,
+                        })
+                    };
+                    let mut numbers = cards.into_iter().map(place);
+                    let itself = numbers.next();
+                    let pictures = numbers.collect();
+                    gates.set_number(gate, itself);
+                    gates.gates[gate].pictures = pictures;
+                }
                 GateChange::Remove { gate } => {
-                    if let Some(number) = gates.number(gate) {
+                    let pictures = std::mem::take(&mut gates.gates[gate].pictures);
+                    for number in gates.number(gate).into_iter().chain(pictures) {
                         self.stations.remove_camp(number);
                     }
                     gates.set_number(gate, None);
@@ -2837,6 +3015,116 @@ pub(in crate::world) mod tests {
             Some(DEPLETED_GATHERABLE)
         );
         assert_eq!(gates.switch_at(&gde_ref, position, REACH_M), None, "used");
+    }
+
+    /// The shrine of the Starstone Barrows comes locked, with its use part switched off: its
+    /// unlock switches that part on and the "Locked" one off, and its use switches it off again.
+    #[test]
+    fn an_unlock_switches_the_use_part_of_a_locked_object_on() {
+        const USE_PART: u64 = 6;
+        const LOCKED_PART: u64 = 3;
+        let mut shrine = gate("ObeliskAzothShrine@0", [10.0, 20.0, 30.0]);
+        shrine.slice =
+            "slices/dungeon/everfall/dungeon_everfall_00_azoth_shrine.dynamicslice".to_owned();
+        shrine.interact_component = Some(LOCKED_PART);
+        let plain = gate("Plain@0", [10.0, 20.0, 30.0]);
+        let switched = |def: &Gate, states: &[u8]| {
+            let mut live = LiveGate::of(def.clone(), &|_| None);
+            live.spawn(Some(LOCKED_GATHERABLE));
+            let mut members = Vec::new();
+            for state in states {
+                members = live.set(0, *state, NOW).expect("a change");
+            }
+            let of = |member: &BundleMember| match &member.state {
+                MemberState::Interact(state) => Some((member.component, state.enabled)),
+                _ => None,
+            };
+            members.iter().filter_map(of).collect::<Vec<_>>()
+        };
+        let (open, used) = (HEALTHY_GATHERABLE, DEPLETED_GATHERABLE);
+        assert_eq!(
+            switched(&shrine, &[open]),
+            [(LOCKED_PART, Some(false)), (USE_PART, Some(true))]
+        );
+        assert_eq!(switched(&shrine, &[open, used]), [(USE_PART, Some(false))]);
+        assert_eq!(switched(&plain, &[open]), []);
+    }
+
+    /// The client never leaves the "Locked" part of a key chest (2026-12-31), so the unlock puts
+    /// an open chest in its place: a new id, usable, and its use changes the open chest's own
+    /// gatherable state. When the level brings it again, it is the locked one.
+    #[test]
+    fn an_open_chest_takes_the_place_of_a_locked_one() {
+        let mut chest = gate("ObeliskKey@0", [10.0, 20.0, 30.0]);
+        chest.slice =
+            "slices/dungeon/everfall/dungeon_everfal00_chest_obelisk_key.dynamicslice".to_owned();
+        let mut live = LiveGate {
+            gde_ref: dynamic_ref(7, 2),
+            chest_ids: (7, 2),
+            ..LiveGate::of(chest.clone(), &|_| None)
+        };
+        let locked = live.gde_ref;
+        live.spawn(Some(LOCKED_GATHERABLE));
+        assert_eq!(live.usable_part(live.position()), None);
+        live.set(0, HEALTHY_GATHERABLE, NOW).expect("a change");
+        let cards = live.open_in_place().expect("an open chest");
+        assert!(cards.len() > 1, "it has pictures");
+        assert_eq!(cards[0].0, live.gde_ref);
+        assert_ne!(live.gde_ref, locked);
+        assert_eq!(live.usable_part(live.position()), Some(0));
+        assert_eq!(
+            live.used(0, NOW),
+            Some(vec![gatherable_member(
+                OPEN_CHEST_PARTS.1,
+                DEPLETED_GATHERABLE
+            )])
+        );
+        assert_eq!(live.open_in_place(), None);
+        live.lock_again();
+        assert_eq!((live.gde_ref, &live.def), (locked, &chest));
+        let mut plain = LiveGate::of(gate("Plain@0", [0.0; 3]), &|_| None);
+        assert_eq!(plain.open_in_place(), None);
+    }
+
+    /// The whole way of the key chest: the script unlocks it, the open chest comes under its
+    /// slot, and a gather of it is one of the key's gatherable, not of the world's own chest
+    /// (seen in the game 2026-12-31: a sword instead of the obelisk key).
+    #[test]
+    fn the_script_unlock_brings_an_open_chest_with_the_key() {
+        const KEY: &str = "DungeonEverfall00_ChestObeliskKey";
+        const NUMBER: u64 = 42;
+        let mut chest = gate("ObeliskKey", [10.0, 20.0, 30.0]);
+        chest.slice =
+            "slices/dungeon/everfall/dungeon_everfal00_chest_obelisk_key.dynamicslice".to_owned();
+        chest.parts[0].first = LOCKED_GATHERABLE;
+        chest.parts[0].gatherable = Some(KEY.to_owned());
+        let at = position(chest.position);
+        let level = GateLevel {
+            gates: vec![chest],
+            ..level()
+        };
+        let (mut gates, _) = closed(&level);
+        let (locked, _) = gates.identity(0).expect("the chest");
+        assert_eq!(gates.held_by_open_chest(&locked), None);
+        let unlock = LevelAction::SetState {
+            object: lowercase_crc32("ObeliskKey"),
+            child: WHOLE,
+            state: HEALTHY,
+        };
+        let changes = gates.act(&[(0, unlock)], NOW);
+        let [
+            ..,
+            GateChange::Remove { gate: 0 },
+            GateChange::OpenChest { gate: 0, cards },
+        ] = changes.as_slice()
+        else {
+            panic!("the open chest takes its place: {changes:?}");
+        };
+        let open = cards[0].0;
+        gates.set_number(0, Some(NUMBER));
+        assert_eq!(gates.switch_at(&open, at, 3.0), Some(NUMBER));
+        assert_eq!(gates.switch_at(&locked, at, 3.0), None);
+        assert_eq!(gates.held_by_open_chest(&open), Some(lowercase_crc32(KEY)));
     }
 
     /// The retail lever pull (`CATACOMBS2` 431.572 to 436.938 s): the lever (one timeline)

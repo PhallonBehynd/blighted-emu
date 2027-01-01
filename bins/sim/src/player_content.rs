@@ -2466,7 +2466,12 @@ impl PlayerContent {
             quest_volumes: Vec::new(),
             territory_map: crate::territory_map::TerritoryMap::default(),
             zone_plots: zone_plots(level),
-            stations: level.stations.clone(),
+            stations: level
+                .stations
+                .iter()
+                .cloned()
+                .chain(nw_world::stations::placed_quest_tables(&level.capitals))
+                .collect(),
             structure_costs: StructureCosts::from_tables(tables),
             camps: CampRules::from_tables(tables),
             camp_slices: CampSlices::default(),

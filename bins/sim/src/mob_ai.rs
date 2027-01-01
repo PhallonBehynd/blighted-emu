@@ -2307,6 +2307,8 @@ struct MindState {
     held_things: Vec<ClipThing>,
     /// those whose clip or move ended since its last step
     let_go: Vec<[u8; ASSET_ID_LEN]>,
+    /// The encounter events its tree sent between two steps ([`TreeMind::apply_between`]).
+    late_events: Vec<NameId>,
     /// How many actions opened damage windows: the number of the swing of its windows.
     swings: u32,
     /// The swing of the action it plays.
@@ -5392,6 +5394,7 @@ impl TreeMind {
                 windows: Vec::new(),
                 held_things: Vec::new(),
                 let_go: Vec::new(),
+                late_events: Vec::new(),
                 swings: 0,
                 open_swing: None,
                 homing: Vec::new(),
@@ -6062,7 +6065,7 @@ impl TreeMind {
                     }
                 }
             }
-            self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
+            self.apply_between(ai, at, now_ms, out);
         }
         self.follow_effects(ai, now_ms, held);
         self.guard_step(ai, now_ms, held);
@@ -6143,7 +6146,7 @@ impl TreeMind {
             self.brain
                 .engine_action(&ai.runtime, &view, action, &mut out);
         }
-        self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
+        self.apply_between(ai, at, now_ms, out);
         self.end_effects(ai, |of| matches!(of, MoveOf::Tree { waited: false, .. }));
         self.state.stop_moving();
         self.state.end_attack(now_ms);
@@ -6712,7 +6715,7 @@ impl TreeMind {
         };
         if joined {
             self.state.next_tick_ms = 0;
-            self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
+            self.apply_between(ai, at, now_ms, out);
         }
     }
 
@@ -6840,7 +6843,7 @@ impl TreeMind {
         let mut out = Vec::new();
         let view = self.state.view(ai, at, now_ms, passive);
         self.brain.interrupt(&ai.runtime, &view, &mut out);
-        self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
+        self.apply_between(ai, at, now_ms, out);
     }
 
     /// It stands up from death's door.
@@ -7188,7 +7191,36 @@ impl TreeMind {
                     .engine_action_end(&ai.runtime, &view, action, &mut out);
             }
         }
-        self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
+        self.apply_between(ai, at, now_ms, out);
+    }
+
+    /// Applies `out`, the commands of an action that starts or ends between two steps (a hit's
+    /// reaction). Its encounter events go out with the next step. Bug before: they were lost.
+    /// Isabella of the Dynasty Shipyard was hit in her change to the second stage, so her
+    /// `Phase2_Transition_Complete` never came and she played the change again and again
+    /// (test server 2026-12-27 22:25:56 UTC).
+    fn apply_between(&mut self, ai: &MobAi, at: Position, now_ms: u64, out: Vec<Command>) {
+        let mut thought = Thought::default();
+        self.apply(ai, at, now_ms, out, &mut thought, Others::NONE);
+        self.state.late_events.append(&mut thought.encounter_events);
+    }
+
+    /// The engine's actions no longer change `tags` ([`Brain::keep_tags`]).
+    pub fn keep_tags(&mut self, tags: &[NameId]) {
+        self.brain.keep_tags(tags);
+    }
+
+    /// The sim changes the mob's tag from the first of `tags` to the second
+    /// ([`Brain::change_tag`]).
+    pub fn change_tag(&mut self, ai: &MobAi, at: Position, now_ms: u64, tags: (NameId, NameId)) {
+        let passive = self.passive(ai);
+        let mut out = Vec::new();
+        {
+            let view = self.state.view(ai, at, now_ms, passive);
+            self.brain.change_tag(&ai.runtime, &view, tags, &mut out);
+        }
+        self.apply_between(ai, at, now_ms, out);
+        self.state.next_tick_ms = 0;
     }
 
     /// Whether the fall `death` of the mob waits for the end of the fragment that plays: its
@@ -7324,6 +7356,7 @@ impl TreeMind {
         let now_ms = around.now_ms;
         let mut thought = Thought {
             let_go: std::mem::take(&mut self.state.let_go),
+            encounter_events: std::mem::take(&mut self.state.late_events),
             ..Thought::default()
         };
         self.state.worn.settle(now_ms);

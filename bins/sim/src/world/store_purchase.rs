@@ -37,6 +37,7 @@ use std::time::Duration;
 use bevy_ecs::prelude::Entity;
 use nw_bus::{AccountBalances, AdminReply};
 use nw_common::time::iso8601_millis;
+use nw_content::seasons::SeasonReward;
 use nw_content::store::EntitlementIndexes;
 use nw_db::{
     AccountConsumable, AccountEntitlement, DbError, PgPool, Purchase, RenameOrder, Wallet,
@@ -137,6 +138,13 @@ pub enum GrantKind {
     /// Gives the account the entitlement of a reward track reward, for nothing: no store call of
     /// the client, so it gets only its new entitlement state.
     Reward,
+    /// Gives the account an entitlement of a season reward, for nothing, as [`Self::Reward`].
+    Season {
+        /// The reward's `RewardIndex`.
+        index: u16,
+        /// How many of a consumable; `None` for a durable entitlement.
+        amount: Option<u32>,
+    },
     /// Spends one status effect token (5818); the player then holds `effect`.
     StatusEffectToken {
         /// The `StatusID` the token starts.
@@ -192,6 +200,13 @@ pub enum GrantAnswer {
     Token(Result<Purchase<AccountConsumable>, DbError>),
     /// The entitlement of a reward track reward.
     Reward(Result<Purchase, DbError>),
+    /// The entitlement of the season reward of index `index`.
+    Season {
+        /// The reward's `RewardIndex`.
+        index: u16,
+        /// What the account holds of a consumable now; `None` for a durable entitlement.
+        answer: Result<Option<AccountConsumable>, DbError>,
+    },
     /// The token use of a barber change: the tokens left, or `None` when the account held none.
     Barber(Result<Option<AccountConsumable>, DbError>),
     /// The use of a status effect token: the tokens left, or `None` when the account held none.
@@ -213,6 +228,7 @@ impl GrantKind {
                 ANSWER_AFTER
             }
             Self::Reward
+            | Self::Season { .. }
             | Self::StatusEffectToken { .. }
             | Self::Spend { .. }
             | Self::Gift { .. } => Duration::ZERO,
@@ -269,6 +285,29 @@ impl StoreGrant {
             GrantKind::Reward => GrantAnswer::Reward(
                 buy_entitlement(global, self.account, &self.entitlement, price).await,
             ),
+            GrantKind::Season { index, amount } => {
+                let (index, account) = (*index, self.account);
+                let answer = match amount {
+                    Some(amount) => buy_consumable(
+                        global,
+                        account,
+                        &self.entitlement,
+                        i64::from(*amount),
+                        price,
+                    )
+                    .await
+                    .map(|bought| match bought {
+                        Purchase::Bought { held, .. } | Purchase::AlreadyHeld { held, .. } => {
+                            Some(held)
+                        }
+                        Purchase::TooPoor { .. } => None,
+                    }),
+                    None => buy_entitlement(global, account, &self.entitlement, price)
+                        .await
+                        .map(|_| None),
+                };
+                GrantAnswer::Season { index, answer }
+            }
             GrantKind::Token { amount } => GrantAnswer::Token(
                 buy_consumable(
                     global,
@@ -436,18 +475,27 @@ fn wallet_record(wallet: Wallet) -> EntitlementRecord {
 /// `balances` (Observed, retail states of `mount-menu-buying-all-store-horses`: the expansion's
 /// bit, a bit per store mount, `Marks of Fortune` 13000, `Transmog_Token` 0 and each boost token
 /// with its count). The client reads its owned entitlements and its Marks of Fortune from it.
+/// Each limit of `season_rewards` has its bit too: without it the client shows the reward as
+/// claimed on the account and offers no claim (a count of one in the balances does not do, seen
+/// in the real client 2026-12-31); the redeem words tell what was claimed.
 pub(super) fn entitlement_state(
     version: u64,
     store: &StoreTable,
     indexes: &EntitlementIndexes,
     owned: &BTreeSet<String>,
     balances: &AccountBalances,
+    season_rewards: &[SeasonReward],
 ) -> EntitlementState {
     let bits = store
         .held_by_all
         .iter()
         .map(|held| held.entitlement.as_str())
         .chain(owned.iter().map(String::as_str))
+        .chain(
+            season_rewards
+                .iter()
+                .filter_map(|reward| reward.limit.as_deref()),
+        )
         .filter_map(|entitlement| indexes.index_of(entitlement));
     let amounts = [
         (STORE_CURRENCY, balances.marks),
@@ -668,6 +716,10 @@ impl SimWorld {
                 self.reward_entitlement_given(grant, answer);
                 false
             }
+            GrantAnswer::Season { index, answer } => {
+                self.season_entitlement_given(grant, index, answer);
+                false
+            }
             GrantAnswer::Token(answer) => {
                 self.token_granted(grant, answer);
                 false
@@ -762,6 +814,69 @@ impl SimWorld {
             transaction: self.next_transaction(),
         };
         self.economy.grants.push(grant);
+    }
+
+    /// The account of player `number` gets `entitlement` of the season reward of index `index`
+    /// for nothing: the loop writes it, and the client hears of it once it is saved
+    /// ([`Self::season_entitlement_given`]).
+    pub(super) fn grant_season_entitlement(
+        &mut self,
+        number: u64,
+        entitlement: nw_content::seasons::SeasonEntitlement,
+        index: u16,
+    ) {
+        let Some(account) = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get::<Player>(entity))
+            .map(|player| player.account)
+        else {
+            return;
+        };
+        let grant = StoreGrant {
+            number,
+            account,
+            entitlement: entitlement.id,
+            price: NO_PRICE,
+            kind: GrantKind::Season {
+                index,
+                amount: entitlement.consumable.then_some(entitlement.amount),
+            },
+            header: FacetHeader::of(component::ENTITLEMENT, number),
+            request: [0; RAW_ID_LEN],
+            transaction: self.next_transaction(),
+        };
+        self.economy.grants.push(grant);
+    }
+
+    /// The loop saved the season entitlement of `grant`, or not (`answer`: what the account holds
+    /// of a consumable): the player holds it and its client gets the entitlement state again; a
+    /// reward that was not saved can be taken again.
+    fn season_entitlement_given(
+        &mut self,
+        grant: &StoreGrant,
+        index: u16,
+        answer: Result<Option<AccountConsumable>, DbError>,
+    ) {
+        match answer {
+            Ok(held) => {
+                if let Some(mut player) = self
+                    .player_by_number(grant.number)
+                    .and_then(|entity| self.world.get_mut::<Player>(entity))
+                {
+                    match held {
+                        Some(held) => player.consumable_changed(&held),
+                        None => {
+                            player.entitlements.insert(grant.entitlement.clone());
+                            player.entitlements_changed = true;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, account = %grant.account, entitlement = grant.entitlement, index, "season entitlement not given");
+                self.season_reward_failed(grant.number, index);
+            }
+        }
     }
 
     /// The loop saved the reward entitlement of `grant` (`answer`): the player, if it is still on
@@ -1106,6 +1221,33 @@ mod tests {
     use super::*;
 
     /// The barbershop's window stayed open after an answer that came at once (2026-12-28).
+    #[test]
+    fn an_account_holds_each_season_reward_limit() {
+        let reward = |limit: Option<&str>| SeasonReward {
+            id: "S10_BattlePass_Free_97".to_owned(),
+            crc: 0,
+            index: 97,
+            kind: nw_content::seasons::RewardKind::Free,
+            level: Some(97),
+            item: None,
+            quantity: 1,
+            experience: 0,
+            entitlements: Vec::new(),
+            limit: limit.map(str::to_owned),
+        };
+        let limit = "Entitlement_Season10_UnclaimedFreePass97";
+        let state = entitlement_state(
+            1,
+            &StoreTable::default(),
+            &EntitlementIndexes::build([(limit, 3354)]),
+            &BTreeSet::new(),
+            &AccountBalances::default(),
+            &[reward(Some(limit)), reward(None)],
+        );
+        assert!(state.owns(3354), "the limit is held");
+        assert!(!state.owns(3353));
+    }
+
     #[test]
     fn a_call_with_a_transaction_window_is_answered_after_the_window_shows() {
         let shown = Duration::from_millis(500);

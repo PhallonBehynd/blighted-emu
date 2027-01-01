@@ -26,8 +26,10 @@ use nw_messages::{
     PointPool, PoolCategory, ProgressionPointState,
 };
 
-use super::veteran::{OWED_SHARDS, PAID_LEVELS};
 use super::game_event_log::PVP_XP;
+use super::season_boosts::{PAST_EXPERIENCE, PICKS, TOLD};
+use super::seasons::SEASON_PASS;
+use super::veteran::{OWED_SHARDS, PAID_LEVELS};
 use super::wallet::CoinReason;
 use super::{Player, SimWorld};
 
@@ -259,7 +261,9 @@ impl Masteries {
                 }
                 None => {
                     let own = [FLAGGED_EXPERIENCE, PAID_LEVELS, OWED_SHARDS];
-                    if !own.contains(&id.as_str()) {
+                    let boosts = [PAST_EXPERIENCE, TOLD];
+                    let mut own = own.iter().chain(&boosts).chain(&PICKS);
+                    if !own.any(|own| *own == id.as_str()) {
                         tracing::warn!(mastery = %id, "unknown weapon mastery kept unsent");
                     }
                     kept.insert(id.clone(), *experience);
@@ -653,7 +657,8 @@ impl Masteries {
 
     /// The points of tradeskill `mastery` that a gain of `amount` leaves over at its top rank go
     /// to its post cap progression ([`Progression::post_cap`]), before the gain itself is
-    /// counted; the rewards they reach wait for [`Self::take_post_cap_gains`].
+    /// counted; the rewards they reach wait for [`Self::take_post_cap_gains`]. What the season
+    /// experience leaves over at its last level counts for the season boosts.
     pub(super) fn gain_past_cap(
         &mut self,
         progression: &Progression,
@@ -664,6 +669,10 @@ impl Masteries {
             .max_experience()
             .saturating_sub(self.experience(mastery));
         let over = amount.saturating_sub(room);
+        if over > 0 && mastery.id == SEASON_PASS {
+            let past = self.kept_count(PAST_EXPERIENCE).saturating_add(over);
+            self.keep_count(PAST_EXPERIENCE, past);
+        }
         if over == 0 || mastery.kind != MasteryKind::Tradeskill {
             return;
         }

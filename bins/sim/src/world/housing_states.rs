@@ -428,6 +428,15 @@ impl SimWorld {
                 effects,
                 player.experience,
             );
+            super::season_boosts::add_combat_bonus(&mut trophies, effects, &player.masteries);
+            let veteran = super::veteran::luck(&content.progression, player.experience, None);
+            super::season_boosts::show(
+                &content.progression,
+                effects,
+                &mut player.masteries,
+                &trophies,
+                veteran,
+            );
             let number = player.number;
             player
                 .status_effects

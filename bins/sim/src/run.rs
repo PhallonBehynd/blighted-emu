@@ -29,6 +29,7 @@ use nw_content::player_slayer::PlayerSlayer;
 use nw_content::store::store_table;
 use nw_db::{DbError, GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_protocol::store_api::StoreEntitlement;
 use nw_sim_core::slayer_script::components::ComponentTables;
 use nw_sim_core::walk_map::{MOB_BODY, WalkMapGround};
 use nw_sim_core::way_search::pool_threads;
@@ -493,6 +494,14 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     content.slice_solids = SliceSolids::of(&deferred_level, &collision);
     content.trading_post = config.trading_post.clone();
     content.store = store_table(&bundle.tables, &bundle.text);
+    // The premium season track is open to every account (user 2026-12-31).
+    let premium = content.seasons.premium_entitlement.clone();
+    if !premium.is_empty() {
+        content.store.held_by_all.push(StoreEntitlement {
+            name: premium.clone(),
+            entitlement: premium,
+        });
+    }
     content.shop = load_shop(&config.edge_config)?;
     for entitlement in content.shop.mount_prices.keys() {
         if content.store.mount_of(entitlement).is_none() {

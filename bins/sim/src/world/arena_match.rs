@@ -1277,6 +1277,8 @@ impl SimWorld {
         self.put_flags(&players, MATCH_FLAGS);
         for (player, number, event) in events {
             self.give_mode_event(player, number, event);
+            let won = won.contains(&number);
+            self.season_event(player, super::seasons::SeasonEvent::ArenaDone { won });
         }
         for (player, stat_type, value) in counts {
             self.count_arena_stat(player, stat_type, value);
